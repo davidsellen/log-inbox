@@ -134,6 +134,8 @@ async function boot() {
     $("settings").hidden = false;
     $("dashboard-open").hidden = false;
     $("time-report-open").hidden = false;
+    $("time-report-open").onclick = () =>
+      window.location.assign("/time-report");
     $("dashboard-open").disabled = true;
     $("settings").disabled = true;
     await settings.loadWorkspaceSettings();

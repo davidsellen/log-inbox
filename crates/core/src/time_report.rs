@@ -166,9 +166,33 @@ fn clip(text: &str, limit: usize) -> String {
     if text.chars().count() <= limit {
         return text;
     }
-    let mut clipped = text.chars().take(limit - 1).collect::<String>();
-    clipped.push('…');
-    clipped
+    // Cut at a word boundary so a description never ends mid-word.
+    let cut = text.chars().take(limit - 1).collect::<String>();
+    let cut = cut.rsplit_once(' ').map_or(cut.as_str(), |(head, _)| head);
+    format!("{}…", cut.trim_end_matches([',', ';', ':', ' ']))
+}
+
+/// The first sentence of a report, readable on its own in a time sheet.
+fn first_sentence(text: &str) -> String {
+    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let end = text
+        .char_indices()
+        .find(|(index, character)| {
+            matches!(character, '.' | '!' | '?' | ';')
+                && text[index + 1..].starts_with(' ')
+                && *index >= 20
+        })
+        .map_or(text.len(), |(index, _)| index);
+    let sentence = clip(text[..end].trim_end_matches(['.', ';']), 160);
+    let mut characters = sentence.chars();
+    characters.next().map_or_else(String::new, |first| {
+        let mut out = first.to_uppercase().collect::<String>();
+        out.push_str(characters.as_str());
+        if !out.ends_with(['.', '!', '?', '…']) {
+            out.push('.');
+        }
+        out
+    })
 }
 
 /// Outcome text of the reviewed draft's workstreams that cite this row's events.
@@ -210,25 +234,33 @@ fn note_description(revision: &Value, event_ids: &BTreeSet<&str>) -> Option<Stri
 }
 
 fn activity_description(events: &[&StoredLogEvent]) -> String {
+    // Finished updates say what was achieved; earlier ones are context.
+    let mut ordered = events
+        .iter()
+        .filter(|event| !is_lifecycle_signal(event))
+        .collect::<Vec<_>>();
+    ordered.sort_by_key(|event| {
+        let finished = matches!(
+            text_field(event, "event_type"),
+            Some("complete" | "completed" | "blocked" | "failed")
+        );
+        (!finished, std::cmp::Reverse(event.timestamp))
+    });
     let mut seen = BTreeSet::new();
     let mut parts = Vec::new();
-    for event in events.iter().rev() {
-        if is_lifecycle_signal(event) {
-            continue;
+    for event in ordered {
+        let sentence = first_sentence(text_field(event, "outcome").unwrap_or(&event.message));
+        if !sentence.is_empty() && seen.insert(sentence.to_lowercase()) {
+            parts.push(sentence);
         }
-        let text = text_field(event, "outcome").unwrap_or(&event.message);
-        let text = clip(text, 200);
-        if seen.insert(text.to_lowercase()) {
-            parts.push(text);
-        }
-        if parts.len() == 3 {
+        if parts.len() == 2 {
             break;
         }
     }
     if parts.is_empty() {
         "Session activity only; no work summary was reported.".to_owned()
     } else {
-        parts.join(" · ")
+        parts.join(" ")
     }
 }
 
@@ -479,7 +511,11 @@ pub fn to_csv(report: &TimeReport) -> String {
     }
     let mut out = String::from("date,project,work_item,hours,hours_source,description\n");
     for day in &report.days {
-        for row in &day.rows {
+        for row in day
+            .rows
+            .iter()
+            .filter(|row| row.override_minutes.is_some() || !row.flags.contains(&"lifecycle_only"))
+        {
             let (minutes, source) = match (row.override_minutes, row.observed_minutes) {
                 (Some(minutes), _) => (Some(minutes), "owner"),
                 (None, Some(minutes)) => (Some(minutes), "estimate"),
@@ -592,6 +628,11 @@ mod tests {
         assert_eq!(day.observed_minutes, 40);
         assert!(row.flags.contains(&"estimate"));
         assert!(row.description.contains("Deployed"));
+        let long = first_sentence(
+            "published two fixtures in the visible CRM. Swagger verified typed discovery, evaluate and replay",
+        );
+        assert_eq!(long, "Published two fixtures in the visible CRM.");
+        assert!(clip(&"word ".repeat(60), 40).ends_with("word…"));
     }
 
     #[test]
@@ -707,7 +748,7 @@ mod tests {
         };
         let csv = to_csv(&report);
         assert!(
-            csv.contains("2026-11-04,app,,0.75,owner,\"Done, \"\"quoted\"\" · =cmd\""),
+            csv.contains("2026-11-04,app,,0.75,owner,\"Done, \"\"quoted\"\". =cmd.\""),
             "{csv}"
         );
     }

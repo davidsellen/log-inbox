@@ -2,7 +2,12 @@
 // Overrides are saved per row; the evidence itself is never changed.
 
 const $ = (id) => document.getElementById(id);
-const state = { csrf: null, report: null };
+const state = { csrf: null, report: null, showSignals: false };
+// Rows with only session start/stop pings carry no work; hide them unless asked.
+const sessionOnly = (row) =>
+  row.flags.includes("lifecycle_only") && row.override_minutes == null;
+const visibleRows = (day) =>
+  state.showSignals ? day.rows : day.rows.filter((row) => !sessionOnly(row));
 
 function el(tag, className = "", text = "") {
   const node = document.createElement(tag);
@@ -206,7 +211,17 @@ function render() {
   $("tr-locked").hidden = Boolean(state.csrf);
   $("tr-csv").href = query("csv");
   renderTotals();
-  const days = report.days.map((day) => {
+  const hidden = report.days.reduce(
+    (count, day) => count + day.rows.filter(sessionOnly).length,
+    0,
+  );
+  const toggle = $("tr-signals");
+  toggle.hidden = hidden === 0;
+  toggle.textContent = state.showSignals
+    ? "Hide session-only rows"
+    : `Show ${hidden} session-only row${hidden === 1 ? "" : "s"}`;
+  const shownDays = report.days.filter((day) => visibleRows(day).length);
+  const days = shownDays.map((day) => {
     const section = el("section", "card tr-day");
     const head = el("div", "tr-day-head");
     const label = new Date(`${day.date}T12:00:00`).toLocaleDateString(
@@ -226,7 +241,7 @@ function render() {
       ),
     );
     const list = el("ul", "tr-rows");
-    list.append(...day.rows.map(renderRow));
+    list.append(...visibleRows(day).map(renderRow));
     section.append(head, list);
     if (day.excluded_events)
       section.append(
@@ -247,8 +262,8 @@ function render() {
     return section;
   });
   $("tr-days").replaceChildren(...days);
-  $("tr-status").textContent = report.days.length
-    ? `${report.days.length} days with activity. Hours count active time with gaps over ${report.idle_gap_minutes} minutes left out; parallel sessions count once.`
+  $("tr-status").textContent = shownDays.length
+    ? `${shownDays.length} days with activity. Hours count active time with gaps over ${report.idle_gap_minutes} minutes left out; parallel sessions count once.`
     : "No activity in this period.";
 }
 
@@ -269,7 +284,7 @@ async function copyTable() {
     ["Date", "Project", "Work item", "Hours", "Description"].join("\t"),
   ];
   for (const day of state.report.days)
-    for (const row of day.rows)
+    for (const row of visibleRows(day))
       lines.push(
         [
           row.date,
@@ -302,6 +317,11 @@ async function boot() {
     });
   $("tr-controls").addEventListener("submit", load);
   $("tr-copy").addEventListener("click", copyTable);
+  $("tr-daily").addEventListener("click", () => window.location.assign("/"));
+  $("tr-signals").addEventListener("click", () => {
+    state.showSignals = !state.showSignals;
+    render();
+  });
   try {
     const session = await api("/api/v2/auth/session");
     state.csrf = session.csrf_token || null;

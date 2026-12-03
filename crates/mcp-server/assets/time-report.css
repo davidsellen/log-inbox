@@ -8,15 +8,6 @@
 .tr-shell h1 {
   margin: 8px 0 0;
 }
-a.tr-header-link {
-  display: inline-flex;
-  align-items: center;
-  padding: 0 12px;
-  text-decoration: none;
-}
-a.tr-header-link:hover {
-  text-decoration: underline;
-}
 .tr-controls {
   display: flex;
   flex-wrap: wrap;
@@ -148,4 +139,7 @@ a.tr-header-link:hover {
   .tr-row-fields {
     grid-template-columns: 1fr;
   }
+}
+.tr-signals {
+  align-self: flex-start;
 }
