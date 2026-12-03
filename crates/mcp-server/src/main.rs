@@ -9962,3 +9962,94 @@ mod knowledge_destination_tests {
         assert_eq!(effective.destination_path, frozen.destination_path);
     }
 }
+
+#[cfg(test)]
+mod hook_tests {
+    use std::{path::PathBuf, process::Command};
+
+    fn on_path(program: &str) -> bool {
+        Command::new(program)
+            .arg("--version")
+            .output()
+            .map(|out| out.status.success())
+            .unwrap_or(false)
+    }
+
+    fn run(dir: &PathBuf, program: &str, args: &[&str]) -> String {
+        let out = Command::new(program)
+            .current_dir(dir)
+            .args(args)
+            .output()
+            .unwrap_or_else(|err| panic!("failed to run {program}: {err}"));
+        assert!(
+            out.status.success(),
+            "{program} {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    }
+
+    #[test]
+    fn hook_reports_main_repo_name_for_a_linked_worktree() {
+        if !on_path("git") || !on_path("python3") {
+            return;
+        }
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let root = std::env::temp_dir().join(format!(
+            "log-inbox-hook-test-{}-{nanos}",
+            std::process::id()
+        ));
+        let main_repo = root.join("mainrepo");
+        std::fs::create_dir_all(&main_repo).expect("create temp repo dir");
+
+        run(&main_repo, "git", &["init", "-q"]);
+        run(
+            &main_repo,
+            "git",
+            &[
+                "-c",
+                "user.email=test@example.invalid",
+                "-c",
+                "user.name=Test",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "init",
+            ],
+        );
+        let worktree = root.join("wt-feature");
+        run(
+            &main_repo,
+            "git",
+            &["worktree", "add", "-q", worktree.to_str().unwrap()],
+        );
+
+        let hook = format!(
+            "{}/assets/claude-code-log-inbox.py",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        let script = r#"
+import importlib.util, sys
+spec = importlib.util.spec_from_file_location("hook", sys.argv[1])
+module = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(module)
+repo, worktree = module.git_identity(sys.argv[2])
+print(repo)
+print(worktree)
+"#;
+        let out = run(
+            &root,
+            "python3",
+            &["-c", script, &hook, worktree.to_str().unwrap()],
+        );
+        let _ = std::fs::remove_dir_all(&root);
+
+        let mut lines = out.lines();
+        assert_eq!(lines.next(), Some("mainrepo"));
+        assert_eq!(lines.next(), Some("wt-feature"));
+    }
+}

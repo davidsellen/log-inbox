@@ -94,11 +94,21 @@ fn text_field<'a>(event: &'a StoredLogEvent, field: &str) -> Option<&'a str> {
         .filter(|value| !value.is_empty())
 }
 
-/// The billing project: reported product, then repository, then working folder.
+/// The billing project: repository, then working folder, then reported product.
+/// Without any of those, the source prefix before the first '/' (for example
+/// "codex" or "claude-code") is used, and "Unassigned" if there is none.
 pub fn event_project(event: &StoredLogEvent) -> String {
-    ["product", "repo", "project"]
+    ["repo", "project", "product"]
         .into_iter()
         .find_map(|field| text_field(event, field))
+        .or_else(|| {
+            event
+                .source
+                .split('/')
+                .next()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
         .unwrap_or(UNASSIGNED)
         .to_owned()
 }
@@ -667,6 +677,27 @@ mod tests {
         );
         assert_eq!(long, "Published two fixtures in the visible CRM.");
         assert!(clip(&"word ".repeat(60), 40).ends_with("word…"));
+    }
+
+    #[test]
+    fn event_project_prefers_repo_over_product_and_falls_back_to_source() {
+        let with_repo_and_product = event(
+            "e1",
+            "2026-11-04T08:00:00Z",
+            "codex/a",
+            "Work",
+            json!({"repo": "SweetOne", "product": "Sweet Forms"}),
+        );
+        assert_eq!(event_project(&with_repo_and_product), "SweetOne");
+
+        let source_only = event(
+            "e2",
+            "2026-11-04T08:00:00Z",
+            "codex/fedora",
+            "Work",
+            json!({}),
+        );
+        assert_eq!(event_project(&source_only), "codex");
     }
 
     #[test]
