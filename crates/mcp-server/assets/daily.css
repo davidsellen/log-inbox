@@ -1191,3 +1191,81 @@ dialog::backdrop {
   cursor: pointer;
   min-height: 32px;
 }
+.agent-connect {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  margin: 16px 0;
+}
+.agent-connect h3 {
+  margin: 0;
+}
+.agent-connect > p {
+  margin: 0;
+}
+.agent-connect-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  border-bottom: 1px solid var(--line);
+}
+.agent-connect-tab {
+  border: 0;
+  border-bottom: 3px solid transparent;
+  border-radius: 0;
+  background: none;
+  min-height: 44px;
+  color: var(--muted);
+}
+.agent-connect-tab[aria-selected="true"] {
+  border-bottom-color: var(--green);
+  color: var(--ink);
+}
+.agent-connect-status {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  align-items: center;
+  justify-content: space-between;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: #fff8e9;
+  margin-top: 12px;
+}
+.agent-connect-status.connected {
+  background: var(--green-soft);
+}
+.agent-connect-address {
+  max-width: 420px;
+  margin-top: 12px;
+}
+.agent-connect-steps {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  padding-left: 1.4rem;
+  margin: 16px 0 8px;
+}
+.agent-connect-step-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+}
+.agent-connect-step p {
+  margin: 4px 0 8px;
+}
+.agent-connect-code {
+  margin: 0;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: #10201a;
+  color: #e4efe9;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-size: 13px;
+}
+.agent-guidance > summary {
+  cursor: pointer;
+  font-weight: 600;
+}

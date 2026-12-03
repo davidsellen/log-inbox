@@ -12,7 +12,7 @@ Start with `daily.js`: its imports show the feature boundaries, its wiring block
 | `daily-generation.js` | Provider/model settings, temporary Daily choices, timing history and nonsecret model labels |
 | `daily-dashboard.js` | Read-only preparation status, recent review links and bounded model timing insights |
 | `daily-history.js` | Activity/draft history search and result navigation |
-| `daily-settings.js` | Destination, scheduling, retention and migration forms |
+| `daily-settings.js` | Destination, scheduling, retention, migration and Connect an agent |
 | `daily-helpers.js` | Stateless DOM, date and label helpers |
 
 ## Follow a click

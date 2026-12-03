@@ -150,6 +150,17 @@ async function mockDaily(page, { dailyStatus = 200, origin = "generated", freshn
     }
     if (url.pathname === "/api/v2/settings/automation" && request.method() === "GET") return route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ settings: automationSettings, saved: automationSaved, recent_runs: [], writes_markdown_automatically: false }) });
     if (url.pathname === "/api/v2/settings/agent-guidance" && request.method() === "GET") return route.fulfill({ json: agentGuidance });
+    if (url.pathname === "/api/v2/settings/agent-connections" && request.method() === "GET") return route.fulfill({ json: {
+      addresses: [{ label: "This computer", url: "http://127.0.0.1:8787" }, { label: "Configured public address", url: "http://10.0.2.2:8787" }],
+      agents: [
+        { id: "claude_code", label: "Claude Code", last_seen: { source: "claude-code/fedora", received_at: new Date(Date.now() - 120000).toISOString() },
+          steps: [{ title: "Register the Log Inbox tool", note: "Run once.", code: "claude mcp add --transport http --scope user log-inbox {{INGEST_URL}}/mcp" },
+            { title: "Install the session hook", note: "Records sessions.", code: "curl -fsSL {{DASHBOARD_URL}}/assets/claude-code-log-inbox.py" },
+            { title: "Add the reporting rules to CLAUDE.md", note: "Paste.", code: `Include ${agentGuidance.fields.join(", ")}.` },
+            { title: "Restart Claude Code", note: "Then check.", code: "" }], footnote: "The hook records sessions automatically." },
+        { id: "codex", label: "Codex", last_seen: null, steps: [{ title: "Register the Log Inbox tool", note: "Run once.", code: "codex mcp add log-inbox --url {{INGEST_URL}}/mcp --bearer-token-env-var LOG_INBOX_API_KEY" }], footnote: "Codex reports through log_activity." },
+        { id: "other", label: "Other / scripts", last_seen: null, steps: [], footnote: "" },
+      ] } });
     if (url.pathname === "/api/v2/settings/agent-guidance" && request.method() === "PUT") {
       agentGuidance = { ...agentGuidance, fields: request.postDataJSON().fields, snippet: `Include ${request.postDataJSON().fields.join(", ")}.` };
       return route.fulfill({ json: agentGuidance });
@@ -369,10 +380,11 @@ test("Settings shows source metadata gaps and lets an owner recommend another fi
   await expect(page.locator("#agent-guidance-title")).toBeVisible();
   await expect(page.locator("#agent-guidance-coverage")).toContainText("1 recent events checked");
   await expect(page.locator("#agent-guidance-sources")).toContainText("codex/fedora");
+  await page.locator("#agent-guidance-panel > summary").click();
   await page.locator("#agent-guidance-options summary").click();
   await page.locator("#agent-guidance-fields label").filter({ hasText: "repo" }).locator("input").check();
   await page.locator("#save-agent-guidance").click();
-  await expect(page.locator("#agent-guidance-snippet")).toContainText("repo");
+  await expect(page.locator("#agent-connect-steps")).toContainText("repo");
   expect(requests.find((request) => request.path === "/api/v2/settings/agent-guidance" && request.method === "PUT").body.fields).toContain("repo");
 });
 
@@ -2931,4 +2943,26 @@ test("A failed draft is calm, offers the activity list first and keeps diagnosti
   await showFailureDetails(page);
   await expect(page.locator("#generation-error-text")).toContainText("Code: model_content_invalid");
   await expect(page.locator("#generation-error-text")).toContainText("Model: Local / small");
+});
+
+test("Connect an agent gives ready commands per agent with the chosen address and a connection check", async ({ page }) => {
+  const requests = await mockDaily(page);
+  await page.addInitScript(() => localStorage.removeItem("logInbox.agentAddress"));
+  await openDaily(page);
+  await page.locator("#settings").click();
+  await expect(page.getByRole("tab", { name: "Claude Code" })).toHaveAttribute("aria-selected", "true");
+  await expect(page.locator("#agent-connect-status")).toContainText("Connected · last event 2 min ago from claude-code/fedora");
+  await expect(page.locator("#agent-connect-steps")).toContainText("log-inbox http://127.0.0.1:8787/mcp");
+  await expect(page.locator("#agent-connect-steps")).toContainText(`curl -fsSL http://daily.log-inbox.test/assets/claude-code-log-inbox.py`);
+  await expect(page.locator("#agent-connect-steps")).not.toContainText("{{");
+  await expect(page.locator("#agent-connect-steps .agent-connect-step")).toHaveCount(4);
+  await expect(page.locator("#agent-connect-steps button")).toHaveCount(3);
+  await page.locator("#agent-connect-address").fill("http://10.0.2.2:8787/");
+  await expect(page.locator("#agent-connect-steps")).toContainText("log-inbox http://10.0.2.2:8787/mcp");
+  await page.getByRole("tab", { name: "Codex" }).click();
+  await expect(page.locator("#agent-connect-status")).toContainText("No events from Codex yet");
+  await expect(page.locator("#agent-connect-steps")).toContainText("--url http://10.0.2.2:8787/mcp --bearer-token-env-var LOG_INBOX_API_KEY");
+  const before = requests.filter(request => request.path === "/api/v2/settings/agent-connections").length;
+  await page.getByRole("button", { name: "Check connection" }).click();
+  await expect.poll(() => requests.filter(request => request.path === "/api/v2/settings/agent-connections").length).toBe(before + 1);
 });

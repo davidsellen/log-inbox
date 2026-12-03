@@ -51,6 +51,8 @@ The stack includes a private Ollama service and pulls `granite3.3:2b` by default
 
 ## Send activity
 
+The dashboard's Settings → General → **Connect an agent** has copy-ready setup for Claude Code, Codex and scripts, with your address filled in and a connection check. The commands below are the same.
+
 Codex can use the authenticated MCP endpoint without a shell command:
 
 ```bash

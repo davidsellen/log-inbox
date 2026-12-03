@@ -695,10 +695,50 @@
                 <ul id="intake-sources"></ul>
               </details>
               <section
-                class="agent-guidance"
-                aria-labelledby="agent-guidance-title"
+                id="agent-connect"
+                class="agent-connect"
+                aria-labelledby="agent-connect-title"
               >
-                <h3 id="agent-guidance-title">Agent metadata</h3>
+                <h3 id="agent-connect-title">Connect an agent</h3>
+                <p class="subtle">
+                  Set up an agent once; it then reports its work here
+                  automatically.
+                </p>
+                <div
+                  id="agent-connect-tabs"
+                  class="agent-connect-tabs"
+                  role="tablist"
+                  aria-label="Agent type"
+                ></div>
+                <div
+                  id="agent-connect-panel"
+                  role="tabpanel"
+                  aria-labelledby="agent-connect-title"
+                >
+                  <div class="agent-connect-status">
+                    <span id="agent-connect-status" aria-live="polite"
+                      >Loading…</span
+                    >
+                    <button type="button" id="agent-connect-check">
+                      Check connection
+                    </button>
+                  </div>
+                  <label class="field agent-connect-address"
+                    >Log Inbox address<input
+                      id="agent-connect-address"
+                      list="agent-connect-addresses"
+                      autocomplete="off" /><datalist
+                      id="agent-connect-addresses"
+                    ></datalist
+                  ></label>
+                  <ol id="agent-connect-steps" class="agent-connect-steps"></ol>
+                  <p id="agent-connect-footnote" class="subtle"></p>
+                </div>
+              </section>
+              <details id="agent-guidance-panel" class="agent-guidance">
+                <summary id="agent-guidance-title">
+                  Recommended fields and coverage
+                </summary>
                 <p class="subtle">
                   Recommended fields help correlate reports and classify work.
                   Coverage gaps are clues to inspect, not errors—some context
@@ -724,18 +764,8 @@
                   >
                     Save recommendations
                   </button>
-                  <button type="button" id="copy-agent-guidance">
-                    Copy agent instructions
-                  </button>
                 </div>
-                <details>
-                  <summary>Preview instructions</summary>
-                  <pre
-                    id="agent-guidance-snippet"
-                    class="agent-guidance-snippet"
-                  ></pre>
-                </details>
-              </section>
+              </details>
             </section>
             <section class="settings-section">
               <h3>Reference notes</h3>

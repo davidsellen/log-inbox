@@ -200,6 +200,19 @@ impl Store {
 
     /// Collector receipt-time facts: historical event timestamps do not hide
     /// freshly received activity. Sources and latest receipt cover retained logs.
+    /// Every source's newest receipt time, newest first, so setup screens can
+    /// say whether an agent has reported yet.
+    pub fn source_last_seen(&self) -> Result<Vec<(String, String)>> {
+        let conn = self.connect()?;
+        let mut statement = conn.prepare(
+            "SELECT source,MAX(received_at) AS latest FROM log_events GROUP BY source ORDER BY latest DESC,source LIMIT 500",
+        )?;
+        let rows = statement
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
     pub fn intake_summary(&self, start: DateTime<Utc>, end: DateTime<Utc>) -> Result<Value> {
         anyhow::ensure!(start < end, "invalid intake interval");
         let conn = self.connect()?;

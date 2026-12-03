@@ -34,6 +34,7 @@ use std::{
 };
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
+mod agent_setup;
 mod daily_writer;
 #[cfg(test)]
 mod evaluation;
@@ -457,6 +458,10 @@ fn build_router(state: AppState) -> Router {
             get(refocus_agent_guidance).put(refocus_save_agent_guidance),
         )
         .route(
+            "/api/v2/settings/agent-connections",
+            get(refocus_agent_connections),
+        )
+        .route(
             "/api/v2/knowledge/collections",
             get(refocus_knowledge_collections).post(refocus_create_knowledge_collection),
         )
@@ -809,6 +814,29 @@ async fn refocus_agent_guidance(
     Ok(Json(
         json!({"fields": fields, "available_fields": log_inbox_core::agent_metadata::METADATA_FIELDS, "snippet": agent_guidance_snippet(&fields), "coverage":coverage,"sample_size":total,"sample_truncated":result.truncated,"producers":producers}),
     ))
+}
+
+/// Ready-to-copy setup per agent type and when each type last reported.
+async fn refocus_agent_connections(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    authorize_refocus(&state, &headers, "logs:read", false)?;
+    let profile = active_refocus_workspace(&state)?;
+    let fields = state
+        .store
+        .agent_metadata_fields(&profile.id)
+        .map_err(|error| ApiError::internal(error.to_string()))?;
+    let last_seen = state
+        .store
+        .source_last_seen()
+        .map_err(|error| ApiError::internal(error.to_string()))?;
+    let public_ingest_url = std::env::var("LOG_INBOX_PUBLIC_INGEST_URL").ok();
+    Ok(Json(agent_setup::agent_connections(
+        &fields,
+        &last_seen,
+        public_ingest_url.as_deref(),
+    )))
 }
 
 fn metadata_has_value(metadata: &serde_json::Map<String, Value>, field: &str) -> bool {
@@ -5421,6 +5449,10 @@ async fn dashboard_asset(AxumPath(name): AxumPath<String>) -> Response {
             include_str!("../assets/daily-history.js"),
         ),
         "daily.css" => ("text/css", include_str!("../assets/daily.css")),
+        "claude-code-log-inbox.py" => (
+            "text/x-python; charset=utf-8",
+            include_str!("../assets/claude-code-log-inbox.py"),
+        ),
         _ => return StatusCode::NOT_FOUND.into_response(),
     };
     (
@@ -5571,6 +5603,7 @@ mod knowledge_destination_tests {
             ("daily-references.js", "text/javascript"),
             ("daily-settings.js", "text/javascript"),
             ("daily.css", "text/css"),
+            ("claude-code-log-inbox.py", "text/x-python; charset=utf-8"),
         ] {
             let response = super::dashboard_asset(axum::extract::Path(name.to_owned())).await;
             assert_eq!(response.status(), axum::http::StatusCode::OK);
@@ -8673,6 +8706,39 @@ mod knowledge_destination_tests {
                 .any(|item| item["field"] == "task_id")
         );
         assert!(guidance["snippet"].as_str().unwrap().contains("task_id"));
+
+        let unauthenticated = json_response(
+            app.clone(),
+            "GET",
+            "/api/v2/settings/agent-connections",
+            json!({}),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(unauthenticated.status(), StatusCode::UNAUTHORIZED);
+        let connections = json_response(
+            app.clone(),
+            "GET",
+            "/api/v2/settings/agent-connections",
+            json!({}),
+            Some(&cookie),
+            None,
+        )
+        .await;
+        assert_eq!(connections.status(), StatusCode::OK);
+        let connections = response_json(connections).await;
+        let agents = connections["agents"].as_array().unwrap();
+        assert_eq!(
+            agents
+                .iter()
+                .map(|agent| agent["id"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            ["claude_code", "codex", "other"]
+        );
+        let text = connections.to_string();
+        assert!(text.contains("LOG_INBOX_API_KEY") && text.contains("{{INGEST_URL}}"));
+        assert!(!text.contains(&credentials.session_token));
 
         let saved = json_response(
             app.clone(),

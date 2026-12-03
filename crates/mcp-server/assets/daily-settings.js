@@ -23,6 +23,9 @@ export function createSettings({
     migration: null,
     agentGuidance: null,
     agentFieldsDraft: [],
+    agentConnections: null,
+    connectAgent: "claude_code",
+    connectAddress: localStorage.getItem("logInbox.agentAddress") || "",
     initialized: false,
     saving: false,
   };
@@ -106,11 +109,11 @@ export function createSettings({
     $("agent-guidance-sources").replaceChildren(
       ...producers.map((text) => el("p", "subtle", text)),
     );
-    $("agent-guidance-snippet").textContent = data.snippet || "";
     $("save-agent-guidance").disabled =
       !app.csrf || state.saving || !agentGuidanceDirty();
   }
   async function loadAgentGuidance() {
+    loadAgentConnections();
     try {
       state.agentGuidance = await api("/api/v2/settings/agent-guidance");
       state.agentFieldsDraft = [...state.agentGuidance.fields];
@@ -119,7 +122,122 @@ export function createSettings({
       $("agent-guidance-coverage").textContent =
         `Agent metadata guidance is unavailable: ${error.message}`;
       $("save-agent-guidance").disabled = true;
-      $("copy-agent-guidance").disabled = true;
+    }
+  }
+  async function loadAgentConnections() {
+    $("agent-connect-status").textContent = "Checking…";
+    try {
+      state.agentConnections = await api("/api/v2/settings/agent-connections");
+    } catch (error) {
+      state.agentConnections = null;
+      $("agent-connect-status").textContent =
+        `Setup steps are unavailable: ${error.message}`;
+      return;
+    }
+    renderAgentConnections();
+  }
+  function relativeTime(value) {
+    const seconds = Math.max(0, (Date.now() - Date.parse(value)) / 1000);
+    if (seconds < 90) return "just now";
+    if (seconds < 3600) return `${Math.round(seconds / 60)} min ago`;
+    if (seconds < 86400) return `${Math.round(seconds / 3600)} h ago`;
+    const days = Math.round(seconds / 86400);
+    return `${days} day${days === 1 ? "" : "s"} ago`;
+  }
+  // Commands keep {{INGEST_URL}} and {{DASHBOARD_URL}} until the owner's chosen
+  // address fills them; the API key is only ever named by its variable.
+  function fillAddress(text) {
+    const address =
+      state.connectAddress.trim().replace(/\/+$/, "") ||
+      state.agentConnections?.addresses?.[0]?.url ||
+      "http://127.0.0.1:8787";
+    return text
+      .replaceAll("{{INGEST_URL}}", address)
+      .replaceAll("{{DASHBOARD_URL}}", window.location.origin);
+  }
+  function renderAgentConnections() {
+    const data = state.agentConnections;
+    if (!data) return;
+    const agents = data.agents || [];
+    const agent =
+      agents.find((item) => item.id === state.connectAgent) || agents[0];
+    if (!agent) return;
+    const tabs = $("agent-connect-tabs");
+    tabs.replaceChildren(
+      ...agents.map((item) => {
+        const tab = el("button", "agent-connect-tab", item.label);
+        tab.type = "button";
+        tab.setAttribute("role", "tab");
+        tab.setAttribute("aria-selected", String(item.id === agent.id));
+        tab.tabIndex = item.id === agent.id ? 0 : -1;
+        tab.addEventListener("click", () => {
+          state.connectAgent = item.id;
+          renderAgentConnections();
+        });
+        tab.addEventListener("keydown", (event) => {
+          const offset = { ArrowRight: 1, ArrowLeft: -1 }[event.key];
+          if (!offset) return;
+          event.preventDefault();
+          const index = agents.indexOf(item);
+          state.connectAgent =
+            agents[(index + offset + agents.length) % agents.length].id;
+          renderAgentConnections();
+          tabs.querySelector('[aria-selected="true"]')?.focus();
+        });
+        return tab;
+      }),
+    );
+    const seen = agent.last_seen;
+    const status = $("agent-connect-status");
+    status.textContent = seen
+      ? `Connected · last event ${relativeTime(seen.received_at)} from ${seen.source}`
+      : `No events from ${agent.label} yet. Finish the steps, run a task, then check again.`;
+    status.parentElement.classList.toggle("connected", Boolean(seen));
+    const input = $("agent-connect-address");
+    if (document.activeElement !== input)
+      input.value = state.connectAddress || data.addresses?.[0]?.url || "";
+    $("agent-connect-addresses").replaceChildren(
+      ...(data.addresses || []).map((address) => {
+        const option = document.createElement("option");
+        option.value = address.url;
+        option.label = address.label;
+        return option;
+      }),
+    );
+    const steps = $("agent-connect-steps");
+    steps.replaceChildren(
+      ...agent.steps.map((step, index) => {
+        const item = el("li", "agent-connect-step");
+        const head = el("div", "agent-connect-step-head");
+        head.append(el("strong", "", step.title));
+        const code = fillAddress(step.code || "");
+        if (code) {
+          const copy = action("Copy", () => copyStep(copy, code));
+          copy.setAttribute(
+            "aria-label",
+            `Copy step ${index + 1}: ${step.title}`,
+          );
+          head.append(copy);
+        }
+        item.append(head, el("p", "subtle", step.note));
+        if (code) item.append(el("pre", "agent-connect-code", code));
+        return item;
+      }),
+    );
+    $("agent-connect-footnote").textContent = agent.footnote || "";
+  }
+  async function copyStep(button, text) {
+    try {
+      await navigator.clipboard.writeText(text);
+      button.textContent = "Copied";
+      setTimeout(() => {
+        button.textContent = "Copy";
+      }, 2000);
+    } catch {
+      pageNotice(
+        "Clipboard access is unavailable. Select the text in the step and copy it manually.",
+        true,
+      );
     }
   }
   async function saveAgentGuidance() {
@@ -133,7 +251,8 @@ export function createSettings({
       state.agentFieldsDraft = [...state.agentGuidance.fields];
       renderAgentGuidance();
       $("agent-guidance-coverage").textContent +=
-        " Recommendations saved; copy the updated instructions into your agent guidance files.";
+        " Recommendations saved. The reporting rules under Connect an agent now include them; copy them into your agent instruction files again.";
+      loadAgentConnections();
     } catch (error) {
       $("agent-guidance-coverage").textContent = error.message;
     } finally {
@@ -141,29 +260,15 @@ export function createSettings({
       renderAgentGuidance();
     }
   }
-  async function copyAgentGuidance() {
-    try {
-      if (!state.agentGuidance?.snippet)
-        throw new Error("Instructions are unavailable");
-      await navigator.clipboard.writeText(state.agentGuidance?.snippet || "");
-      pageNotice(
-        "Agent instructions copied. Paste them into the AGENTS.md or equivalent files your agents use.",
-      );
-    } catch {
-      pageNotice(
-        "Clipboard access is unavailable. Open Preview instructions and copy the text manually.",
-        true,
-      );
-    }
-  }
   function recommendAgentField(field) {
     if (!state.agentGuidance?.available_fields.includes(field)) return;
     if (!state.agentFieldsDraft.includes(field))
       state.agentFieldsDraft.push(field);
+    $("agent-guidance-panel").open = true;
     $("agent-guidance-options").open = true;
     renderAgentGuidance();
     pageNotice(
-      `${field.replaceAll("_", " ")} added to the draft guidance checklist. Save recommendations, then copy the updated agent instructions.`,
+      `${field.replaceAll("_", " ")} added to the draft guidance checklist. Save recommendations, then copy the updated reporting rules under Connect an agent.`,
     );
   }
   function updateSaveButtons() {
@@ -625,7 +730,12 @@ export function createSettings({
       updateDirtyLabels();
     });
     $("save-agent-guidance").addEventListener("click", saveAgentGuidance);
-    $("copy-agent-guidance").addEventListener("click", copyAgentGuidance);
+    $("agent-connect-check").addEventListener("click", loadAgentConnections);
+    $("agent-connect-address").addEventListener("input", (event) => {
+      state.connectAddress = event.target.value;
+      localStorage.setItem("logInbox.agentAddress", state.connectAddress);
+      renderAgentConnections();
+    });
     const invalidatePreview = () => {
       state.settingsPreview = null;
       $("save-settings").disabled = true;
