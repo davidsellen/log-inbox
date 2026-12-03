@@ -1,0 +1,714 @@
+//! Time report rows: one row per day, project and reported work item, with a
+//! description and an *estimate* of observed activity time.
+//!
+//! Events carry no durations. Observed time is the union of the gaps between
+//! consecutive events of one session, counting only gaps up to
+//! [`IDLE_GAP_MINUTES`]. Overlapping sessions on the same row count once. Rows
+//! whose events are all session start/stop signals get no proposed time. Owner
+//! overrides are stored separately and never change the evidence.
+
+use crate::{daily::resolve_day, models::StoredLogEvent, store::Store};
+use anyhow::{Result, ensure};
+use chrono::{DateTime, Datelike, NaiveDate, Utc, Weekday};
+use rusqlite::{OptionalExtension, params};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::{BTreeMap, BTreeSet};
+
+pub const IDLE_GAP_MINUTES: i64 = 30;
+pub const MAX_PERIOD_DAYS: i64 = 31;
+const MAX_EVENTS_PER_DAY: usize = 500;
+const UNASSIGNED: &str = "Unassigned";
+
+type Span = (DateTime<Utc>, DateTime<Utc>);
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PeriodFilters {
+    #[serde(default)]
+    pub weekdays_only: bool,
+    #[serde(default)]
+    pub exclude_projects: Vec<String>,
+    #[serde(default)]
+    pub exclude_sources: Vec<String>,
+}
+
+impl PeriodFilters {
+    fn excludes(&self, event: &StoredLogEvent) -> bool {
+        let project = event_project(event).to_lowercase();
+        let repo = text_field(event, "repo").map(str::to_lowercase);
+        self.exclude_projects.iter().any(|excluded| {
+            let excluded = excluded.trim().to_lowercase();
+            !excluded.is_empty() && (project == excluded || repo.as_deref() == Some(&excluded))
+        }) || self.exclude_sources.iter().any(|excluded| {
+            let excluded = excluded.trim();
+            !excluded.is_empty()
+                && (event.source == excluded || event.source.starts_with(&format!("{excluded}/")))
+        })
+    }
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct TimeReportRow {
+    pub key: String,
+    pub date: NaiveDate,
+    pub project: String,
+    pub work_item: Option<String>,
+    pub description: String,
+    /// `daily_note` when taken from the day's current reviewed draft, otherwise `activity`.
+    pub description_source: &'static str,
+    pub observed_minutes: Option<i64>,
+    pub first_seen: DateTime<Utc>,
+    pub last_seen: DateTime<Utc>,
+    pub event_ids: Vec<String>,
+    pub flags: Vec<&'static str>,
+    pub override_minutes: Option<i64>,
+    pub override_description: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct TimeReportDay {
+    pub date: NaiveDate,
+    pub rows: Vec<TimeReportRow>,
+    /// Union of all observed spans for the day; parallel projects count once here.
+    pub observed_minutes: i64,
+    pub excluded_events: usize,
+    pub truncated: bool,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct TimeReport {
+    pub from: NaiveDate,
+    pub to: NaiveDate,
+    pub timezone: String,
+    pub filters: PeriodFilters,
+    pub idle_gap_minutes: i64,
+    pub days: Vec<TimeReportDay>,
+}
+
+fn text_field<'a>(event: &'a StoredLogEvent, field: &str) -> Option<&'a str> {
+    event
+        .metadata
+        .get(field)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+}
+
+/// The billing project: reported product, then repository, then working folder.
+pub fn event_project(event: &StoredLogEvent) -> String {
+    ["product", "repo", "project"]
+        .into_iter()
+        .find_map(|field| text_field(event, field))
+        .unwrap_or(UNASSIGNED)
+        .to_owned()
+}
+
+fn event_work_item(event: &StoredLogEvent) -> Option<String> {
+    match event.metadata.get("work_item")? {
+        Value::String(value) if !value.trim().is_empty() => Some(value.trim().to_owned()),
+        Value::Number(value) => Some(value.to_string()),
+        Value::Object(map) => {
+            ["id", "key", "number"]
+                .into_iter()
+                .find_map(|field| match map.get(field)? {
+                    Value::String(value) if !value.trim().is_empty() => {
+                        Some(value.trim().to_owned())
+                    }
+                    Value::Number(value) => Some(value.to_string()),
+                    _ => None,
+                })
+        }
+        _ => None,
+    }
+}
+
+/// Session start/stop pings that say nothing about the work itself.
+pub fn is_lifecycle_signal(event: &StoredLogEvent) -> bool {
+    if matches!(
+        text_field(event, "event_type"),
+        Some("start" | "session_end")
+    ) {
+        return true;
+    }
+    let message = event.message.trim().trim_end_matches('.').to_lowercase();
+    message.len() <= 60
+        && ["turn completed", "session started", "session ended"]
+            .iter()
+            .any(|suffix| message.ends_with(suffix))
+}
+
+fn row_key(project: &str, work_item: Option<&str>) -> String {
+    format!("{project}\u{1f}{}", work_item.unwrap_or(""))
+}
+
+fn merge_minutes(mut spans: Vec<Span>) -> i64 {
+    spans.sort();
+    let mut total = chrono::Duration::zero();
+    let mut current: Option<Span> = None;
+    for (start, end) in spans {
+        match current {
+            Some((open, close)) if start <= close => current = Some((open, close.max(end))),
+            Some((open, close)) => {
+                total += close - open;
+                current = Some((start, end));
+            }
+            None => current = Some((start, end)),
+        }
+    }
+    if let Some((open, close)) = current {
+        total += close - open;
+    }
+    (total.num_seconds() + 30) / 60
+}
+
+fn clip(text: &str, limit: usize) -> String {
+    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if text.chars().count() <= limit {
+        return text;
+    }
+    let mut clipped = text.chars().take(limit - 1).collect::<String>();
+    clipped.push('…');
+    clipped
+}
+
+/// Outcome text of the reviewed draft's workstreams that cite this row's events.
+fn note_description(revision: &Value, event_ids: &BTreeSet<&str>) -> Option<String> {
+    let mut parts = Vec::new();
+    for workstream in revision.get("workstreams")?.as_array()? {
+        let cites = workstream
+            .get("evidence_event_ids")
+            .and_then(Value::as_array)
+            .is_some_and(|ids| {
+                ids.iter()
+                    .filter_map(Value::as_str)
+                    .any(|id| event_ids.contains(id))
+            });
+        if !cites {
+            continue;
+        }
+        let outcomes = workstream
+            .get("outcome")
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|item| item.get("text").and_then(Value::as_str))
+                    .map(str::trim)
+                    .filter(|text| !text.is_empty())
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        if outcomes.is_empty() {
+            if let Some(title) = workstream.get("title").and_then(Value::as_str) {
+                parts.push(title.trim().to_owned());
+            }
+        } else {
+            parts.extend(outcomes.into_iter().map(str::to_owned));
+        }
+    }
+    (!parts.is_empty()).then(|| clip(&parts.join(" "), 600))
+}
+
+fn activity_description(events: &[&StoredLogEvent]) -> String {
+    let mut seen = BTreeSet::new();
+    let mut parts = Vec::new();
+    for event in events.iter().rev() {
+        if is_lifecycle_signal(event) {
+            continue;
+        }
+        let text = text_field(event, "outcome").unwrap_or(&event.message);
+        let text = clip(text, 200);
+        if seen.insert(text.to_lowercase()) {
+            parts.push(text);
+        }
+        if parts.len() == 3 {
+            break;
+        }
+    }
+    if parts.is_empty() {
+        "Session activity only; no work summary was reported.".to_owned()
+    } else {
+        parts.join(" · ")
+    }
+}
+
+/// Build one day's rows. `filtered` means the request excluded some of the day's
+/// events, so the stored draft (which may mention excluded work) is not used.
+pub fn build_day(
+    date: NaiveDate,
+    events: &[StoredLogEvent],
+    revision: Option<&Value>,
+    filters: &PeriodFilters,
+    truncated: bool,
+) -> TimeReportDay {
+    let included = events
+        .iter()
+        .filter(|event| !filters.excludes(event))
+        .collect::<Vec<_>>();
+    let excluded_events = events.len() - included.len();
+    let filtered = excluded_events > 0;
+
+    let mut groups: BTreeMap<String, Vec<&StoredLogEvent>> = BTreeMap::new();
+    for event in &included {
+        let project = event_project(event);
+        let work_item = event_work_item(event);
+        groups
+            .entry(row_key(&project, work_item.as_deref()))
+            .or_default()
+            .push(event);
+    }
+
+    // Gaps between consecutive events of one session, attributed to the later event's row.
+    let mut sessions: BTreeMap<String, Vec<&StoredLogEvent>> = BTreeMap::new();
+    for event in &included {
+        let session = text_field(event, "session_id")
+            .or_else(|| text_field(event, "task_id"))
+            .map_or_else(|| format!("event:{}", event.id), str::to_owned);
+        sessions
+            .entry(format!("{}\u{1f}{session}", event.source))
+            .or_default()
+            .push(event);
+    }
+    let mut spans: BTreeMap<String, Vec<Span>> = BTreeMap::new();
+    for events in sessions.values_mut() {
+        events.sort_by_key(|event| event.timestamp);
+        for pair in events.windows(2) {
+            let (earlier, later) = (pair[0], pair[1]);
+            let gap = later.timestamp - earlier.timestamp;
+            if gap > chrono::Duration::zero() && gap <= chrono::Duration::minutes(IDLE_GAP_MINUTES)
+            {
+                let key = row_key(&event_project(later), event_work_item(later).as_deref());
+                spans
+                    .entry(key)
+                    .or_default()
+                    .push((earlier.timestamp, later.timestamp));
+            }
+        }
+    }
+    let observed_minutes = merge_minutes(spans.values().flatten().copied().collect());
+
+    let rows = groups
+        .into_iter()
+        .map(|(key, mut events)| {
+            events.sort_by_key(|event| event.timestamp);
+            let ids = events
+                .iter()
+                .map(|event| event.id.as_str())
+                .collect::<BTreeSet<_>>();
+            let lifecycle_only = events.iter().all(|event| is_lifecycle_signal(event));
+            let minutes = spans.get(&key).map(|spans| merge_minutes(spans.clone()));
+            let note = (!filtered)
+                .then_some(revision)
+                .flatten()
+                .and_then(|revision| note_description(revision, &ids));
+            let mut flags = vec!["estimate"];
+            if lifecycle_only {
+                flags.push("lifecycle_only");
+            }
+            if note.is_none() {
+                flags.push("no_daily_note");
+            }
+            if minutes.is_none_or(|minutes| minutes == 0) && !lifecycle_only {
+                flags.push("no_span");
+            }
+            let (project, work_item) = key.split_once('\u{1f}').unwrap_or((&key, ""));
+            TimeReportRow {
+                key: key.clone(),
+                date,
+                project: project.to_owned(),
+                work_item: (!work_item.is_empty()).then(|| work_item.to_owned()),
+                description_source: if note.is_some() {
+                    "daily_note"
+                } else {
+                    "activity"
+                },
+                description: note.unwrap_or_else(|| activity_description(&events)),
+                observed_minutes: if lifecycle_only {
+                    None
+                } else {
+                    minutes.or(Some(0))
+                },
+                first_seen: events
+                    .first()
+                    .map(|event| event.timestamp)
+                    .unwrap_or_default(),
+                last_seen: events
+                    .last()
+                    .map(|event| event.timestamp)
+                    .unwrap_or_default(),
+                event_ids: events.iter().map(|event| event.id.clone()).collect(),
+                flags,
+                override_minutes: None,
+                override_description: None,
+            }
+        })
+        .collect();
+    TimeReportDay {
+        date,
+        rows,
+        observed_minutes,
+        excluded_events,
+        truncated,
+    }
+}
+
+impl Store {
+    pub fn time_report(
+        &self,
+        workspace_id: &str,
+        timezone: &str,
+        from: NaiveDate,
+        to: NaiveDate,
+        filters: PeriodFilters,
+    ) -> Result<TimeReport> {
+        ensure!(from <= to, "from must not be after to");
+        ensure!(
+            (to - from).num_days() < MAX_PERIOD_DAYS,
+            "a time report covers at most {MAX_PERIOD_DAYS} days"
+        );
+        let conn = self.connect()?;
+        let mut days = Vec::new();
+        let mut date = from;
+        while date <= to {
+            let skip =
+                filters.weekdays_only && matches!(date.weekday(), Weekday::Sat | Weekday::Sun);
+            if !skip {
+                let window = resolve_day(date, timezone)?;
+                let events =
+                    self.get_events_between(window.start_utc, window.end_utc, MAX_EVENTS_PER_DAY)?;
+                let revision = conn
+                    .query_row(
+                        "SELECT p.content_json FROM daily_days d JOIN proposal_revisions p ON p.id = d.current_revision_id WHERE d.workspace_id = ?1 AND d.local_date = ?2",
+                        params![workspace_id, date.to_string()],
+                        |row| row.get::<_, String>(0),
+                    )
+                    .optional()?
+                    .and_then(|json| serde_json::from_str::<Value>(&json).ok());
+                let mut day = build_day(
+                    date,
+                    &events.events,
+                    revision.as_ref(),
+                    &filters,
+                    events.truncated,
+                );
+                let mut statement = conn.prepare(
+                    "SELECT row_key, minutes, description FROM time_report_overrides WHERE workspace_id = ?1 AND local_date = ?2",
+                )?;
+                let overrides = statement
+                    .query_map(params![workspace_id, date.to_string()], |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, Option<i64>>(1)?,
+                            row.get::<_, Option<String>>(2)?,
+                        ))
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                for (key, minutes, description) in overrides {
+                    if let Some(row) = day.rows.iter_mut().find(|row| row.key == key) {
+                        row.override_minutes = minutes;
+                        row.override_description = description;
+                    }
+                }
+                if !day.rows.is_empty() || day.excluded_events > 0 {
+                    days.push(day);
+                }
+            }
+            date = date.succ_opt().expect("calendar date has a successor");
+        }
+        Ok(TimeReport {
+            from,
+            to,
+            timezone: timezone.to_owned(),
+            filters,
+            idle_gap_minutes: IDLE_GAP_MINUTES,
+            days,
+        })
+    }
+
+    /// Save or clear the owner's hours/description for one row. Evidence is untouched.
+    pub fn save_time_report_override(
+        &self,
+        workspace_id: &str,
+        date: NaiveDate,
+        row_key: &str,
+        minutes: Option<i64>,
+        description: Option<&str>,
+    ) -> Result<()> {
+        ensure!(
+            !row_key.is_empty() && row_key.len() <= 400,
+            "row key is invalid"
+        );
+        ensure!(
+            minutes.is_none_or(|minutes| (0..=24 * 60).contains(&minutes)),
+            "minutes must be between 0 and 1440"
+        );
+        let description = description.map(str::trim).filter(|text| !text.is_empty());
+        ensure!(
+            description.is_none_or(|text| text.chars().count() <= 2000),
+            "description is longer than 2000 characters"
+        );
+        let conn = self.connect()?;
+        if minutes.is_none() && description.is_none() {
+            conn.execute(
+                "DELETE FROM time_report_overrides WHERE workspace_id = ?1 AND local_date = ?2 AND row_key = ?3",
+                params![workspace_id, date.to_string(), row_key],
+            )?;
+        } else {
+            conn.execute(
+                "INSERT INTO time_report_overrides(workspace_id, local_date, row_key, minutes, description, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT(workspace_id, local_date, row_key) DO UPDATE SET minutes = excluded.minutes, description = excluded.description, updated_at = excluded.updated_at",
+                params![workspace_id, date.to_string(), row_key, minutes, description, Utc::now().to_rfc3339()],
+            )?;
+        }
+        Ok(())
+    }
+}
+
+/// CSV with the owner's overrides applied; hours are rounded to quarter hours.
+pub fn to_csv(report: &TimeReport) -> String {
+    fn cell(value: &str) -> String {
+        let value = if value.starts_with(['=', '+', '-', '@']) {
+            format!("'{value}")
+        } else {
+            value.to_owned()
+        };
+        if value.contains([',', '"', '\n', '\r']) {
+            format!("\"{}\"", value.replace('"', "\"\""))
+        } else {
+            value
+        }
+    }
+    let mut out = String::from("date,project,work_item,hours,hours_source,description\n");
+    for day in &report.days {
+        for row in &day.rows {
+            let (minutes, source) = match (row.override_minutes, row.observed_minutes) {
+                (Some(minutes), _) => (Some(minutes), "owner"),
+                (None, Some(minutes)) => (Some(minutes), "estimate"),
+                (None, None) => (None, "none"),
+            };
+            let hours = minutes.map_or_else(String::new, |minutes| {
+                format!("{:.2}", ((minutes as f64) / 15.0).round() / 4.0)
+            });
+            let description = row
+                .override_description
+                .as_deref()
+                .unwrap_or(&row.description);
+            out.push_str(&format!(
+                "{},{},{},{},{},{}\n",
+                row.date,
+                cell(&row.project),
+                cell(row.work_item.as_deref().unwrap_or("")),
+                hours,
+                source,
+                cell(description)
+            ));
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{Map, json};
+
+    fn event(id: &str, at: &str, source: &str, message: &str, metadata: Value) -> StoredLogEvent {
+        let timestamp = DateTime::parse_from_rfc3339(at)
+            .unwrap()
+            .with_timezone(&Utc);
+        StoredLogEvent {
+            id: id.to_owned(),
+            received_at: timestamp,
+            timestamp,
+            source: source.to_owned(),
+            level: "info".to_owned(),
+            message: message.to_owned(),
+            metadata: metadata.as_object().cloned().unwrap_or_else(Map::new),
+            fingerprint: None,
+            truncated: false,
+            reviewed: false,
+        }
+    }
+
+    fn date() -> NaiveDate {
+        NaiveDate::from_ymd_opt(2026, 11, 4).unwrap()
+    }
+
+    #[test]
+    fn overlapping_sessions_count_once_and_idle_gaps_split() {
+        let meta =
+            |session: &str| json!({"session_id": session, "repo": "SweetOne", "work_item": 57418});
+        let events = vec![
+            event(
+                "a1",
+                "2026-11-04T08:00:00Z",
+                "codex/a",
+                "Started",
+                meta("s1"),
+            ),
+            event(
+                "a2",
+                "2026-11-04T08:20:00Z",
+                "codex/a",
+                "Fixed autosave",
+                meta("s1"),
+            ),
+            event(
+                "a3",
+                "2026-11-04T08:40:00Z",
+                "codex/a",
+                "Tests pass",
+                meta("s1"),
+            ),
+            // Lunch: 80 minutes idle, not counted.
+            event(
+                "a4",
+                "2026-11-04T10:00:00Z",
+                "codex/a",
+                "Deployed",
+                meta("s1"),
+            ),
+            // A parallel agent on the same work item overlaps 08:10–08:30.
+            event(
+                "b1",
+                "2026-11-04T08:10:00Z",
+                "codex/b",
+                "Reviewed",
+                meta("s2"),
+            ),
+            event(
+                "b2",
+                "2026-11-04T08:30:00Z",
+                "codex/b",
+                "Review done",
+                meta("s2"),
+            ),
+        ];
+        let day = build_day(date(), &events, None, &PeriodFilters::default(), false);
+        assert_eq!(day.rows.len(), 1);
+        let row = &day.rows[0];
+        assert_eq!(row.project, "SweetOne");
+        assert_eq!(row.work_item.as_deref(), Some("57418"));
+        assert_eq!(row.observed_minutes, Some(40));
+        assert_eq!(day.observed_minutes, 40);
+        assert!(row.flags.contains(&"estimate"));
+        assert!(row.description.contains("Deployed"));
+    }
+
+    #[test]
+    fn lifecycle_only_rows_get_no_time_and_note_text_is_used_when_unfiltered() {
+        let events = vec![
+            event(
+                "p1",
+                "2026-11-04T09:00:00Z",
+                "claude-code/f",
+                "Claude Code session started",
+                json!({"session_id": "c", "project": "tools", "event_type": "start"}),
+            ),
+            event(
+                "p2",
+                "2026-11-04T09:20:00Z",
+                "claude-code/f",
+                "Claude Code turn completed",
+                json!({"session_id": "c", "project": "tools"}),
+            ),
+            event(
+                "w1",
+                "2026-11-04T10:00:00Z",
+                "codex/a",
+                "Fixed export",
+                json!({"session_id": "x", "repo": "app"}),
+            ),
+            event(
+                "w2",
+                "2026-11-04T10:15:00Z",
+                "codex/a",
+                "Export tests pass",
+                json!({"session_id": "x", "repo": "app"}),
+            ),
+        ];
+        let revision = json!({"workstreams": [{"title": "Export", "evidence_event_ids": ["w2"], "outcome": [{"text": "Fixed the export timeout."}]}]});
+        let day = build_day(
+            date(),
+            &events,
+            Some(&revision),
+            &PeriodFilters::default(),
+            false,
+        );
+        let tools = day.rows.iter().find(|row| row.project == "tools").unwrap();
+        assert_eq!(tools.observed_minutes, None);
+        assert!(tools.flags.contains(&"lifecycle_only"));
+        let app = day.rows.iter().find(|row| row.project == "app").unwrap();
+        assert_eq!(app.observed_minutes, Some(15));
+        assert_eq!(app.description, "Fixed the export timeout.");
+        assert_eq!(app.description_source, "daily_note");
+    }
+
+    #[test]
+    fn exclusions_remove_ids_and_keep_excluded_text_out_of_descriptions() {
+        let events = vec![
+            event(
+                "l1",
+                "2026-11-04T10:00:00Z",
+                "codex/a",
+                "Log inbox recap fix",
+                json!({"repo": "log-inbox"}),
+            ),
+            event(
+                "s1",
+                "2026-11-04T11:00:00Z",
+                "codex/a",
+                "SCIM retry fixed",
+                json!({"repo": "SweetOne"}),
+            ),
+        ];
+        let revision = json!({"workstreams": [{"title": "Mixed", "evidence_event_ids": ["l1", "s1"], "outcome": [{"text": "Log inbox recap fix and SCIM retry."}]}]});
+        let filters = PeriodFilters {
+            exclude_projects: vec!["Log-Inbox".to_owned()],
+            ..PeriodFilters::default()
+        };
+        let day = build_day(date(), &events, Some(&revision), &filters, false);
+        assert_eq!(day.excluded_events, 1);
+        assert_eq!(day.rows.len(), 1);
+        let text = serde_json::to_string(&day).unwrap();
+        assert!(!text.contains("l1"));
+        assert!(!text.to_lowercase().contains("log inbox"));
+        assert_eq!(day.rows[0].description_source, "activity");
+    }
+
+    #[test]
+    fn csv_prefers_owner_values_rounds_hours_and_neutralizes_formulas() {
+        let events = vec![
+            event(
+                "e1",
+                "2026-11-04T10:00:00Z",
+                "codex/a",
+                "=cmd",
+                json!({"session_id": "x", "repo": "app"}),
+            ),
+            event(
+                "e2",
+                "2026-11-04T10:50:00Z",
+                "codex/a",
+                "Done, \"quoted\"",
+                json!({"session_id": "x", "repo": "app"}),
+            ),
+        ];
+        let mut day = build_day(date(), &events, None, &PeriodFilters::default(), false);
+        assert_eq!(day.rows[0].observed_minutes, Some(0));
+        assert!(day.rows[0].flags.contains(&"no_span"));
+        day.rows[0].override_minutes = Some(50);
+        let report = TimeReport {
+            from: date(),
+            to: date(),
+            timezone: "Europe/Stockholm".to_owned(),
+            filters: PeriodFilters::default(),
+            idle_gap_minutes: IDLE_GAP_MINUTES,
+            days: vec![day],
+        };
+        let csv = to_csv(&report);
+        assert!(
+            csv.contains("2026-11-04,app,,0.75,owner,\"Done, \"\"quoted\"\" · =cmd\""),
+            "{csv}"
+        );
+    }
+}

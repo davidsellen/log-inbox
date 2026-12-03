@@ -1,0 +1,151 @@
+.tr-shell {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  max-width: 1000px;
+  margin: 0 auto;
+}
+.tr-shell h1 {
+  margin: 8px 0 0;
+}
+a.tr-header-link {
+  display: inline-flex;
+  align-items: center;
+  padding: 0 12px;
+  text-decoration: none;
+}
+a.tr-header-link:hover {
+  text-decoration: underline;
+}
+.tr-controls {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px 16px;
+  align-items: flex-end;
+}
+.tr-controls label {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.tr-controls .tr-check {
+  flex-direction: row;
+  align-items: center;
+  min-height: 44px;
+}
+.tr-wide {
+  flex: 1 1 220px;
+}
+.tr-presets {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  width: 100%;
+}
+.tr-summary-head,
+.tr-day-head,
+.tr-row-head {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  align-items: baseline;
+  justify-content: space-between;
+}
+.tr-summary-head h2,
+.tr-day-head h2 {
+  margin: 0;
+  font-size: 1.1rem;
+}
+.tr-export {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+.button-link {
+  display: inline-flex;
+  align-items: center;
+  min-height: 44px;
+  padding: 0 14px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  color: var(--ink);
+  text-decoration: none;
+  background: var(--card);
+}
+.tr-totals {
+  width: 100%;
+  border-collapse: collapse;
+  margin-top: 12px;
+}
+.tr-totals th,
+.tr-totals td {
+  text-align: left;
+  padding: 6px 8px;
+  border-bottom: 1px solid var(--line);
+}
+.tr-totals .num {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+.tr-sum th,
+.tr-sum td {
+  font-weight: 700;
+  border-bottom: 0;
+}
+.tr-days,
+#tr-days {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+.tr-rows {
+  list-style: none;
+  padding: 0;
+  margin: 12px 0 0;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+.tr-row {
+  border-top: 1px solid var(--line);
+  padding-top: 12px;
+}
+.tr-row-head {
+  justify-content: flex-start;
+}
+.tr-evidence {
+  margin-left: auto;
+}
+.tr-tag {
+  background: var(--green-soft);
+  border-radius: 6px;
+  padding: 0 6px;
+  font-size: 13px;
+}
+.tr-row-fields {
+  display: grid;
+  grid-template-columns: 110px 1fr;
+  gap: 12px;
+  margin-top: 8px;
+}
+.tr-row-fields label {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 14px;
+}
+.tr-row-fields textarea {
+  width: 100%;
+  resize: vertical;
+}
+.tr-row-foot {
+  display: flex;
+  gap: 12px;
+  align-items: center;
+  margin-top: 6px;
+}
+@media (max-width: 600px) {
+  .tr-row-fields {
+    grid-template-columns: 1fr;
+  }
+}

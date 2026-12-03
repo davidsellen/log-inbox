@@ -435,6 +435,7 @@ fn build_router(state: AppState) -> Router {
         .merge(knowledge_capture::routes())
         .merge(knowledge_promotion::routes())
         .route("/", get(dashboard_page))
+        .route("/time-report", get(time_report_page))
         .route("/assets/{name}", get(dashboard_asset))
         .route("/favicon.ico", get(favicon))
         .route("/health", get(health))
@@ -460,6 +461,11 @@ fn build_router(state: AppState) -> Router {
         .route(
             "/api/v2/settings/agent-connections",
             get(refocus_agent_connections),
+        )
+        .route("/api/v2/time-report", get(refocus_time_report))
+        .route(
+            "/api/v2/time-report/override",
+            axum::routing::put(refocus_save_time_report_override),
         )
         .route(
             "/api/v2/knowledge/collections",
@@ -837,6 +843,102 @@ async fn refocus_agent_connections(
         &last_seen,
         public_ingest_url.as_deref(),
     )))
+}
+
+#[derive(Debug, Deserialize)]
+struct TimeReportQuery {
+    from: NaiveDate,
+    to: NaiveDate,
+    #[serde(default)]
+    weekdays_only: bool,
+    /// Comma-separated projects or repositories to leave out of this request only.
+    #[serde(default)]
+    exclude_projects: String,
+    /// Comma-separated sources or agent prefixes (such as `claude-code`).
+    #[serde(default)]
+    exclude_sources: String,
+    #[serde(default)]
+    format: Option<String>,
+}
+
+fn comma_list(value: &str) -> Vec<String> {
+    value
+        .split(',')
+        .map(str::trim)
+        .filter(|item| !item.is_empty())
+        .take(50)
+        .map(str::to_owned)
+        .collect()
+}
+
+async fn refocus_time_report(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(input): Query<TimeReportQuery>,
+) -> Result<Response, ApiError> {
+    authorize_refocus(&state, &headers, "logs:read", false)?;
+    let profile = active_refocus_workspace(&state)?;
+    let filters = log_inbox_core::time_report::PeriodFilters {
+        weekdays_only: input.weekdays_only,
+        exclude_projects: comma_list(&input.exclude_projects),
+        exclude_sources: comma_list(&input.exclude_sources),
+    };
+    let store = state.store.clone();
+    let report = tokio::task::spawn_blocking(move || {
+        store.time_report(
+            &profile.id,
+            &profile.timezone,
+            input.from,
+            input.to,
+            filters,
+        )
+    })
+    .await
+    .map_err(|error| ApiError::internal(error.to_string()))?
+    .map_err(|error| ApiError::bad_request(error.to_string()))?;
+    if input.format.as_deref() == Some("csv") {
+        let filename = format!("time-report-{}-{}.csv", report.from, report.to);
+        return Ok((
+            [
+                (header::CONTENT_TYPE, "text/csv; charset=utf-8".to_owned()),
+                (
+                    header::CONTENT_DISPOSITION,
+                    format!("attachment; filename=\"{filename}\""),
+                ),
+            ],
+            log_inbox_core::time_report::to_csv(&report),
+        )
+            .into_response());
+    }
+    Ok(Json(report).into_response())
+}
+
+#[derive(Debug, Deserialize)]
+struct TimeReportOverrideRequest {
+    date: NaiveDate,
+    key: String,
+    minutes: Option<i64>,
+    description: Option<String>,
+}
+
+async fn refocus_save_time_report_override(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(input): Json<TimeReportOverrideRequest>,
+) -> Result<Json<Value>, ApiError> {
+    authorize_refocus(&state, &headers, "review:write", true)?;
+    let profile = active_refocus_workspace(&state)?;
+    state
+        .store
+        .save_time_report_override(
+            &profile.id,
+            input.date,
+            &input.key,
+            input.minutes,
+            input.description.as_deref(),
+        )
+        .map_err(|error| ApiError::bad_request(error.to_string()))?;
+    Ok(Json(json!({"saved": true})))
 }
 
 fn metadata_has_value(metadata: &serde_json::Map<String, Value>, field: &str) -> bool {
@@ -5407,6 +5509,14 @@ fn request_uses_https(headers: &HeaderMap) -> bool {
         .is_some_and(|origin| origin.starts_with("https://"))
 }
 
+async fn time_report_page() -> Response {
+    (
+        [(header::CACHE_CONTROL, "no-cache")],
+        Html(include_str!("../assets/time-report.html")),
+    )
+        .into_response()
+}
+
 async fn dashboard_page() -> Response {
     (
         [(header::CACHE_CONTROL, "no-cache")],
@@ -5419,6 +5529,8 @@ async fn dashboard_asset(AxumPath(name): AxumPath<String>) -> Response {
     let (content_type, body) = match name.as_str() {
         "daily.js" => ("text/javascript", include_str!("../assets/daily.js")),
         "daily-recap.js" => ("text/javascript", include_str!("../assets/daily-recap.js")),
+        "time-report.js" => ("text/javascript", include_str!("../assets/time-report.js")),
+        "time-report.css" => ("text/css", include_str!("../assets/time-report.css")),
         "daily-helpers.js" => (
             "text/javascript",
             include_str!("../assets/daily-helpers.js"),
@@ -5600,6 +5712,8 @@ mod knowledge_destination_tests {
             ("daily-navigation.js", "text/javascript"),
             ("daily-helpers.js", "text/javascript"),
             ("daily-recap.js", "text/javascript"),
+            ("time-report.js", "text/javascript"),
+            ("time-report.css", "text/css"),
             ("daily-references.js", "text/javascript"),
             ("daily-settings.js", "text/javascript"),
             ("daily.css", "text/css"),
@@ -8728,6 +8842,42 @@ mod knowledge_destination_tests {
         .await;
         assert_eq!(connections.status(), StatusCode::OK);
         let connections = response_json(connections).await;
+        let report_path = "/api/v2/time-report?from=2026-11-01&to=2026-11-30&weekdays_only=true&exclude_projects=log-inbox";
+        let locked = json_response(app.clone(), "GET", report_path, json!({}), None, None).await;
+        assert_eq!(locked.status(), StatusCode::UNAUTHORIZED);
+        let report = json_response(
+            app.clone(),
+            "GET",
+            report_path,
+            json!({}),
+            Some(&cookie),
+            None,
+        )
+        .await;
+        assert_eq!(report.status(), StatusCode::OK);
+        let report = response_json(report).await;
+        assert_eq!(report["filters"]["exclude_projects"], json!(["log-inbox"]));
+        assert_eq!(report["idle_gap_minutes"], 30);
+        let too_long = json_response(
+            app.clone(),
+            "GET",
+            "/api/v2/time-report?from=2026-10-01&to=2026-11-30",
+            json!({}),
+            Some(&cookie),
+            None,
+        )
+        .await;
+        assert_eq!(too_long.status(), StatusCode::BAD_REQUEST);
+        let unsafe_override = json_response(
+            app.clone(),
+            "PUT",
+            "/api/v2/time-report/override",
+            json!({"date": "2026-11-04", "key": "app\u{1f}", "minutes": 90}),
+            Some(&cookie),
+            None,
+        )
+        .await;
+        assert_eq!(unsafe_override.status(), StatusCode::FORBIDDEN);
         let agents = connections["agents"].as_array().unwrap();
         assert_eq!(
             agents

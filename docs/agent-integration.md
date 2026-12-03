@@ -197,3 +197,9 @@ content conflicts. Confirm the product from product navigation before reporting
 it. Do not submit a guessed product, generated Daily prose, secrets, source files,
 full diffs, or personal details. Artifact paths/digests are references; the service
 does not fetch them or treat a supplied digest as independent verification.
+
+## Time report
+
+`/time-report` on the dashboard turns recorded activity into rows of day × project (× `work_item` when reported) for a time sheet. Each row has a description, taken from the day's reviewed daily draft when one exists and otherwise from the reported outcomes, and an **estimated** time. Time is the span between consecutive updates of one session, ignoring gaps over 30 minutes and counting overlapping sessions once. Rows with only session start/stop signals get no time. Adjust hours and descriptions on the page; they are saved as overrides and never change the activity. Copy as table pastes into a spreadsheet; Download CSV gives `date,project,work_item,hours,hours_source,description`.
+
+The same data is available to a signed-in dashboard session at `GET /api/v2/time-report?from=YYYY-MM-DD&to=YYYY-MM-DD` (at most 31 days) with optional `weekdays_only=true`, comma-separated `exclude_projects` and `exclude_sources`, and `format=csv`. Exclusions apply to that request only; excluded work also stays out of descriptions. Projects come from metadata `product`, then `repo`, then `project`, so report those fields to get clean rows.

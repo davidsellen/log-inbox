@@ -133,6 +133,7 @@ async function boot() {
     $("unlock").hidden = Boolean(state.csrf);
     $("settings").hidden = false;
     $("dashboard-open").hidden = false;
+    $("time-report-open").hidden = false;
     $("dashboard-open").disabled = true;
     $("settings").disabled = true;
     await settings.loadWorkspaceSettings();

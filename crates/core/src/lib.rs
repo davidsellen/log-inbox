@@ -14,6 +14,7 @@ pub mod models;
 pub mod redaction;
 pub mod settings;
 pub mod store;
+pub mod time_report;
 pub mod workspace;
 
 /// Classify only SQLite lock contention, including errors wrapped with context.

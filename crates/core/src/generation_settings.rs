@@ -129,7 +129,7 @@ mod tests {
         drop(store);
         for _ in 0..2 {
             let upgraded = Store::open(path.clone()).unwrap();
-            assert_eq!(upgraded.schema_version().unwrap(), 29);
+            assert_eq!(upgraded.schema_version().unwrap(), 30);
             assert_eq!(
                 serde_json::to_value(upgraded.active_workspace_profile().unwrap().unwrap())
                     .unwrap(),

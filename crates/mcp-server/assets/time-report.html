@@ -1,0 +1,80 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Log Inbox · Time report</title>
+    <link rel="stylesheet" href="/assets/daily.css" />
+    <link rel="stylesheet" href="/assets/time-report.css" />
+  </head>
+  <body>
+    <header>
+      <div class="bar">
+        <a class="brand" href="/">Log Inbox</a>
+        <div class="actions">
+          <a class="header-link tr-header-link" href="/">Daily</a>
+        </div>
+      </div>
+    </header>
+    <main class="shell tr-shell">
+      <h1>Time report</h1>
+      <p class="subtle">
+        One row per day and project, from your recorded activity. Hours are
+        estimates from when agents were active; adjust them before you send the
+        report. Your changes never alter the activity itself.
+      </p>
+      <div id="tr-signin" class="notice" hidden>
+        Sign in on <a href="/">Daily</a> first, then come back here.
+      </div>
+      <form id="tr-controls" class="card tr-controls">
+        <div class="tr-presets" role="group" aria-label="Period">
+          <button type="button" data-preset="this-week">This week</button>
+          <button type="button" data-preset="last-week">Last week</button>
+          <button type="button" data-preset="this-month">This month</button>
+          <button type="button" data-preset="last-month">Last month</button>
+        </div>
+        <label>From <input id="tr-from" type="date" required /></label>
+        <label>To <input id="tr-to" type="date" required /></label>
+        <label class="tr-check"
+          ><input id="tr-weekdays" type="checkbox" checked /> Weekdays
+          only</label
+        >
+        <label class="tr-wide"
+          >Leave out projects
+          <input
+            id="tr-exclude"
+            type="text"
+            placeholder="for example log-inbox, personal"
+            autocomplete="off"
+        /></label>
+        <button id="tr-load" type="submit" class="primary">Show report</button>
+      </form>
+      <div id="tr-status" role="status" class="subtle"></div>
+      <section id="tr-summary" class="card" hidden>
+        <div class="tr-summary-head">
+          <h2>Totals</h2>
+          <div class="tr-export">
+            <button id="tr-copy" type="button">Copy as table</button>
+            <a id="tr-csv" class="button-link" href="#">Download CSV</a>
+          </div>
+        </div>
+        <table class="tr-totals">
+          <thead>
+            <tr>
+              <th scope="col">Project</th>
+              <th scope="col" class="num">Hours</th>
+              <th scope="col" class="num">Days</th>
+            </tr>
+          </thead>
+          <tbody id="tr-totals"></tbody>
+        </table>
+        <p id="tr-locked" class="subtle" hidden>
+          Changes are locked. Choose <strong>Unlock changes</strong> on Daily to
+          edit hours and descriptions.
+        </p>
+      </section>
+      <section id="tr-days"></section>
+    </main>
+    <script type="module" src="/assets/time-report.js"></script>
+  </body>
+</html>

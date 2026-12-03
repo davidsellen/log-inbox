@@ -1176,6 +1176,22 @@ impl Store {
             transaction.execute("INSERT INTO schema_migrations(version,name,applied_at) VALUES(29,'reviewed Knowledge write journal',?1)", params![Utc::now().to_rfc3339()])?;
             transaction.commit()?;
         }
+        if current < 30 {
+            let transaction = conn.transaction()?;
+            transaction.execute_batch(
+                "CREATE TABLE IF NOT EXISTS time_report_overrides (
+                    workspace_id TEXT NOT NULL REFERENCES workspace_profiles(id) ON DELETE CASCADE,
+                    local_date TEXT NOT NULL,
+                    row_key TEXT NOT NULL,
+                    minutes INTEGER CHECK(minutes IS NULL OR minutes BETWEEN 0 AND 1440),
+                    description TEXT,
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY(workspace_id, local_date, row_key)
+                );",
+            )?;
+            transaction.execute("INSERT INTO schema_migrations(version,name,applied_at) VALUES(30,'time report owner overrides',?1)", params![Utc::now().to_rfc3339()])?;
+            transaction.commit()?;
+        }
         ensure_foreign_key_integrity(&conn)?;
         Ok(())
     }
@@ -2715,10 +2731,10 @@ mod tests {
     #[test]
     fn applies_versioned_schema_migrations_idempotently() {
         let store = temp_store();
-        assert_eq!(store.schema_version().expect("version reads"), 29);
+        assert_eq!(store.schema_version().expect("version reads"), 30);
 
         store.initialize().expect("reinitialization succeeds");
-        assert_eq!(store.schema_version().expect("version remains"), 29);
+        assert_eq!(store.schema_version().expect("version remains"), 30);
     }
 
     #[test]
@@ -2786,7 +2802,7 @@ mod tests {
         let verification = store
             .create_verified_backup(&backup_path)
             .expect("backup succeeds");
-        assert_eq!(verification.schema_version, 29);
+        assert_eq!(verification.schema_version, 30);
         assert_eq!(verification.event_count, 1);
         assert_eq!(verification.integrity_check, "ok");
         assert!(store.create_verified_backup(&backup_path).is_err());
