@@ -163,63 +163,104 @@
                 <div class="actions">
                   <button id="edit-draft" hidden>Edit draft</button>
                   <button id="save-candidate" hidden>Save edits</button>
-                  <button id="generate" class="primary">Create draft</button>
                 </div>
               </div>
-              <div
-                id="generation-model-control"
-                class="generation-model-control"
+              <p id="draft-intro" class="draft-intro">
+                Turn today's notes and activity into a draft you can edit.
+              </p>
+              <div class="draft-start">
+                <button id="generate" class="primary">Create draft</button>
+                <p class="subtle draft-safety">
+                  Nothing is written to your daily note until you review and
+                  confirm.
+                </p>
+              </div>
+              <section
+                id="signal-precheck"
+                class="notice info"
+                aria-labelledby="signal-precheck-text"
+                hidden
               >
-                <label class="field"
-                  >Preparation<select id="generation-preparation-mode">
-                    <option value="source_based">
-                      Source reports (no model)
-                    </option>
-                    <option value="semantic">Human summary (Semantic)</option>
-                  </select></label
-                >
-                <span id="next-generation-model" class="subtle"></span>
-                <button type="button" id="generation-model-change">
-                  Change model
-                </button>
-                <div id="generation-model-options" hidden>
-                  <label class="field"
-                    >Model for this attempt<select
-                      id="generation-model-picker"
-                    ></select
-                  ></label>
-                  <button type="button" id="generation-model-reset">
-                    Use saved default
+                <p id="signal-precheck-text">
+                  Today's activity has no work summaries yet, only session
+                  start/stop signals. An AI summary would be thin.
+                </p>
+                <div class="actions">
+                  <button id="signal-precheck-record" class="primary">
+                    Use activity list
                   </button>
-                  <button type="button" id="generation-manage-link">
-                    Manage models in Settings
-                  </button>
+                  <button id="signal-precheck-continue">Create anyway</button>
                 </div>
-                <p
-                  id="generation-model-notice"
-                  class="subtle"
-                  role="status"
-                ></p>
-                <p id="draft-generation-model" class="subtle" hidden></p>
-                <p id="attempt-generation-model" class="subtle" hidden></p>
-              </div>
+              </section>
+              <details id="draft-options" class="draft-options">
+                <summary>
+                  Draft options
+                  <span id="draft-options-summary" class="subtle"></span>
+                </summary>
+                <div
+                  id="generation-model-control"
+                  class="generation-model-control"
+                >
+                  <label class="field"
+                    >Draft style<select id="generation-preparation-mode">
+                      <option value="semantic">AI summary</option>
+                      <option value="source_based">
+                        Activity list (no AI)
+                      </option>
+                    </select></label
+                  >
+                  <span id="next-generation-model" class="subtle"></span>
+                  <button type="button" id="generation-model-change">
+                    Change model
+                  </button>
+                  <div id="generation-model-options" hidden>
+                    <label class="field"
+                      >Model for this attempt<select
+                        id="generation-model-picker"
+                      ></select
+                    ></label>
+                    <button type="button" id="generation-model-reset">
+                      Use saved default
+                    </button>
+                    <button type="button" id="generation-manage-link">
+                      Manage models in Settings
+                    </button>
+                  </div>
+                  <p
+                    id="generation-model-notice"
+                    class="subtle"
+                    role="status"
+                  ></p>
+                  <p id="draft-generation-model" class="subtle" hidden></p>
+                  <p id="attempt-generation-model" class="subtle" hidden></p>
+                  <div class="destination-row">
+                    <span class="field-label">Saves to</span>
+                    <span id="destination" class="destination subtle"></span>
+                  </div>
+                </div>
+              </details>
               <section
                 id="generation-status"
                 class="notice"
                 role="status"
                 hidden
               >
+                <strong id="generation-heading" tabindex="-1" hidden></strong>
                 <span id="generation-message"></span>
-                <button id="view-generation" hidden>View running day</button>
-                <button id="cancel-generation" hidden>Cancel generation</button>
-                <button id="retry-generation" hidden>Retry preparation</button>
-                <button id="generation-repair-settings" hidden>
-                  Generation settings
-                </button>
-                <button id="browse-activity">Browse activity</button>
-                <details id="generation-error" hidden>
-                  <summary>Error details</summary>
+                <div class="actions generation-actions">
+                  <button id="view-generation" hidden>View running day</button>
+                  <button id="cancel-generation" hidden>Cancel</button>
+                  <button id="retry-generation" hidden>Try again</button>
+                </div>
+                <details id="generation-error" class="diagnostics" hidden>
+                  <summary>Technical details</summary>
                   <div id="generation-error-text"></div>
+                  <div class="actions">
+                    <button id="generation-repair-settings" hidden>
+                      Generation settings
+                    </button>
+                    <button id="browse-activity">Browse activity</button>
+                  </div>
                 </details>
               </section>
               <section
@@ -269,9 +310,8 @@
 
               <div id="readable-draft"></div>
               <div id="candidate"></div>
-              <details id="file-details">
-                <summary id="file-details-label">Destination</summary>
-                <div id="destination" class="destination subtle"></div>
+              <details id="file-details" hidden>
+                <summary id="file-details-label">Preview</summary>
                 <pre id="preview" hidden></pre>
               </details>
               <div id="draft-save" class="draft-save" hidden>
@@ -312,16 +352,12 @@
             </section>
             <section class="card" id="activity-card">
               <div class="card-head">
-                <h2 id="activity-title">Evidence</h2>
+                <h2 id="activity-title">Today's activity</h2>
                 <span id="evidence-count" class="subtle"></span>
               </div>
 
-              <details id="activity-details" open>
-                <summary>Review source events and include or omit them</summary>
-                <p class="subtle">
-                  Automated activity stays available even if draft preparation
-                  fails. Reviewing individual items is optional.
-                </p>
+              <details id="activity-details">
+                <summary>Choose what to include (optional)</summary>
                 <div class="activity-navigation">
                   <input
                     id="activity-search"

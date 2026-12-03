@@ -173,8 +173,12 @@ export function createGenerationModels({ app, api, openSettings }) {
     if (mode !== "semantic") $("generation-model-options").hidden = true;
     $("next-generation-model").textContent =
       mode === "source_based"
-        ? "Source-based preparation · review grouping · No model used"
-        : `Next generation uses ${label(selection)}${choices.has(app.date) ? " · this attempt only" : key(selection) !== key(data?.default) ? " · retry selection" : " · saved default"}`;
+        ? "No AI model is used for an activity list."
+        : `Model: ${label(selection)}${choices.has(app.date) ? " · this attempt only" : key(selection) !== key(data?.default) ? " · retry selection" : " · saved default"}`;
+    $("draft-options-summary").textContent =
+      mode === "source_based"
+        ? "· Activity list (no AI)"
+        : `· AI summary · ${label(selection)}`;
     $("generation-model-change").disabled =
       busy || Boolean(app.overview?.active_generation);
     $("generation-model-picker").disabled =
@@ -182,22 +186,29 @@ export function createGenerationModels({ app, api, openSettings }) {
     fillModels($("generation-model-picker"), key(selection));
     $("generation-model-notice").textContent =
       mode === "source_based"
-        ? "Source reports only. Choose Human summary for a short paragraph and Done/Pending topics for daily review or meetings."
+        ? "Lists today's reported work grouped by workstream. Choose AI summary for a short paragraph with Done and Pending topics."
         : error
           ? `${error} Existing drafts remain available.`
           : connection(selection?.connection_id)?.external &&
               !connection(selection?.connection_id)?.consent
             ? "This external connection needs consent in Settings → Generation before it can receive activity."
             : connection(selection?.connection_id)?.external
-              ? "Activity and link metadata go to this external service. Your manual-note prose and reference-note excerpts stay local."
-              : "Prepares a short paragraph and Done/Pending topics. Review the summary against its supporting reports before saving.";
+              ? "Activity details are sent to this service; your notes stay on this machine."
+              : "Writes a short paragraph with Done and Pending topics. You review it before anything is saved.";
+    // Warnings must not hide inside a closed disclosure.
+    if (
+      error ||
+      (connection(selection?.connection_id)?.external &&
+        !connection(selection?.connection_id)?.consent)
+    )
+      $("draft-options").open = true;
     const provenance = app.data?.generation_provenance;
     $("draft-generation-model").hidden = !app.data?.current_revision;
     $("draft-generation-model").textContent =
       provenance?.preparation_mode === "source_based"
-        ? "Current draft: Source-based preparation · review grouping · No model used"
+        ? "Current draft: Activity list · no AI used"
         : provenance?.model
-          ? `Current draft: Semantic · ${label(provenance)}`
+          ? `Current draft: AI summary · ${label(provenance)}`
           : app.data?.current_revision?.origin === "manual"
             ? "Manual notes · no model used"
             : app.data?.current_revision?.content?.schema_version === 2
@@ -207,9 +218,9 @@ export function createGenerationModels({ app, api, openSettings }) {
     $("attempt-generation-model").hidden = !attempt?.model_selection;
     $("attempt-generation-model").textContent =
       attempt?.model_selection?.preparation_mode === "source_based"
-        ? "Attempt: Source-based · No model used"
+        ? "Last attempt: Activity list · no AI used"
         : attempt?.model_selection?.model
-          ? `Attempt used ${label(attempt.model_selection)}`
+          ? `Last attempt used ${label(attempt.model_selection)}`
           : "";
   }
   function editConnection(id = "") {

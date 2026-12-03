@@ -6,6 +6,7 @@ import {
   action,
   identityLabel,
   reviewedFactText,
+  isLifecycleSignal,
 } from "./daily-helpers.js";
 import { createNavigation } from "./daily-navigation.js";
 import { createReferenceNotes } from "./daily-references.js";
@@ -246,8 +247,7 @@ function renderDaily() {
     month: "long",
     day: "numeric",
   });
-  $("destination").textContent =
-    `Markdown destination: ${data.destination_path}`;
+  $("destination").textContent = data.destination_path || "";
   const freshness =
     data.candidate_freshness === "update_available"
       ? " · New evidence is available"
@@ -277,9 +277,9 @@ function renderDaily() {
     "Generate a candidate to see the exact Markdown preview.";
   $("preview").hidden = !data.current_revision;
   $("draft-save").hidden = !data.current_revision;
-  $("file-details-label").textContent = data.current_revision
-    ? "Preview file"
-    : "Destination";
+  $("file-details").hidden = !data.current_revision;
+  $("file-details-label").textContent = "Preview file";
+  $("draft-intro").hidden = Boolean(data.current_revision);
   const apply = data.apply_status;
   const pending = apply && apply.state !== "finalized";
   const invalidContext = state.contextDetails?.status === "invalid";
@@ -650,9 +650,8 @@ function renderCandidateEditor(content) {
   if (!content) {
     const p = document.createElement("div");
     p.className = "empty";
-    p.textContent =
-      "Create a draft from your notes and included activity. Reviewing each activity is optional.";
     root.append(p);
+    p.hidden = true;
     return;
   }
   if (!content.workstreams.length) {
@@ -728,8 +727,20 @@ function renderEvidence(events, decisions, deferrals) {
   const decisionsById = new Map(decisions.map((item) => [item.event_id, item]));
   const deferralsById = new Map(deferrals.map((item) => [item.event_id, item]));
   const deferredCount = deferrals.length;
+  const signalCount = events.filter(isLifecycleSignal).length;
+  const workCount = events.length - signalCount;
   $("evidence-count").textContent =
-    `${events.length} events${deferredCount ? ` · ${deferredCount} left for later` : ""}`;
+    `${workCount} work update${workCount === 1 ? "" : "s"}${signalCount ? ` · ${signalCount} session signal${signalCount === 1 ? "" : "s"}` : ""}${deferredCount ? ` · ${deferredCount} left for later` : ""}`;
+  // Session start/stop pings fold into one group so reported work comes first.
+  const signals = document.createElement("details");
+  signals.className = "signal-group";
+  signals.append(
+    el(
+      "summary",
+      "subtle",
+      `${signalCount} session signal${signalCount === 1 ? "" : "s"} (started · turn ended · ended)`,
+    ),
+  );
   if (!events.length) {
     root.append(el("div", "empty", "No automated evidence for this day."));
     filterActivity();
@@ -771,7 +782,7 @@ function renderEvidence(events, decisions, deferrals) {
       "modules",
       "work_item",
       "pull_request",
-      "task_id",
+      "branch",
     ]
       .filter((field) => effective[field] != null && effective[field] !== "")
       .map(
@@ -789,7 +800,7 @@ function renderEvidence(events, decisions, deferrals) {
     const details = document.createElement("details");
     details.className = "evidence-details";
     const summary = document.createElement("summary");
-    summary.textContent = "Incoming metadata and corrections";
+    summary.textContent = "Details";
     details.append(summary);
     const received = el("div", "subtle", "Received from agent");
     const receivedData = document.createElement("pre");
@@ -979,8 +990,9 @@ function renderEvidence(events, decisions, deferrals) {
       );
       row.append(controls);
     }
-    root.append(row);
+    (isLifecycleSignal(event) ? signals : root).append(row);
   }
+  if (signalCount) root.append(signals);
   refreshEvidenceToolbar();
   filterActivity();
 }
@@ -1016,6 +1028,11 @@ function filterActivity() {
     row.removeAttribute("aria-current");
   }
   const rows = activityRows();
+  const signals = document.querySelector("#evidence .signal-group");
+  if (signals && query)
+    signals.open = [...signals.querySelectorAll(".evidence-item")].some(
+      (row) => !row.hidden,
+    );
   $("activity-position").textContent = `${rows.length} matching items`;
   $("activity-empty").hidden = rows.length > 0 || !query;
   $("activity-previous").disabled = !rows.length;
@@ -1037,6 +1054,8 @@ function moveActivity(direction) {
       : Math.max(0, Math.min(rows.length - 1, current + direction));
   rows.forEach((row) => row.removeAttribute("aria-current"));
   const row = rows[index];
+  const group = row.closest("details.signal-group");
+  if (group) group.open = true;
   row.setAttribute("aria-current", "true");
   const panel = $("evidence");
   panel.scrollTop +=
@@ -1188,7 +1207,7 @@ async function generate(referenceMode, contextAdjustments, retry = false) {
   render();
   notice("");
   $("generation-status").hidden = false;
-  $("generation-message").textContent = "Starting a new preparation attempt…";
+  $("generation-message").textContent = "Starting…";
   try {
     const result = await api(`/api/v2/daily/${date}/generate`, {
       method: "POST",
@@ -1583,6 +1602,24 @@ function hasPendingChanges() {
   );
 }
 
+// An AI summary of start/stop pings alone is thin and spends a model call, so
+// say so first and offer the activity list instead.
+function requestDraft() {
+  const events = state.data?.automated_evidence?.events || [];
+  const signalsOnly =
+    $("generation-preparation-mode").value === "semantic" &&
+    events.length > 0 &&
+    events.every(isLifecycleSignal);
+  if (signalsOnly && state.precheckDate !== state.date) {
+    state.precheckDate = state.date;
+    renderGeneration();
+    $("signal-precheck-record").focus();
+    return;
+  }
+  state.precheckDate = null;
+  generate();
+}
+
 async function useActivityRecord() {
   if (state.saving || hasPendingChanges()) return;
   state.saving = true;
@@ -1750,10 +1787,14 @@ function renderCandidate(content) {
 
 function renderGeneration() {
   generationModels.renderDaily();
+  $("signal-precheck").hidden = state.precheckDate !== state.date;
+  $("signal-precheck-record").disabled = !state.csrf || state.saving;
+  $("signal-precheck-continue").disabled = !state.csrf || state.saving;
   const applied = state.data?.day?.review_status === "applied";
   if (applied) {
     $("generation-status").hidden = true;
     $("reference-recovery").hidden = true;
+    document.querySelector("#draft-card .draft-start").hidden = false;
     return;
   }
   const active = activeAttempt();
@@ -1772,12 +1813,27 @@ function renderGeneration() {
   $("retry-generation").disabled = !state.csrf || state.saving;
   if (legacyFailure)
     $("generation-message").textContent =
-      "Previous preparation did not finish. Your notes are safe. Try again when ready.";
+      "The last attempt didn't finish. Your notes, activity and earlier draft are unchanged.";
   $("cancel-generation").hidden = !runningAttempt(attempt);
   $("cancel-generation").disabled = !state.csrf;
   $("view-generation").hidden = !active || active.local_date === state.date;
-  $("generation-error").hidden = !attempt?.error;
-  $("generation-error-text").textContent = attempt?.error || "";
+  const failedState =
+    !active &&
+    (legacyFailure ||
+      ["failed", "timed_out", "interrupted"].includes(attempt?.state));
+  $("generation-status").classList.toggle("error", failedState);
+  $("generation-status").setAttribute("role", failedState ? "alert" : "status");
+  $("generation-heading").hidden = !failedState;
+  // The failure card carries its own actions; one "Try again" is enough.
+  document.querySelector("#draft-card .draft-start").hidden =
+    failedState && !state.data?.current_revision;
+  $("generation-heading").textContent = "Couldn't write a summary this time.";
+  if (failedState && attempt?.id && state.focusedFailure !== attempt.id) {
+    state.focusedFailure = attempt.id;
+    requestAnimationFrame(() => $("generation-heading").focus());
+  }
+  $("generation-error").hidden = !failedState && !attempt?.error;
+  $("generation-error-text").textContent = failureDetails(attempt);
   $("generation-repair-settings").hidden = !attempt?.error && !state.retryError;
   renderAttemptMessage(attempt);
   const needsReferenceRecovery =
@@ -1804,12 +1860,9 @@ function renderGeneration() {
     state.data?.day?.review_status === "dismissed";
   $("generate").textContent = active
     ? "Preparing draft…"
-    : legacyFailure ||
-        (attempt && !["succeeded", "completed"].includes(attempt.state))
-      ? "Try again"
-      : state.data?.current_revision
-        ? "Regenerate"
-        : "Create draft";
+    : state.data?.current_revision
+      ? "Regenerate"
+      : "Create draft";
   if (active) {
     $("regenerate-context").disabled = true;
     $("compare-context").disabled = true;
@@ -1828,9 +1881,11 @@ function renderGeneration() {
   }
   let activityAction = $("use-activity-record");
   if (!activityAction) {
-    activityAction = action("Use activity record", useActivityRecord);
+    activityAction = action("Use activity list", useActivityRecord, {
+      primary: true,
+    });
     activityAction.id = "use-activity-record";
-    $("generation-status").insertBefore(activityAction, $("generation-error"));
+    $("retry-generation").before(activityAction);
   }
   activityAction.hidden =
     !!active ||
@@ -1899,41 +1954,62 @@ function renderAttemptMessage(attempt) {
     const stage =
       {
         queued: "Waiting to start",
-        preparing: "Preparing sources",
-        preparing_sources: "Preparing source-based draft · No model used",
-        requesting_model: "Writing draft",
-        requesting_model_fallback: "Retrying smaller groups one at a time",
-        saving: "Saving prepared draft",
-        validating: "Checking draft",
-      }[attempt.stage] || "Preparing draft";
+        preparing: "Gathering your activity",
+        preparing_sources: "Building the activity list",
+        requesting_model: "Writing your draft",
+        requesting_model_fallback: "Writing your draft in smaller parts",
+        saving: "Saving your draft",
+        validating: "Checking your draft",
+      }[attempt.stage] || "Writing your draft";
     const groups =
       Number.isInteger(attempt.total_groups) && attempt.total_groups > 0
-        ? ` · ${attempt.completed_groups || 0} of ${attempt.total_groups} groups complete`
+        ? ` · step ${Math.min((attempt.completed_groups || 0) + 1, attempt.total_groups)} of ${attempt.total_groups}`
         : "";
     const references =
       attempt.reference_mode === "none" ? " Without reference notes." : "";
-    const failed =
-      attempt.failure_code === "reference_context_invalid"
-        ? "Reference notes need attention"
-        : attempt.state === "canceled"
-          ? "Preparation cancelled"
-          : attempt.state === "interrupted"
-            ? "Preparation was interrupted"
-            : attempt.state === "timed_out"
-              ? "Preparation took too long"
-              : "Preparation failed";
-    $("generation-message").textContent = runningAttempt(attempt)
-      ? `${stage}${other}${groups} · ${elapsed}s elapsed${attempt.timeout_seconds ? ` · ${attempt.timeout_seconds}s limit` : ""}.${references} You can leave and return.`
-      : attempt.state === "succeeded"
-        ? "Draft ready to review. Nothing has been written."
-        : `${failed}. Your notes are safe.`;
-    if (!runningAttempt(attempt) && attempt.failure_code === "database_busy")
-      $("generation-message").textContent =
-        "The database was busy. Retry preparation; your notes and previous draft are unchanged.";
-    if (!runningAttempt(attempt) && attempt.finished_at)
-      $("generation-message").textContent +=
-        ` Last attempt: ${new Date(attempt.finished_at).toLocaleString()}.`;
+    const message = $("generation-message");
+    if (runningAttempt(attempt)) {
+      message.textContent = `${stage}${other}…${groups}.${references} You can leave this page; it keeps going. `;
+      // The timer stays visual only so the status region announces stage changes.
+      const timer = el("span", "subtle", `${elapsed}s`);
+      timer.setAttribute("aria-hidden", "true");
+      message.append(timer);
+    } else if (attempt.state === "succeeded") {
+      message.textContent = "Draft ready to review. Nothing has been written.";
+    } else if (attempt.state === "canceled") {
+      message.textContent =
+        "Cancelled. Your notes, activity and earlier draft are unchanged.";
+    } else if (attempt.failure_code === "reference_context_invalid") {
+      message.textContent =
+        "Reference notes need attention. Your notes, activity and earlier draft are unchanged.";
+    } else {
+      message.textContent =
+        attempt.failure_code === "database_busy"
+          ? "The database was busy. Your notes, activity and earlier draft are unchanged."
+          : attempt.state === "timed_out"
+            ? "It took too long this time. Your notes, activity and earlier draft are unchanged."
+            : "Your notes, activity and earlier draft are unchanged.";
+    }
   }
+}
+
+/// The raw server message and attempt facts stay available, but only under
+/// Technical details; the visible copy never asks the owner to diagnose a model.
+function failureDetails(attempt) {
+  if (!attempt) return "";
+  const parts = [];
+  if (attempt.finished_at)
+    parts.push(
+      `Last attempt: ${new Date(attempt.finished_at).toLocaleString()}`,
+    );
+  const model = attempt.model_selection;
+  if (model?.model)
+    parts.push(
+      `Model: ${[model.connection_name || model.provider, model.model].filter(Boolean).join(" / ")}`,
+    );
+  if (attempt.failure_code) parts.push(`Code: ${attempt.failure_code}`);
+  if (attempt.error) parts.push(attempt.error);
+  return parts.join("\n");
 }
 
 function renderIntake(intake) {
@@ -2275,7 +2351,15 @@ function bindDailyEvents() {
   );
   $("day").addEventListener("change", (event) => selectDay(event.target.value));
   $("dismiss").addEventListener("click", toggleDismiss);
-  $("generate").addEventListener("click", generate);
+  $("generate").addEventListener("click", requestDraft);
+  $("signal-precheck-continue").addEventListener("click", () => {
+    state.precheckDate = null;
+    generate();
+  });
+  $("signal-precheck-record").addEventListener("click", () => {
+    state.precheckDate = null;
+    useActivityRecord();
+  });
   $("regenerate-context").addEventListener("click", regenerateWithContext);
   $("compare-context").addEventListener("click", startComparison);
   $("comparison-form").addEventListener("submit", submitComparison);

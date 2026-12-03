@@ -153,3 +153,13 @@ export function reviewedFactText(fact, excluded) {
     ? visible.map((clause) => clause.text).join("; ")
     : null;
 }
+
+// A lifecycle signal says only that an agent session started, ended or
+// finished a turn; it carries no work outcome to summarize.
+export function isLifecycleSignal(event) {
+  const type = event?.metadata?.event_type;
+  if (type === "start" || type === "session_end") return true;
+  return /^[\w .-]{1,40} (turn completed|session started|session ended)\.?$/i.test(
+    (event?.message || "").trim(),
+  );
+}

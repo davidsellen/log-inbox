@@ -1,7 +1,7 @@
 :root {
   color-scheme: light;
   --ink: #17211d;
-  --muted: #63736c;
+  --muted: #56655f;
   --line: #d6ded9;
   --bg: #f5f7f6;
   --card: #fff;
@@ -254,9 +254,78 @@ button.primary:not(:disabled):hover {
   margin: 0 0 16px;
 }
 .notice.error {
-  border-color: #e1aaaa;
-  color: var(--red);
-  background: #fff2f2;
+  border: 2px solid var(--red);
+  color: var(--ink);
+  background: #fff;
+}
+.notice.info {
+  border-color: #c9d9ec;
+  color: var(--ink);
+  background: #eef4fb;
+}
+.notice .actions,
+.generation-actions {
+  justify-content: flex-start;
+  margin-top: 10px;
+}
+#generation-heading {
+  display: block;
+  font-size: 1.05rem;
+  margin-bottom: 4px;
+}
+#generation-heading:focus {
+  outline: 2px solid var(--green);
+  outline-offset: 2px;
+}
+#generation-error-text {
+  white-space: pre-line;
+  overflow-wrap: anywhere;
+  margin: 8px 0;
+}
+#generation-error .actions {
+  justify-content: flex-start;
+}
+.draft-intro {
+  margin: 0 0 12px;
+}
+.draft-start {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+  margin-bottom: 16px;
+}
+.draft-start #generate {
+  min-height: 44px;
+  min-width: 180px;
+}
+.draft-safety {
+  margin: 0;
+}
+.draft-options {
+  border-top: 1px solid var(--line);
+  padding-top: 10px;
+  margin-bottom: 16px;
+}
+.draft-options > summary {
+  cursor: pointer;
+  font-weight: 600;
+}
+.draft-options > summary .subtle {
+  font-weight: 400;
+}
+.destination-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  align-items: baseline;
+  margin-top: 0.6rem;
+}
+.destination-row .destination {
+  margin-top: 0;
+}
+.field-label {
+  font-weight: 600;
 }
 .reference-recovery h3 {
   margin: 0 0 6px;
@@ -1112,4 +1181,13 @@ dialog::backdrop {
     flex-wrap: wrap;
     gap: 8px;
   }
+}
+.signal-group {
+  border-top: 1px solid var(--line);
+  padding-top: 8px;
+  margin-top: 4px;
+}
+.signal-group > summary {
+  cursor: pointer;
+  min-height: 32px;
 }
