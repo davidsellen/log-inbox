@@ -11,35 +11,58 @@
     <header>
       <div class="bar">
         <a class="brand" href="/">Log Inbox</a>
-        <div class="actions">
-          <button id="tr-daily" class="header-link">Daily</button>
-        </div>
+        <nav class="actions" aria-label="Pages">
+          <a class="header-link" href="/">Daily</a>
+          <a class="header-link" href="/time-report" aria-current="page"
+            >Time report</a
+          >
+        </nav>
       </div>
     </header>
     <main class="shell tr-shell">
-      <h1>Time report</h1>
-      <p class="subtle">
-        One row per day and project, from your recorded activity. Hours are
-        estimates from when agents were active; adjust them before you send the
-        report. Your changes never alter the activity itself.
-      </p>
-      <div id="tr-signin" class="notice" hidden>
-        Sign in on <a href="/">Daily</a> first, then come back here.
+      <div>
+        <h1>Time report</h1>
+        <p class="subtle tr-intro">
+          One row per day and project, ready for your time sheet. Hours are
+          estimated from when your agents reported progress, so they are a lower
+          bound: meetings and work without agent updates are not counted. Adjust
+          anything before you send it; your changes never alter the activity.
+        </p>
       </div>
-      <form id="tr-controls" class="card tr-controls">
+      <div id="tr-signin" class="notice" hidden>
+        You're signed out. <a href="/">Sign in on Daily</a>, then come back to
+        this page.
+      </div>
+      <div id="tr-offline" class="notice error" hidden>
+        Log Inbox could not be reached.
+        <button id="tr-retry" type="button">Try again</button>
+      </div>
+      <form id="tr-controls" class="card tr-controls" novalidate>
         <div class="tr-presets" role="group" aria-label="Period">
-          <button type="button" data-preset="this-week">This week</button>
-          <button type="button" data-preset="last-week">Last week</button>
-          <button type="button" data-preset="this-month">This month</button>
-          <button type="button" data-preset="last-month">Last month</button>
+          <button type="button" data-preset="this-week" aria-pressed="false">
+            This week
+          </button>
+          <button type="button" data-preset="last-week" aria-pressed="false">
+            Last week
+          </button>
+          <button type="button" data-preset="this-month" aria-pressed="false">
+            This month
+          </button>
+          <button type="button" data-preset="last-month" aria-pressed="false">
+            Last month
+          </button>
         </div>
-        <label>From <input id="tr-from" type="date" required /></label>
-        <label>To <input id="tr-to" type="date" required /></label>
+        <label class="field"
+          >From <input id="tr-from" type="date" required
+        /></label>
+        <label class="field"
+          >To <input id="tr-to" type="date" required
+        /></label>
         <label class="tr-check"
           ><input id="tr-weekdays" type="checkbox" checked /> Weekdays
           only</label
         >
-        <label class="tr-wide"
+        <label class="field tr-wide"
           >Leave out projects
           <input
             id="tr-exclude"
@@ -48,16 +71,30 @@
             autocomplete="off"
         /></label>
         <button id="tr-load" type="submit" class="primary">Show report</button>
+        <p id="tr-form-error" class="tr-form-error" role="alert" hidden></p>
       </form>
       <div id="tr-status" role="status" class="subtle"></div>
-      <section id="tr-summary" class="card" hidden>
+      <div id="tr-locked" class="notice" hidden>
+        Editing is locked. <a href="/">Unlock changes on Daily</a>, then reload
+        this page.
+      </div>
+      <section
+        id="tr-summary"
+        class="card"
+        hidden
+        aria-labelledby="tr-totals-title"
+      >
         <div class="tr-summary-head">
-          <h2>Totals</h2>
+          <h2 id="tr-totals-title">Totals</h2>
           <div class="tr-export">
             <button id="tr-copy" type="button">Copy as table</button>
-            <a id="tr-csv" class="button-link" href="#">Download CSV</a>
+            <button id="tr-csv" type="button">Download CSV</button>
           </div>
         </div>
+        <p id="tr-stale" class="notice" hidden>
+          The period or filters changed. Choose <strong>Show report</strong> to
+          update before copying or downloading.
+        </p>
         <table class="tr-totals">
           <thead>
             <tr>
@@ -68,13 +105,22 @@
           </thead>
           <tbody id="tr-totals"></tbody>
         </table>
-        <p id="tr-locked" class="subtle" hidden>
-          Changes are locked. Choose <strong>Unlock changes</strong> on Daily to
-          edit hours and descriptions.
-        </p>
+        <div class="tr-summary-foot">
+          <p id="tr-ai-help" class="subtle">
+            <strong>Rewrite with AI</strong> turns a row's reported outcomes
+            into a plain sentence using your default Daily model. Only those
+            outcomes are sent, with secrets removed. It never replaces text you
+            wrote unless you confirm.
+          </p>
+          <button
+            id="tr-signals"
+            type="button"
+            class="link-button"
+            hidden
+          ></button>
+        </div>
       </section>
-      <button id="tr-signals" type="button" class="tr-signals" hidden></button>
-      <section id="tr-days"></section>
+      <div id="tr-days"></div>
     </main>
     <script type="module" src="/assets/time-report.js"></script>
   </body>

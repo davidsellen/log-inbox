@@ -5,23 +5,54 @@
   max-width: 1000px;
   margin: 0 auto;
 }
-.tr-shell h1 {
-  margin: 8px 0 0;
+.tr-intro {
+  max-width: 70ch;
 }
+a.header-link {
+  display: inline-flex;
+  align-items: center;
+  padding: 0 0.8rem;
+  border-radius: 7px;
+  font-weight: 650;
+  text-decoration: none;
+}
+a.header-link:hover {
+  background: #ffffff12;
+  text-decoration: underline;
+}
+a.header-link[aria-current="page"] {
+  text-decoration: underline;
+  text-underline-offset: 6px;
+}
+
+/* Controls */
 .tr-controls {
   display: flex;
   flex-wrap: wrap;
   gap: 12px 16px;
   align-items: flex-end;
 }
-.tr-controls label {
+.tr-controls input:not([type="checkbox"]),
+.tr-row-fields input,
+.tr-row-fields textarea {
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  padding: 9px;
+  background: #fff;
+  min-height: 44px;
+  font: inherit;
+}
+.tr-controls label.field,
+.tr-row-fields label.field {
   display: flex;
   flex-direction: column;
   gap: 4px;
+  font-weight: 650;
 }
-.tr-controls .tr-check {
-  flex-direction: row;
+.tr-check {
+  display: flex;
   align-items: center;
+  gap: 8px;
   min-height: 44px;
 }
 .tr-wide {
@@ -33,35 +64,54 @@
   gap: 8px;
   width: 100%;
 }
+.tr-presets [aria-pressed="true"] {
+  background: var(--green-soft);
+  border-color: var(--green);
+  color: var(--green);
+}
+.tr-form-error {
+  width: 100%;
+  margin: 0;
+  color: var(--red);
+  font-weight: 600;
+}
+
+/* Buttons */
+.quiet {
+  font-weight: 600;
+  padding: 0.4rem 0.7rem;
+  min-height: 44px;
+}
+.link-button {
+  background: transparent;
+  border-color: transparent;
+  color: var(--green);
+  font-weight: 600;
+  padding: 0.4rem 0.4rem;
+  min-height: 44px;
+  text-decoration: underline;
+}
+.tr-export > * {
+  min-height: 44px;
+}
+
+/* Totals */
 .tr-summary-head,
 .tr-day-head,
 .tr-row-head {
   display: flex;
   flex-wrap: wrap;
   gap: 8px 12px;
-  align-items: baseline;
+  align-items: center;
   justify-content: space-between;
 }
-.tr-summary-head h2,
-.tr-day-head h2 {
+.tr-summary-head h2 {
   margin: 0;
-  font-size: 1.1rem;
 }
 .tr-export {
   display: flex;
   gap: 8px;
   align-items: center;
-}
-.button-link {
-  display: inline-flex;
-  align-items: center;
-  min-height: 44px;
-  padding: 0 14px;
-  border: 1px solid var(--line);
-  border-radius: 8px;
-  color: var(--ink);
-  text-decoration: none;
-  background: var(--card);
 }
 .tr-totals {
   width: 100%;
@@ -71,41 +121,85 @@
 .tr-totals th,
 .tr-totals td {
   text-align: left;
-  padding: 6px 8px;
+  padding: 10px 8px;
   border-bottom: 1px solid var(--line);
+}
+.tr-totals th[scope="col"] {
+  font-size: 13px;
+  color: var(--muted);
+  font-weight: 650;
 }
 .tr-totals .num {
   text-align: right;
   font-variant-numeric: tabular-nums;
+  white-space: nowrap;
 }
 .tr-sum th,
 .tr-sum td {
   font-weight: 700;
+  border-top: 2px solid var(--ink);
   border-bottom: 0;
 }
-.tr-days,
+.tr-summary-foot {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 16px;
+  align-items: center;
+  justify-content: space-between;
+  margin-top: 12px;
+}
+.tr-summary-foot p {
+  margin: 0;
+  max-width: 70ch;
+}
+
+/* Days and rows */
 #tr-days {
   display: flex;
   flex-direction: column;
-  gap: 16px;
+  gap: 12px;
+}
+.tr-day.card {
+  padding: 16px 20px;
+}
+.tr-day-title {
+  display: flex;
+  flex-direction: column;
+}
+.tr-day-title h3 {
+  margin: 0;
+}
+.tr-day-actions,
+.tr-row-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+  align-items: center;
+}
+.tr-day-actions {
+  margin-left: auto;
 }
 .tr-rows {
   list-style: none;
   padding: 0;
-  margin: 12px 0 0;
+  margin: 8px 0 0;
   display: flex;
   flex-direction: column;
-  gap: 16px;
+  gap: 12px;
 }
 .tr-row {
   border-top: 1px solid var(--line);
-  padding-top: 12px;
+  padding-top: 10px;
 }
 .tr-row-head {
   justify-content: flex-start;
 }
 .tr-evidence {
   margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  min-height: 44px;
+  color: var(--green);
 }
 .tr-tag {
   background: var(--green-soft);
@@ -113,33 +207,112 @@
   padding: 0 6px;
   font-size: 13px;
 }
+.tr-source {
+  font-size: 13px;
+  padding: 1px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  color: var(--muted);
+}
+[data-source="owner"] .tr-source {
+  background: var(--green-soft);
+  color: var(--green);
+  border-color: #adc7b9;
+}
+[data-source="ai"] .tr-source {
+  background: #eef4fb;
+  border-color: #c9d9ec;
+  color: var(--ink);
+}
+[data-source="signals"] .tr-source {
+  color: var(--amber);
+  border-color: #e3bd71;
+}
+.tr-row[data-source="owner"] input[type="number"] {
+  border-color: var(--green);
+}
 .tr-row-fields {
   display: grid;
-  grid-template-columns: 110px 1fr;
-  gap: 12px;
+  grid-template-columns: 96px 1fr;
+  gap: 8px 12px;
   margin-top: 8px;
 }
-.tr-row-fields label {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  font-size: 14px;
+.tr-row-fields input[type="number"] {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
 }
 .tr-row-fields textarea {
   width: 100%;
   resize: vertical;
 }
-.tr-row-foot {
-  display: flex;
-  gap: 12px;
-  align-items: center;
-  margin-top: 6px;
+.tr-row-fields :focus-visible {
+  outline-offset: 1px;
 }
+.tr-row-actions {
+  grid-column: 2;
+}
+.tr-estimate {
+  font-size: 13px;
+  font-weight: 400;
+  color: var(--muted);
+}
+.tr-saved.is-error {
+  color: var(--red);
+  font-weight: 600;
+}
+
 @media (max-width: 600px) {
+  .tr-controls > label:not(.tr-check),
+  .tr-controls .primary {
+    flex: 1 1 100%;
+  }
+  .tr-presets {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+  }
   .tr-row-fields {
     grid-template-columns: 1fr;
   }
+  .tr-row-actions {
+    grid-column: 1;
+  }
+  .tr-evidence {
+    margin-left: 0;
+    flex-basis: 100%;
+  }
+  .tr-day-actions {
+    margin-left: 0;
+    width: 100%;
+  }
+  .tr-controls input,
+  .tr-row-fields input,
+  .tr-row-fields textarea {
+    font-size: 16px;
+  }
 }
-.tr-signals {
-  align-self: flex-start;
+
+@media print {
+  header,
+  #tr-controls,
+  .tr-export,
+  .tr-summary-foot,
+  .tr-row-actions,
+  .tr-day-actions,
+  .tr-evidence,
+  #tr-status {
+    display: none;
+  }
+  body {
+    background: #fff;
+  }
+  .card {
+    border: 0;
+    padding: 0;
+    break-inside: avoid;
+  }
+  textarea,
+  input {
+    border: 0 !important;
+    resize: none;
+  }
 }

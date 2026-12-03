@@ -196,18 +196,26 @@ fn first_sentence(text: &str) -> String {
 }
 
 /// Outcome text of the reviewed draft's workstreams that cite this row's events.
-fn note_description(revision: &Value, event_ids: &BTreeSet<&str>) -> Option<String> {
+/// Only workstreams whose same-day evidence belongs to this row alone are used,
+/// so a cross-project workstream never puts another project's work in a row.
+fn note_description(
+    revision: &Value,
+    event_ids: &BTreeSet<&str>,
+    day_ids: &BTreeSet<&str>,
+) -> Option<String> {
     let mut parts = Vec::new();
     for workstream in revision.get("workstreams")?.as_array()? {
-        let cites = workstream
+        let cited = workstream
             .get("evidence_event_ids")
             .and_then(Value::as_array)
-            .is_some_and(|ids| {
+            .map(|ids| {
                 ids.iter()
                     .filter_map(Value::as_str)
-                    .any(|id| event_ids.contains(id))
-            });
-        if !cites {
+                    .filter(|id| day_ids.contains(id))
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        if cited.is_empty() || !cited.iter().all(|id| event_ids.contains(id)) {
             continue;
         }
         let outcomes = workstream
@@ -318,6 +326,10 @@ pub fn build_day(
         }
     }
     let observed_minutes = merge_minutes(spans.values().flatten().copied().collect());
+    let day_ids = events
+        .iter()
+        .map(|event| event.id.as_str())
+        .collect::<BTreeSet<_>>();
 
     let rows = groups
         .into_iter()
@@ -332,7 +344,7 @@ pub fn build_day(
             let note = (!filtered)
                 .then_some(revision)
                 .flatten()
-                .and_then(|revision| note_description(revision, &ids));
+                .and_then(|revision| note_description(revision, &ids, &day_ids));
             let mut flags = vec!["estimate"];
             if lifecycle_only {
                 flags.push("lifecycle_only");
@@ -439,6 +451,27 @@ impl Store {
                     if let Some(row) = day.rows.iter_mut().find(|row| row.key == key) {
                         row.override_minutes = minutes;
                         row.override_description = description;
+                    } else {
+                        // Attribution changed after the owner edited this row: keep
+                        // their values visible instead of dropping them.
+                        let (project, work_item) =
+                            key.split_once('\u{1f}').unwrap_or((key.as_str(), ""));
+                        let at = window.start_utc;
+                        day.rows.push(TimeReportRow {
+                            key: key.clone(),
+                            date,
+                            project: project.to_owned(),
+                            work_item: (!work_item.is_empty()).then(|| work_item.to_owned()),
+                            description: String::new(),
+                            description_source: "owner",
+                            observed_minutes: None,
+                            first_seen: at,
+                            last_seen: at,
+                            event_ids: Vec::new(),
+                            flags: vec!["orphaned"],
+                            override_minutes: minutes,
+                            override_description: description,
+                        });
                     }
                 }
                 if !day.rows.is_empty() || day.excluded_events > 0 {
@@ -509,7 +542,8 @@ pub fn to_csv(report: &TimeReport) -> String {
             value
         }
     }
-    let mut out = String::from("date,project,work_item,hours,hours_source,description\n");
+    // The byte-order mark lets Excel open non-ASCII text (å, ä, ö) correctly.
+    let mut out = String::from("\u{feff}date,project,work_item,hours,hours_source,description\n");
     for day in &report.days {
         for row in day
             .rows
@@ -682,6 +716,41 @@ mod tests {
         assert_eq!(app.observed_minutes, Some(15));
         assert_eq!(app.description, "Fixed the export timeout.");
         assert_eq!(app.description_source, "daily_note");
+    }
+
+    #[test]
+    fn shared_workstreams_do_not_leak_into_another_projects_row() {
+        let events = vec![
+            event(
+                "a",
+                "2026-11-04T10:00:00Z",
+                "codex/a",
+                "Fixed app export",
+                json!({"repo": "app"}),
+            ),
+            event(
+                "t",
+                "2026-11-04T11:00:00Z",
+                "codex/a",
+                "Tuned tools cache",
+                json!({"repo": "tools"}),
+            ),
+        ];
+        let revision = json!({"workstreams": [
+            {"title": "Both", "evidence_event_ids": ["a", "t"], "outcome": [{"text": "Fixed app export and tuned tools."}]},
+            {"title": "App", "evidence_event_ids": ["a"], "outcome": [{"text": "Shipped the app export fix."}]}
+        ]});
+        let day = build_day(
+            date(),
+            &events,
+            Some(&revision),
+            &PeriodFilters::default(),
+            false,
+        );
+        let app = day.rows.iter().find(|row| row.project == "app").unwrap();
+        assert_eq!(app.description, "Shipped the app export fix.");
+        let tools = day.rows.iter().find(|row| row.project == "tools").unwrap();
+        assert_eq!(tools.description_source, "activity");
     }
 
     #[test]

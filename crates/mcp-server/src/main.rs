@@ -464,6 +464,10 @@ fn build_router(state: AppState) -> Router {
         )
         .route("/api/v2/time-report", get(refocus_time_report))
         .route(
+            "/api/v2/time-report/rewrite",
+            axum::routing::post(refocus_rewrite_time_report),
+        )
+        .route(
             "/api/v2/time-report/override",
             axum::routing::put(refocus_save_time_report_override),
         )
@@ -911,6 +915,115 @@ async fn refocus_time_report(
             .into_response());
     }
     Ok(Json(report).into_response())
+}
+
+#[derive(Debug, Deserialize)]
+struct TimeReportRewriteRequest {
+    date: NaiveDate,
+    /// Row keys to rewrite; all work rows of the day when empty.
+    #[serde(default)]
+    keys: Vec<String>,
+    /// Also replace descriptions the owner already edited.
+    #[serde(default)]
+    force: bool,
+}
+
+/// Rewrite a day's row descriptions with the default Daily model and save them
+/// as owner-editable overrides. Hours and evidence are unchanged.
+async fn refocus_rewrite_time_report(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(input): Json<TimeReportRewriteRequest>,
+) -> Result<Json<Value>, ApiError> {
+    authorize_refocus(&state, &headers, "draft:generate", true)?;
+    let profile = active_refocus_workspace(&state)?;
+    let report = state
+        .store
+        .time_report(
+            &profile.id,
+            &profile.timezone,
+            input.date,
+            input.date,
+            log_inbox_core::time_report::PeriodFilters::default(),
+        )
+        .map_err(|error| ApiError::bad_request(error.to_string()))?;
+    let candidates = report
+        .days
+        .into_iter()
+        .flat_map(|day| day.rows)
+        .filter(|row| {
+            !row.flags.contains(&"lifecycle_only")
+                && !row.event_ids.is_empty()
+                && (input.keys.is_empty() || input.keys.contains(&row.key))
+        })
+        .collect::<Vec<_>>();
+    let (rows, kept): (Vec<_>, Vec<_>) = candidates
+        .into_iter()
+        .partition(|row| input.force || row.override_description.is_none());
+    let mut skipped = kept.into_iter().map(|row| row.key).collect::<Vec<_>>();
+    let mut rows = rows;
+    if rows.len() > 12 {
+        skipped.extend(rows.split_off(12).into_iter().map(|row| row.key));
+    }
+    if rows.is_empty() {
+        return Err(ApiError::bad_request(
+            "Nothing to rewrite: these rows already have your own description",
+        ));
+    }
+    let resolved = providers::resolve(&state, &profile.id, None, None)
+        .await?
+        .ok_or_else(|| {
+            ApiError::unprocessable("Choose a default model under Settings → Generation first")
+        })?;
+    let mut inputs = Vec::with_capacity(rows.len());
+    for row in &rows {
+        let events = state
+            .store
+            .get_events_by_ids(&row.event_ids)
+            .map_err(|error| ApiError::internal(error.to_string()))?;
+        let reports = events
+            .iter()
+            .rev()
+            .filter(|event| !log_inbox_core::time_report::is_lifecycle_signal(event))
+            .map(|event| {
+                log_inbox_core::redaction::redact_text(
+                    event
+                        .metadata
+                        .get("outcome")
+                        .and_then(Value::as_str)
+                        .unwrap_or(&event.message),
+                )
+            })
+            .collect();
+        inputs.push(llm::TimeSheetRowInput {
+            project: row.project.clone(),
+            work_item: row.work_item.clone(),
+            reports,
+        });
+    }
+    let descriptions = llm::describe_time_sheet_rows(&resolved.config, &inputs)
+        .await
+        .map_err(ApiError::unprocessable)?;
+    let mut saved = Vec::new();
+    for (row, description) in rows.iter().zip(descriptions) {
+        state
+            .store
+            .save_time_report_override(
+                &profile.id,
+                input.date,
+                &row.key,
+                row.override_minutes,
+                Some(&description),
+            )
+            .map_err(|error| ApiError::internal(error.to_string()))?;
+        saved.push(json!({"key": row.key, "description": description}));
+    }
+    Ok(Json(json!({
+        "rows": saved,
+        "skipped_keys": skipped,
+        "model": resolved.provenance["model"],
+        "provider": resolved.provenance["provider"],
+    })))
 }
 
 #[derive(Debug, Deserialize)]

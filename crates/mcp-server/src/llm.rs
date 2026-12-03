@@ -13229,3 +13229,119 @@ mod tests {
         );
     }
 }
+
+/// One time-report row to describe: the project, an optional work item and the
+/// reported outcomes behind it (already redacted at ingest, bounded here).
+pub(crate) struct TimeSheetRowInput {
+    pub project: String,
+    pub work_item: Option<String>,
+    pub reports: Vec<String>,
+}
+
+const TIME_SHEET_MAX_ROWS: usize = 12;
+const TIME_SHEET_MAX_REPORTS: usize = 8;
+const TIME_SHEET_REPORT_CHARS: usize = 400;
+const TIME_SHEET_DESCRIPTION_CHARS: usize = 220;
+
+/// Rewrite activity reports into one plain time-sheet sentence per row.
+pub(crate) async fn describe_time_sheet_rows(
+    config: &LlmConfig,
+    rows: &[TimeSheetRowInput],
+) -> Result<Vec<String>, String> {
+    if rows.is_empty() || rows.len() > TIME_SHEET_MAX_ROWS {
+        return Err(format!(
+            "Rewrite between 1 and {TIME_SHEET_MAX_ROWS} rows at a time"
+        ));
+    }
+    let listed = rows
+        .iter()
+        .enumerate()
+        .map(|(index, row)| {
+            let reports = row
+                .reports
+                .iter()
+                .take(TIME_SHEET_MAX_REPORTS)
+                .map(|report| {
+                    let report = report.split_whitespace().collect::<Vec<_>>().join(" ");
+                    format!(
+                        "  - {}",
+                        report
+                            .chars()
+                            .take(TIME_SHEET_REPORT_CHARS)
+                            .collect::<String>()
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            json!({"row": index, "project": row.project, "work_item": row.work_item}).to_string()
+                + "\n"
+                + &reports
+        })
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    let prompt = format!(
+        "Write the description field of a work time sheet. For each row below, write one or two plain sentences (at most {TIME_SHEET_DESCRIPTION_CHARS} characters) saying what was done for that project, in past tense, for a manager or client to read. Use only facts in the row's reports. Leave out commit hashes, branch names, file paths, test counts, tool names and agent or session wording. Do not invent results; if work is unfinished, say so briefly.\n\n{listed}"
+    );
+    let indexes = (0..rows.len()).collect::<Vec<_>>();
+    let format = json!({"type":"json_schema","json_schema":{"name":"time_sheet","strict":true,"schema":{
+        "type":"object","additionalProperties":false,"required":["rows"],
+        "properties":{"rows":{"type":"array","minItems":rows.len(),"maxItems":rows.len(),"items":{
+            "type":"object","additionalProperties":false,"required":["row","description"],
+            "properties":{
+                "row":{"type":"integer","enum":indexes},
+                "description":{"type":"string","minLength":1,"maxLength":TIME_SHEET_DESCRIPTION_CHARS}
+            }}}}
+    }}});
+    let client = config.client()?;
+    let response =
+        request_model_with_format(&client, config, prompt, 0, format, 1024, false).await?;
+    parse_time_sheet_rows(&response, rows.len())
+}
+
+fn parse_time_sheet_rows(response: &str, count: usize) -> Result<Vec<String>, String> {
+    let value: Value = serde_json::from_str(response.trim())
+        .map_err(|_| "The model did not return time-sheet descriptions".to_owned())?;
+    let mut descriptions = vec![None; count];
+    for item in value["rows"].as_array().into_iter().flatten() {
+        let (Some(row), Some(text)) = (item["row"].as_u64(), item["description"].as_str()) else {
+            continue;
+        };
+        let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        if let Some(slot) = descriptions.get_mut(row as usize)
+            && slot.is_none()
+            && !text.is_empty()
+        {
+            *slot = Some(
+                text.chars()
+                    .take(TIME_SHEET_DESCRIPTION_CHARS)
+                    .collect::<String>(),
+            );
+        }
+    }
+    descriptions
+        .into_iter()
+        .collect::<Option<Vec<_>>>()
+        .ok_or_else(|| "The model skipped a row; try again".to_owned())
+}
+
+#[cfg(test)]
+mod time_sheet_tests {
+    use super::*;
+
+    #[test]
+    fn time_sheet_answers_need_every_row_once_and_are_bounded() {
+        let ok = parse_time_sheet_rows(
+            r#"{"rows":[{"row":1,"description":"Fixed  export."},{"row":0,"description":"Reviewed PR."}]}"#,
+            2,
+        )
+        .unwrap();
+        assert_eq!(ok, ["Reviewed PR.", "Fixed export."]);
+        assert!(parse_time_sheet_rows(r#"{"rows":[{"row":0,"description":"x"}]}"#, 2).is_err());
+        assert!(parse_time_sheet_rows("not json", 1).is_err());
+        let long = format!(
+            r#"{{"rows":[{{"row":0,"description":"{}"}}]}}"#,
+            "a".repeat(400)
+        );
+        assert_eq!(parse_time_sheet_rows(&long, 1).unwrap()[0].len(), 220);
+    }
+}
