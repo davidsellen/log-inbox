@@ -38,7 +38,15 @@ with a consistent `id` and/or HTTP(S) `url` are also supported; contradictory
 objects and multi-identity lists do not authorize a merge. A task can inherit its
 one unambiguous external identity across start/completion events. With no external
 identity, an exact feature branch can associate related tasks; common integration
-branches do not. Branch names alone never join distinct explicit work items.
+branches do not. A task that reports several feature branches is split per branch;
+its events on integration branches stay with the task. `project` stands in for
+`repo` when only the folder name is known. Branch names alone never join distinct
+explicit work items.
+
+Lifecycle hooks (for example a Claude Code `Stop` hook) should send `repo` and
+`branch`, and put a short, bounded outcome in `message` (such as the first few
+hundred characters of the agent's final reply, with code removed). A fixed string
+like "turn completed" gives the daily recap nothing to summarize.
 
 Describe what changed and why in `message`, and retain the actual scope of checks
 in `tests` or `validation`. Keep accepted plans, implementation, verification,
