@@ -273,6 +273,14 @@ Current local delivery: [accepted-work KB capture](#accepted-work-kb-capture--20
 
 ### Current delivery: make Daily understandable
 
+#### Personal pilot result — 2026-12-03
+
+- 23 active days (2026-11-02 to 2026-12-02), 1,013 events, 23 applied daily notes. All 66 Apply operations finalized; no database repair, proposal-folder cleanup, data loss or authorization blocker. The M3 exit gate passes.
+- 30 manual preparations, median about 3 s; two `model_content_invalid` failures recovered by retry.
+- 22 of 23 notes were usable as written. Dec 2 listed only lifecycle timestamps because its hook events carried no outcome or repo; fixed in 274ba0f (hook excerpt plus repo, branch-split grouping, all-workstream recap with one corrective retry). Dec 2 needs regeneration and a fresh Apply.
+- Not measured: no revision was edited before Apply, so review effort and factual-edit rate are unknown, and no worksheet was kept. Compare Knowledge was never run, so M4 and recall stay gated.
+- Delivered alongside: calmer Daily draft flow (e824ed4) and Settings → Connect an agent with ready setup per agent type (db17eab).
+
 The explicit **Use activity record** recovery path provides a model-independent, owner-requested record after failure. It preserves original activity in collapsed groups, labels the output as not AI-summarized, and reuses reviewed Apply. This is a completion path, not evidence that AI latency or quality has passed the personal-pilot gate.
 
 Prioritize reliable generation and direct actions on Daily before expanding Knowledge. Persist attempts, recover interrupted work, show actual stage/elapsed time and actionable failure, and allow exact-attempt cancellation. Keep one active operation and no hidden manual backlog. Accepted generation runs independently of browser navigation; the UI follows server state.
@@ -282,6 +290,16 @@ Make the current revision readable before editing, offer Copy summary, and prese
 Use bounded intake receipt aggregates and content-free timing diagnostics. The opt-in [generation benchmark](generation-performance.md) separates real-model measurement from deterministic workflow tests. Real-day speed/quality comparisons and the ten-day pilot remain validation work; implementation alone does not satisfy those gates.
 
 The service operates on a workspace available to its Docker host. Signing in from another device does not make that device's local folder available. Synchronization, if needed, remains an explicitly configured external responsibility.
+
+#### Space, time and Daily entry point — 2026-12-04
+
+- Space replaces the Projects admin and Knowledge plans: a product › feature tree that grows from agent metadata, tended optionally like a vault (rename, merge, move, fold, remove, history, Markdown pages). Merges resolve at read time; events are never rewritten.
+- Quick add and Daily notes share one line (`[Product › Feature] text 45m`), stored as owner events; the duration is optional on Daily. One entry shows on Daily, in the Time report and in Space.
+- Time report grouped by Space with Days and Week views; hours come from event timestamps and stay editable.
+- Daily is the entry point: date bar, My notes, activity grouped by Space ("Open in Space"), draft including notes.
+- Space Start over (rebuild from events, 24 h restore that keeps text written since) and Delete for good (page plus its agent reports; owner notes and text kept).
+- Glossary at `docs/glossary.md` and `/glossary`.
+- Next: vault optional (no-vault first run, Copy and Mark as reviewed), then export and sync.
 
 ## Recall and navigation delivery
 
@@ -1696,7 +1714,7 @@ Exit gate: recovery, idempotency, preserved-content, authorization and containme
 - [x] Show selected-day status, late-event updates and evidence-expiry warnings. Daily keeps its quiet date-focused layout. An optional [compact Dashboard](specs/dashboard.md#compact-dashboard) shows preparation state, recent review links and bounded model timing samples without treating historical pending rows as queued work.
 - [x] Preserve edited candidates on new evidence; implement dismiss/reopen and retention-safe revisions/amendments.
 - [x] Coordinate cleanup across raw data, handled bodies, indexes, audit data and recovery copies.
-- [ ] Run a ten-active-day personal pilot using the [pilot guide](pilot.md); record correctness, review burden and operational problems.
+- [x] Run a ten-active-day personal pilot using the [pilot guide](pilot.md); record correctness, review burden and operational problems. See [pilot result](#personal-pilot-result--2026-12-03).
 
 Exit gate: the pilot needs no database repair or manual proposal-folder cleanup, and no loss/authorization blocker remains.
 
@@ -1725,6 +1743,38 @@ Exit gate: representative cases show improved factual usefulness or reduced edit
 
 ### M5 — Broader Integration, Only When Justified
 
+- [ ] Add a read-only, authenticated period activity JSON API for time-report
+  preparation (requested 2026-10-23). Accept inclusive dates, workspace timezone,
+  optional weekdays-only selection and exclusions by repository, product/module
+  or source; for example, exclude `log-inbox` before grouping and summarizing.
+  Return each selected date with a concise work description, confirmed project/module,
+  source event IDs and missing/ambiguous-evidence flags. Echo the effective filters.
+  Read retained activity even before an Obsidian daily note exists; reuse existing
+  evidence and attribution rules. Exclusions apply only to the request and preserve
+  original evidence. Bound output and disclose incomplete/expired evidence.
+  Revised 2026-12-03 after the pilot: this is a **time report**, not only an API.
+  Rows are date × project (× `work_item` when reported) with a description and
+  *observed activity time*: spans from event timestamps per session, split at idle
+  gaps over 30 minutes, merged across overlapping sessions so parallel agents count
+  once, always labelled as an estimate. Days with only lifecycle pings get no
+  proposed time. Applied daily notes are the preferred description source. A
+  dashboard Time report page lets the owner adjust hours and descriptions as
+  overrides (evidence unchanged) and copy or download CSV; a read-only agent tool
+  returns the same rows. Destination work-order mappings still need owner review.
+  Acceptance covers month-to-date selection, timezone boundaries, mixed projects,
+  excluded-only/empty days, exclusion leakage, provenance and read authorization,
+  overlapping sessions counted once, idle-gap splitting and ping-only days.
+  Delivered 2026-12-03 (review-hardened): hours are labelled estimated observed
+  agent activity (a lower bound); daily-note text is used for a row only when the
+  workstream's evidence belongs to that row alone; Rewrite with AI uses the
+  consented default model on redacted outcomes and never overwrites owner text
+  without confirmation; overrides that no longer match a row stay visible.
+  Follow-ups by value: lock a submitted period, project → client/work-order
+  mapping with a billable flag, week grid with targets, manual rows for work
+  without agents, a rounding policy, an Unassigned triage queue, export presets
+  (Excel sv-SE, Harvest, Toggl), midnight-spanning sessions, and a read-only
+  agent tool behind a separate read credential.
+  External time-report submission remains a separate integration.
 - [x] Add UI-managed local/custom model presets, connection/capability testing, encrypted credentials and explicit activity-egress consent. Saved defaults and one-attempt Daily choices are documented in [generation models](generation-models.md). Reference excerpts remain local; broader cloud-excerpt consent and guided preferences remain gated.
 - [ ] Add versioned configuration import/export without secrets or Markdown content; review destination changes after import.
 - [ ] Add the optional first-run host setup helper for workspace validation, identity/security generation and Compose startup; no ongoing workflow features.
