@@ -1260,6 +1260,67 @@ impl Store {
             transaction.execute("INSERT INTO schema_migrations(version,name,applied_at) VALUES(32,'space backfill state',?1)", params![Utc::now().to_rfc3339()])?;
             transaction.commit()?;
         }
+        if current < 33 {
+            // SQLite cannot alter a CHECK: rebuild the tables. Foreign keys must be
+            // off while the parent table is swapped (the pragma is a no-op inside
+            // a transaction), then verified before commit.
+            conn.pragma_update(None, "foreign_keys", "OFF")?;
+            let result = (|| -> Result<()> {
+                let transaction = conn.transaction()?;
+                transaction.execute_batch(
+                    "CREATE TABLE space_nodes_new (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        workspace_id TEXT NOT NULL REFERENCES workspace_profiles(id) ON DELETE CASCADE,
+                        parent_id INTEGER REFERENCES space_nodes(id),
+                        kind TEXT NOT NULL CHECK(kind IN ('product','feature','group')),
+                        name TEXT NOT NULL,
+                        name_norm TEXT NOT NULL,
+                        created_at TEXT NOT NULL,
+                        archived_at TEXT,
+                        body_md TEXT,
+                        source_note_path TEXT,
+                        source_digest TEXT,
+                        tags_json TEXT
+                    );
+                    INSERT INTO space_nodes_new(id,workspace_id,parent_id,kind,name,name_norm,created_at,archived_at)
+                        SELECT id,workspace_id,parent_id,kind,name,name_norm,created_at,archived_at FROM space_nodes;
+                    DROP TABLE space_nodes;
+                    ALTER TABLE space_nodes_new RENAME TO space_nodes;
+                    CREATE UNIQUE INDEX idx_space_nodes_unique_name
+                        ON space_nodes(workspace_id, COALESCE(parent_id, 0), name_norm)
+                        WHERE archived_at IS NULL;
+                    CREATE INDEX idx_space_nodes_source_note
+                        ON space_nodes(workspace_id, source_note_path)
+                        WHERE source_note_path IS NOT NULL;
+                    CREATE TABLE space_tidy_log_new (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        workspace_id TEXT NOT NULL REFERENCES workspace_profiles(id) ON DELETE CASCADE,
+                        action TEXT NOT NULL CHECK(action IN ('rename','merge','move','learn_path','import')),
+                        node_id INTEGER,
+                        payload_json TEXT NOT NULL,
+                        created_at TEXT NOT NULL,
+                        undone_at TEXT
+                    );
+                    INSERT INTO space_tidy_log_new(id,workspace_id,action,node_id,payload_json,created_at,undone_at)
+                        SELECT id,workspace_id,action,node_id,payload_json,created_at,undone_at FROM space_tidy_log;
+                    DROP TABLE space_tidy_log;
+                    ALTER TABLE space_tidy_log_new RENAME TO space_tidy_log;
+                    CREATE TABLE IF NOT EXISTS kb_import_runs (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        workspace_id TEXT NOT NULL REFERENCES workspace_profiles(id) ON DELETE CASCADE,
+                        started_at TEXT NOT NULL,
+                        finished_at TEXT,
+                        summary_json TEXT
+                    );",
+                )?;
+                ensure_foreign_key_integrity(&transaction)?;
+                transaction.execute("INSERT INTO schema_migrations(version,name,applied_at) VALUES(33,'space vault import: groups, notes and import runs',?1)", params![Utc::now().to_rfc3339()])?;
+                transaction.commit()?;
+                Ok(())
+            })();
+            conn.pragma_update(None, "foreign_keys", "ON")?;
+            result?;
+        }
         ensure_foreign_key_integrity(&conn)?;
         Ok(())
     }
@@ -2820,10 +2881,10 @@ mod tests {
     #[test]
     fn applies_versioned_schema_migrations_idempotently() {
         let store = temp_store();
-        assert_eq!(store.schema_version().expect("version reads"), 32);
+        assert_eq!(store.schema_version().expect("version reads"), 33);
 
         store.initialize().expect("reinitialization succeeds");
-        assert_eq!(store.schema_version().expect("version remains"), 32);
+        assert_eq!(store.schema_version().expect("version remains"), 33);
     }
 
     #[test]
@@ -2891,7 +2952,7 @@ mod tests {
         let verification = store
             .create_verified_backup(&backup_path)
             .expect("backup succeeds");
-        assert_eq!(verification.schema_version, 32);
+        assert_eq!(verification.schema_version, 33);
         assert_eq!(verification.event_count, 1);
         assert_eq!(verification.integrity_check, "ok");
         assert!(store.create_verified_backup(&backup_path).is_err());

@@ -450,6 +450,7 @@ fn build_router(state: AppState) -> Router {
             "/api/v2/space/hints/dismiss",
             post(refocus_space_dismiss_hint),
         )
+        .route("/api/v2/space/import", post(refocus_space_import))
         .route("/api/v2/space/{id}", get(refocus_space_node))
         .route("/assets/{name}", get(dashboard_asset))
         .route("/favicon.ico", get(favicon))
@@ -1087,11 +1088,12 @@ fn known_space_names(state: &AppState, workspace: &str) -> Vec<(String, Vec<Stri
         .iter()
         .filter(|node| node.kind == "product")
         .map(|product| {
-            let features = snapshot
-                .nodes
-                .iter()
-                .filter(|node| node.parent_id == Some(product.id))
+            let features = log_inbox_core::space::subtree(&snapshot, product.id)
+                .into_iter()
+                .skip(1)
+                .filter_map(|id| snapshot.nodes.iter().find(|node| node.id == id))
                 .map(|node| node.name.clone())
+                .take(60)
                 .collect();
             (product.name.clone(), features)
         })
@@ -1105,6 +1107,7 @@ async fn refocus_space(
     authorize_refocus(&state, &headers, "logs:read", false)?;
     let profile = active_refocus_workspace(&state)?;
     let store = state.store.clone();
+    let workspace = state.workspace.clone();
     let body = tokio::task::spawn_blocking(move || -> anyhow::Result<Value> {
         // One-time (per version) learn from the last 90 days of events.
         if let Err(error) = log_inbox_core::space::backfill_if_needed(&store, &profile.id, 90) {
@@ -1125,11 +1128,7 @@ async fn refocus_space(
             .nodes
             .iter()
             .map(|node| {
-                let ids = if node.kind == "product" {
-                    log_inbox_core::space::subtree(&snapshot, node.id)
-                } else {
-                    vec![node.id]
-                };
+                let ids = log_inbox_core::space::subtree(&snapshot, node.id);
                 let rollup = activity.rollup(&ids);
                 json!({
                     "id": node.id,
@@ -1151,7 +1150,11 @@ async fn refocus_space(
                 })
             })
             .collect::<Vec<_>>();
-        Ok(json!({"nodes": nodes, "variant_hints": hints}))
+        let import = json!({
+            "vault_connected": space_vault_connected(&workspace),
+            "has_run": log_inbox_core::space::import_has_run(&store, &profile.id)?,
+        });
+        Ok(json!({"nodes": nodes, "variant_hints": hints, "import": import}))
     })
     .await
     .map_err(|error| ApiError::internal(error.to_string()))?
@@ -1178,20 +1181,18 @@ async fn refocus_space_node(
             &snapshot,
             Utc::now(),
         )?;
-        let ids = if node.kind == "product" {
-            log_inbox_core::space::subtree(&snapshot, node.id)
-        } else {
-            vec![node.id]
-        };
+        let ids = log_inbox_core::space::subtree(&snapshot, node.id);
         let rollup = activity.rollup(&ids);
+        let (body_md, source_note_path) =
+            log_inbox_core::space::node_note(&store, &profile.id, node.id)?;
         let children = snapshot
             .nodes
             .iter()
             .filter(|child| child.parent_id == Some(node.id))
             .map(|child| {
                 json!({
-                    "id": child.id, "name": child.name, "is_new": child.is_new,
-                    "minutes_this_week": activity.rollup(&[child.id]).minutes,
+                    "id": child.id, "name": child.name, "is_new": child.is_new, "kind": child.kind,
+                    "minutes_this_week": activity.rollup(&log_inbox_core::space::subtree(&snapshot, child.id)).minutes,
                 })
             })
             .collect::<Vec<_>>();
@@ -1209,6 +1210,7 @@ async fn refocus_space_node(
                 "id": node.id, "parent_id": node.parent_id, "kind": node.kind,
                 "name": node.name, "is_new": node.is_new, "created_at": node.created_at,
                 "parent_name": node.parent_id.and_then(|p| snapshot.nodes.iter().find(|n| n.id == p)).map(|p| p.name.clone()),
+                "body_md": body_md, "source_note_path": source_note_path,
             },
             "last_activity": space_date(rollup.last_activity, &profile.timezone),
             "minutes_this_week": rollup.minutes,
@@ -1225,6 +1227,43 @@ async fn refocus_space_node(
     .map_err(|error| ApiError::internal(error.to_string()))?;
     body.map(Json)
         .ok_or_else(|| ApiError::not_found("space node not found"))
+}
+
+/// The notes folder counts as connected when the mounted workspace holds at
+/// least one of the default import folders.
+fn space_vault_connected(workspace: &InspectedWorkspace) -> bool {
+    let Ok(inspected) = InspectedWorkspace::inspect(workspace.canonical_root()) else {
+        return false;
+    };
+    log_inbox_core::space::DEFAULT_IMPORT_ROOTS
+        .iter()
+        .any(|root| inspected.directory().is_dir(root))
+}
+
+async fn refocus_space_import(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    authorize_refocus(&state, &headers, "settings:write", true)?;
+    let profile = active_refocus_workspace(&state)?;
+    if !space_vault_connected(&state.workspace) {
+        return Err(ApiError::conflict(
+            "No notes folder is connected, so there is nothing to import.",
+        )
+        .with_code("vault_not_connected"));
+    }
+    let store = state.store.clone();
+    let root = state.workspace.canonical_root().to_path_buf();
+    let summary = tokio::task::spawn_blocking(move || {
+        log_inbox_core::space::import_vault(&store, &profile.id, &root, &[])
+    })
+    .await
+    .map_err(|error| ApiError::internal(error.to_string()))?
+    .map_err(|error| {
+        tracing::warn!(%error, "space import failed");
+        space_write_error(error)
+    })?;
+    Ok(Json(summary.to_json()))
 }
 
 fn space_tidy_json(entry: log_inbox_core::space::TidyEntry) -> Value {
@@ -9407,6 +9446,146 @@ mod knowledge_destination_tests {
         assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
         let page = super::space_page().await;
         assert_eq!(page.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn space_import_needs_auth_csrf_and_a_notes_folder() {
+        let (state, profile, _date) = generation_test_state();
+        let credentials = generate_session_credentials();
+        state
+            .store
+            .create_dashboard_session(
+                &credentials,
+                &["logs:read".into(), "settings:write".into()],
+                Utc::now(),
+                Duration::hours(1),
+                Duration::hours(1),
+            )
+            .unwrap();
+        let cookie = format!("log_inbox_session={}", credentials.session_token);
+        let csrf = credentials.csrf_token.clone();
+        let app = build_router(state.clone());
+        let path = "/api/v2/space/import";
+
+        let anonymous = json_response(app.clone(), "POST", path, json!({}), None, None).await;
+        assert_eq!(anonymous.status(), StatusCode::UNAUTHORIZED);
+        let no_csrf =
+            json_response(app.clone(), "POST", path, json!({}), Some(&cookie), None).await;
+        assert_eq!(no_csrf.status(), StatusCode::FORBIDDEN);
+        let none = json_response(
+            app.clone(),
+            "POST",
+            path,
+            json!({}),
+            Some(&cookie),
+            Some(&csrf),
+        )
+        .await;
+        assert_eq!(none.status(), StatusCode::CONFLICT);
+        let none = response_json(none).await;
+        assert_eq!(none["code"], "vault_not_connected");
+        let tree = response_json(
+            json_response(
+                app.clone(),
+                "GET",
+                "/api/v2/space",
+                json!({}),
+                Some(&cookie),
+                None,
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(tree["import"]["vault_connected"], false);
+
+        // With a mounted vault the import runs and Space shows the notes.
+        let vault =
+            std::env::temp_dir().join(format!("log-inbox-api-vault-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(vault.join("03 Products/Alpha")).unwrap();
+        std::fs::write(
+            vault.join("03 Products/Alpha/Alpha.md"),
+            "# Alpha\n[[Beta]]",
+        )
+        .unwrap();
+        std::fs::write(vault.join("03 Products/Alpha/Beta.md"), "Beta").unwrap();
+        let mut mounted = state.clone();
+        mounted.workspace = InspectedWorkspace::inspect(&vault).unwrap();
+        mounted
+            .store
+            .save_active_workspace_profile(
+                mounted.workspace.root_binding(),
+                "UTC",
+                "Work Log",
+                "{date}.md",
+                None,
+                "markdown",
+                Some((&profile.id, profile.updated_at)),
+            )
+            .unwrap();
+        let app = build_router(mounted);
+        let tree = response_json(
+            json_response(
+                app.clone(),
+                "GET",
+                "/api/v2/space",
+                json!({}),
+                Some(&cookie),
+                None,
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(tree["import"]["vault_connected"], true);
+        assert_eq!(tree["import"]["has_run"], false);
+        let done = json_response(
+            app.clone(),
+            "POST",
+            path,
+            json!({}),
+            Some(&cookie),
+            Some(&csrf),
+        )
+        .await;
+        assert_eq!(done.status(), StatusCode::OK);
+        assert_eq!(response_json(done).await["notes"], 2);
+        let tree = response_json(
+            json_response(
+                app.clone(),
+                "GET",
+                "/api/v2/space",
+                json!({}),
+                Some(&cookie),
+                None,
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(tree["import"]["has_run"], true);
+        let alpha = tree["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|n| n["name"] == "alpha")
+            .unwrap()
+            .clone();
+        let detail = response_json(
+            json_response(
+                app,
+                "GET",
+                &format!("/api/v2/space/{}", alpha["id"]),
+                json!({}),
+                Some(&cookie),
+                None,
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(detail["node"]["body_md"], "# Alpha\n[[Beta]]");
+        assert_eq!(
+            detail["node"]["source_note_path"],
+            "03 Products/Alpha/Alpha.md"
+        );
+        let _ = std::fs::remove_dir_all(vault);
     }
 
     #[tokio::test]

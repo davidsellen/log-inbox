@@ -3,6 +3,8 @@
 
 use anyhow::{Context, Result};
 use chrono::{DateTime, Duration, Utc};
+use std::path::Path;
+
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 
@@ -142,6 +144,32 @@ impl Snapshot {
         })
     }
 
+    /// True when `id` is `ancestor` or sits anywhere below it.
+    fn descends(&self, id: i64, ancestor: i64) -> bool {
+        let mut cur = Some(id);
+        for _ in 0..64 {
+            match cur {
+                Some(c) if c == ancestor => return true,
+                Some(c) => cur = self.node(c).and_then(|n| n.parent_id),
+                None => return false,
+            }
+        }
+        false
+    }
+
+    /// The nearest product at or above `id`.
+    fn product_of(&self, id: i64) -> Option<i64> {
+        let mut cur = Some(id);
+        for _ in 0..64 {
+            let n = self.node(cur?)?;
+            if n.kind == "product" {
+                return Some(n.id);
+            }
+            cur = n.parent_id;
+        }
+        None
+    }
+
     fn by_alias(&self, kind: &str, field: &str, norm: &str) -> Option<&Node> {
         self.aliases
             .iter()
@@ -172,7 +200,9 @@ pub fn resolve(event_meta: &Value, snapshot: &Snapshot) -> Resolved {
 
     let (id_product, id_feature) = identity(event_meta);
     if let Some(raw) = id_product.as_deref().map(normalize) {
-        if let Some(n) = snapshot.by_name("product", Some(None), &raw) {
+        // Products are found by name or alias wherever they sit (under an
+        // imported group or at the top level).
+        if let Some(n) = snapshot.by_name("product", None, &raw) {
             product_id = Some(n.id);
             bump(Via::Exact, &mut via);
         } else if let Some(n) = snapshot.by_alias("product", "product", &raw) {
@@ -182,8 +212,12 @@ pub fn resolve(event_meta: &Value, snapshot: &Snapshot) -> Resolved {
     }
 
     if let Some(raw) = id_feature.as_deref().map(normalize) {
-        let scope = product_id.map(Some);
-        if let Some(n) = snapshot.by_name("feature", scope, &raw) {
+        let in_scope = |n: &Node| product_id.is_none_or(|p| snapshot.descends(n.id, p));
+        if let Some(n) = snapshot
+            .nodes
+            .iter()
+            .find(|n| n.kind == "feature" && n.name_norm == raw && in_scope(n))
+        {
             feature_id = Some(n.id);
             bump(Via::Exact, &mut via);
         } else if let Some(n) = snapshot
@@ -191,13 +225,13 @@ pub fn resolve(event_meta: &Value, snapshot: &Snapshot) -> Resolved {
             .iter()
             .filter(|a| a.raw_field == "feature" && a.raw_value_norm == raw)
             .filter_map(|a| snapshot.node(a.node_id))
-            .find(|n| n.kind == "feature" && product_id.is_none_or(|p| n.parent_id == Some(p)))
+            .find(|n| n.kind == "feature" && in_scope(n))
         {
             feature_id = Some(n.id);
             bump(Via::Alias, &mut via);
         }
         if let (Some(f), None) = (feature_id, product_id) {
-            product_id = snapshot.node(f).and_then(|n| n.parent_id);
+            product_id = snapshot.product_of(f);
         }
     }
 
@@ -206,7 +240,7 @@ pub fn resolve(event_meta: &Value, snapshot: &Snapshot) -> Resolved {
     {
         {
             let (p, f) = if node.kind == "feature" {
-                (node.parent_id, Some(node.id))
+                (snapshot.product_of(node.id), Some(node.id))
             } else {
                 (Some(node.id), None)
             };
@@ -367,7 +401,7 @@ pub fn ensure_nodes(store: &Store, workspace: &str, event_meta: &Value) -> Resul
     if let Some(name) = id_product {
         let raw = normalize(&name);
         let existing = snap
-            .by_name("product", Some(None), &raw)
+            .by_name("product", None, &raw)
             .or_else(|| snap.by_alias("product", "product", &raw))
             .map(|n| n.id);
         product_id = match existing {
@@ -381,15 +415,21 @@ pub fn ensure_nodes(store: &Store, workspace: &str, event_meta: &Value) -> Resul
     }
     if let Some(name) = id_feature {
         let raw = normalize(&name);
+        let in_scope = |n: &Node| match product_id {
+            Some(p) => snap.descends(n.id, p),
+            None => n.parent_id.is_none(),
+        };
         let existing = snap
-            .by_name("feature", Some(product_id), &raw)
+            .nodes
+            .iter()
+            .find(|n| n.kind == "feature" && n.name_norm == raw && in_scope(n))
             .map(|n| n.id)
             .or_else(|| {
                 snap.aliases
                     .iter()
                     .filter(|a| a.raw_field == "feature" && a.raw_value_norm == raw)
                     .filter_map(|a| snap.node(a.node_id))
-                    .find(|n| n.kind == "feature" && n.parent_id == product_id)
+                    .find(|n| n.kind == "feature" && in_scope(n))
                     .map(|n| n.id)
             });
         if existing.is_none() {
@@ -682,6 +722,9 @@ fn touched_nodes(subject: Option<i64>, p: &Value, out: &mut Vec<i64>) {
         out.extend(p[key].as_i64());
     }
     out.extend(ids(p, "moved_children"));
+    out.extend(ids(p, "created_ids"));
+    out.extend(ids(p, "linked_ids"));
+    out.extend(ids(p, "reparented_ids"));
     if let Some(nested) = p["nested"].as_array() {
         for n in nested {
             touched_nodes(None, n, out);
@@ -794,6 +837,7 @@ pub fn undo(store: &Store, tidy_id: i64) -> Result<()> {
             }
         }
         "merge" => undo_merge(&tx, &workspace, &p, &ts)?,
+        "import" => undo_import(&tx, &workspace, &p, &ts)?,
         "move" => {
             let id = node_id.context("node_id")?;
             let (name, _, _) = node_row(&tx, &workspace, id)?;
@@ -898,6 +942,10 @@ pub fn list_tidy(
                 }
                 None => format!("Moved {name} to the top level"),
             },
+            "import" => format!(
+                "Imported {} notes from your notes folder",
+                p["notes"].as_u64().unwrap_or(0)
+            ),
             "learn_path" => format!(
                 "Learned that {}/{} belongs to {name}",
                 p["repo"].as_str().unwrap_or_default(),
@@ -1190,17 +1238,585 @@ impl Activity {
     }
 }
 
-/// Ids of `id` and its active descendants.
+/// Ids of `id` and all its active descendants, at any depth.
 pub fn subtree(snapshot: &Snapshot, id: i64) -> Vec<i64> {
     let mut ids = vec![id];
-    ids.extend(
-        snapshot
-            .nodes
-            .iter()
-            .filter(|n| n.parent_id == Some(id))
-            .map(|n| n.id),
-    );
+    let mut next = 0;
+    while next < ids.len() && ids.len() <= snapshot.nodes.len() {
+        let parent = ids[next];
+        next += 1;
+        ids.extend(
+            snapshot
+                .nodes
+                .iter()
+                .filter(|n| n.parent_id == Some(parent) && !ids.contains(&n.id))
+                .map(|n| n.id)
+                .collect::<Vec<_>>(),
+        );
+    }
     ids
+}
+
+// ---------------------------------------------------------------------------
+// Vault import
+// ---------------------------------------------------------------------------
+
+/// Folders of the vault that Space learns from by default.
+pub const DEFAULT_IMPORT_ROOTS: [&str; 2] = ["03 Products", "02 Engineering"];
+/// Largest body kept for one note.
+pub const IMPORT_BODY_CAP: usize = 200 * 1024;
+const IMPORT_READ_LIMIT: u64 = 1024 * 1024;
+const IMPORT_MAX_NOTES: usize = 2000;
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ImportSummary {
+    pub run_id: i64,
+    pub tidy_id: Option<i64>,
+    /// Markdown notes read from the folder.
+    pub notes: usize,
+    pub nodes_created: usize,
+    /// Existing nodes (for example grown from events) that were reused.
+    pub nodes_reused: usize,
+    pub bodies_updated: usize,
+    pub aliases_added: usize,
+    pub skipped: Vec<String>,
+    pub missing_roots: Vec<String>,
+}
+
+impl ImportSummary {
+    pub fn to_json(&self) -> Value {
+        json!({
+            "run_id": self.run_id, "tidy_id": self.tidy_id, "notes": self.notes,
+            "nodes_created": self.nodes_created, "nodes_reused": self.nodes_reused,
+            "bodies_updated": self.bodies_updated, "aliases_added": self.aliases_added,
+            "skipped": self.skipped, "missing_roots": self.missing_roots,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+struct ParsedNote {
+    path: String,
+    digest: String,
+    body: String,
+    aliases: Vec<String>,
+    tags: Vec<String>,
+}
+
+fn yaml_strings(v: Option<&serde_yaml::Value>) -> Vec<String> {
+    match v {
+        Some(serde_yaml::Value::String(s)) => s
+            .split(',')
+            .map(|t| t.trim().trim_start_matches('#').to_owned())
+            .filter(|t| !t.is_empty())
+            .collect(),
+        Some(serde_yaml::Value::Sequence(items)) => items
+            .iter()
+            .filter_map(|i| i.as_str())
+            .map(|t| t.trim().trim_start_matches('#').to_owned())
+            .filter(|t| !t.is_empty())
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Split YAML front matter off a note. Returns `(yaml, body)`.
+fn split_front_matter(content: &str) -> (Option<&str>, &str) {
+    let content = content.strip_prefix('\u{feff}').unwrap_or(content);
+    let Some(rest) = content
+        .strip_prefix("---\n")
+        .or_else(|| content.strip_prefix("---\r\n"))
+    else {
+        return (None, content);
+    };
+    let mut offset = 0;
+    for line in rest.split_inclusive('\n') {
+        if matches!(line.trim_end(), "---" | "...") {
+            return (Some(&rest[..offset]), &rest[offset + line.len()..]);
+        }
+        offset += line.len();
+    }
+    (None, content)
+}
+
+fn cap_body(body: &str) -> String {
+    let body = body.trim_start_matches(['\r', '\n']);
+    if body.len() <= IMPORT_BODY_CAP {
+        return body.to_owned();
+    }
+    let mut end = IMPORT_BODY_CAP;
+    while !body.is_char_boundary(end) {
+        end -= 1;
+    }
+    body[..end].to_owned()
+}
+
+fn parse_note(path: &str, content: &str, digest: String) -> ParsedNote {
+    let (yaml, body) = split_front_matter(content);
+    let meta = yaml
+        .and_then(|y| serde_yaml::from_str::<serde_yaml::Value>(y).ok())
+        .unwrap_or(serde_yaml::Value::Null);
+    let mut aliases = yaml_strings(meta.get("aliases"));
+    aliases.extend(yaml_strings(meta.get("alias")));
+    ParsedNote {
+        path: path.to_owned(),
+        digest,
+        body: cap_body(body),
+        aliases,
+        tags: yaml_strings(meta.get("tags")),
+    }
+}
+
+fn group_name(root: &str) -> String {
+    let last = root.rsplit('/').next().unwrap_or(root);
+    let stripped = last.trim_start_matches(|c: char| c.is_ascii_digit() || c == '-' || c == '_');
+    let name = stripped.trim();
+    if name.is_empty() { last } else { name }.to_owned()
+}
+
+#[derive(Default)]
+struct ImportLog {
+    created: Vec<i64>,
+    reparented: Vec<(i64, Option<i64>)>,
+    linked: Vec<i64>,
+    alias_ids: Vec<i64>,
+    summary: ImportSummary,
+}
+
+struct ImportRow {
+    id: i64,
+    name_norm: String,
+    kind: String,
+}
+
+fn live_node_rows(
+    conn: &Connection,
+    workspace: &str,
+    parent: Option<i64>,
+) -> Result<Vec<ImportRow>> {
+    let mut stmt = conn.prepare(
+        "SELECT id,name_norm,kind FROM space_nodes
+         WHERE workspace_id=?1 AND COALESCE(parent_id,0)=COALESCE(?2,0) AND archived_at IS NULL
+         ORDER BY id",
+    )?;
+    Ok(stmt
+        .query_map(params![workspace, parent], |r| {
+            Ok(ImportRow {
+                id: r.get(0)?,
+                name_norm: r.get(1)?,
+                kind: r.get(2)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+fn alias_node_ids(conn: &Connection, workspace: &str, field: &str, norm: &str) -> Result<Vec<i64>> {
+    let mut stmt = conn.prepare(
+        "SELECT node_id FROM space_aliases
+         WHERE workspace_id=?1 AND raw_field=?2 AND raw_value_norm=?3 AND removed_at IS NULL",
+    )?;
+    Ok(stmt
+        .query_map(params![workspace, field, norm], |r| r.get(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+/// Find or create the node for one folder or note under `parent`.
+/// `level_one` is a product-level folder, which may also adopt an
+/// event-grown top-level product (matched by name, alias or squashed name).
+#[allow(clippy::too_many_arguments)]
+fn import_node(
+    tx: &Connection,
+    workspace: &str,
+    log: &mut ImportLog,
+    parent: Option<i64>,
+    kind: &str,
+    name: &str,
+    candidates: &[String],
+    source_path: &str,
+    level_one: bool,
+) -> Result<i64> {
+    let is_group = kind == "group";
+    let by_path: Option<i64> = tx
+        .query_row(
+            "SELECT id FROM space_nodes WHERE workspace_id=?1 AND source_note_path=?2
+               AND archived_at IS NULL ORDER BY id LIMIT 1",
+            params![workspace, source_path],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if let Some(id) = by_path {
+        log.summary.nodes_reused += 1;
+        return Ok(id);
+    }
+    let norms: Vec<String> = std::iter::once(name)
+        .chain(candidates.iter().map(String::as_str))
+        .map(normalize)
+        .collect();
+    let squashed: Vec<String> = norms.iter().map(|n| squash(n)).collect();
+    let matches_name = |row: &ImportRow| {
+        (row.kind == "group") == is_group
+            && (norms.contains(&row.name_norm) || squashed.contains(&squash(&row.name_norm)))
+    };
+
+    let mut found = live_node_rows(tx, workspace, parent)?
+        .iter()
+        .find(|row| matches_name(row))
+        .map(|row| row.id);
+    if found.is_none() && level_one {
+        // Adopt an event-grown top-level product and move it under the group.
+        let top = live_node_rows(tx, workspace, None)?;
+        let by_alias = |norm: &String| -> Result<Option<i64>> {
+            Ok(alias_node_ids(tx, workspace, "product", norm)?
+                .into_iter()
+                .find(|id| top.iter().any(|r| r.id == *id && r.kind == "product")))
+        };
+        let mut adopt = top
+            .iter()
+            .find(|row| row.kind == "product" && matches_name(row))
+            .map(|row| row.id);
+        if adopt.is_none() {
+            for norm in &norms {
+                if let Some(id) = by_alias(norm)? {
+                    adopt = Some(id);
+                    break;
+                }
+            }
+        }
+        if let Some(id) = adopt {
+            let taken = live_node_rows(tx, workspace, parent)?
+                .iter()
+                .any(|r| norms.contains(&r.name_norm));
+            if !taken {
+                tx.execute(
+                    "UPDATE space_nodes SET parent_id=?1 WHERE id=?2",
+                    params![parent, id],
+                )?;
+                log.reparented.push((id, None));
+                found = Some(id);
+            }
+        }
+    }
+    if let Some(id) = found {
+        log.summary.nodes_reused += 1;
+        let linked = tx.execute(
+            "UPDATE space_nodes SET source_note_path=?1 WHERE id=?2 AND source_note_path IS NULL",
+            params![source_path, id],
+        )?;
+        if linked > 0 {
+            log.linked.push(id);
+        }
+        return Ok(id);
+    }
+    tx.execute(
+        "INSERT INTO space_nodes(workspace_id,parent_id,kind,name,name_norm,created_at,source_note_path)
+         VALUES(?1,?2,?3,?4,?5,?6,?7)",
+        params![workspace, parent, kind, name, normalize(name), now(), source_path],
+    )?;
+    let id = tx.last_insert_rowid();
+    log.created.push(id);
+    log.summary.nodes_created += 1;
+    Ok(id)
+}
+
+/// Store a note's body, tags and aliases on its node. Updates only when the
+/// digest changed (or no body was stored yet).
+fn apply_note(
+    tx: &Connection,
+    workspace: &str,
+    log: &mut ImportLog,
+    node: i64,
+    kind: &str,
+    note: &ParsedNote,
+) -> Result<()> {
+    let old: Option<String> = tx.query_row(
+        "SELECT source_digest FROM space_nodes WHERE id=?1",
+        params![node],
+        |r| r.get(0),
+    )?;
+    if old.as_deref() != Some(note.digest.as_str()) {
+        let tags = serde_json::to_string(&note.tags)?;
+        tx.execute(
+            "UPDATE space_nodes SET body_md=?1,source_digest=?2,tags_json=?3,
+               source_note_path=CASE WHEN source_note_path IS NULL OR source_note_path LIKE '%/'
+                 THEN ?4 ELSE source_note_path END
+             WHERE id=?5",
+            params![note.body, note.digest, tags, note.path, node],
+        )?;
+        log.summary.bodies_updated += 1;
+    }
+    let name_norm: String = tx.query_row(
+        "SELECT name_norm FROM space_nodes WHERE id=?1",
+        params![node],
+        |r| r.get(0),
+    )?;
+    for alias in &note.aliases {
+        let norm = normalize(alias);
+        if norm.is_empty()
+            || norm == name_norm
+            || !alias_node_ids(tx, workspace, kind, &norm)?.is_empty()
+        {
+            continue;
+        }
+        tx.execute(
+            "INSERT INTO space_aliases(workspace_id,node_id,raw_field,raw_value_norm,created_at)
+             VALUES(?1,?2,?3,?4,?5)",
+            params![workspace, node, kind, norm, now()],
+        )?;
+        log.alias_ids.push(tx.last_insert_rowid());
+        log.summary.aliases_added += 1;
+    }
+    Ok(())
+}
+
+/// Mirror the Markdown tree of a vault into Space. Reads only; the vault is
+/// never changed and nothing in Space is deleted. Safe to run again.
+///
+/// Each root becomes a top-level `group`, each folder a node (first level
+/// `product`, deeper `feature`), a folder note (`X/X.md`) becomes the folder's
+/// body and every other note a leaf `feature`. Event-grown top-level products
+/// with the same name or alias are adopted and moved under the group.
+pub fn import_vault(
+    store: &Store,
+    workspace: &str,
+    root: &Path,
+    roots: &[&str],
+) -> Result<ImportSummary> {
+    use crate::workspace::InspectedWorkspace;
+    use std::collections::BTreeMap;
+
+    let started = now();
+    let roots: Vec<&str> = if roots.is_empty() {
+        DEFAULT_IMPORT_ROOTS.to_vec()
+    } else {
+        roots.to_vec()
+    };
+    let vault = InspectedWorkspace::inspect(root)?;
+    let root_list: Vec<String> = roots.iter().map(|r| (*r).to_owned()).collect();
+    let selection = vault.preview_markdown_sources(&root_list, &[], IMPORT_MAX_NOTES)?;
+    let mut skipped = Vec::new();
+    let mut notes: BTreeMap<String, ParsedNote> = BTreeMap::new();
+    for source in &selection.sources {
+        match vault.read_markdown_source(Path::new(&source.path), IMPORT_READ_LIMIT) {
+            Ok(doc) => {
+                notes.insert(
+                    source.path.clone(),
+                    parse_note(&source.path, &doc.content, doc.content_digest),
+                );
+            }
+            Err(error) => skipped.push(format!("{}: {error}", source.path)),
+        }
+    }
+    let normalized_roots =
+        crate::workspace::normalize_knowledge_collection_paths(&root_list, &[])?.0;
+
+    let mut conn = store.connect()?;
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let mut log = ImportLog::default();
+    log.summary.notes = notes.len();
+    log.summary.skipped = skipped;
+    log.summary.missing_roots = selection.missing_roots.clone();
+
+    for root_path in normalized_roots {
+        if selection.missing_roots.contains(&root_path) {
+            continue;
+        }
+        let prefix = format!("{root_path}/");
+        let group = import_node(
+            &tx,
+            workspace,
+            &mut log,
+            None,
+            "group",
+            &group_name(&root_path),
+            &[],
+            &prefix,
+            false,
+        )?;
+        // Folders (with their folder notes), shallowest first.
+        let mut folders: BTreeMap<String, Option<String>> = BTreeMap::new();
+        for path in notes.keys().filter(|p| p.starts_with(&prefix)) {
+            let rel: Vec<&str> = path[prefix.len()..].split('/').collect();
+            for depth in 1..rel.len() {
+                folders
+                    .entry(format!("{prefix}{}", rel[..depth].join("/")))
+                    .or_default();
+            }
+        }
+        for path in notes.keys().filter(|p| p.starts_with(&prefix)) {
+            let rel: Vec<&str> = path[prefix.len()..].split('/').collect();
+            if rel.len() < 2 {
+                continue;
+            }
+            let dir = rel[rel.len() - 2];
+            let stem = rel[rel.len() - 1].trim_end_matches(".md");
+            if normalize(dir) == normalize(stem) {
+                let folder = format!("{prefix}{}", rel[..rel.len() - 1].join("/"));
+                folders.insert(folder, Some(path.clone()));
+            }
+        }
+        let mut folder_ids: BTreeMap<String, i64> = BTreeMap::new();
+        for (folder, folder_note) in &folders {
+            let rel: Vec<&str> = folder[prefix.len()..].split('/').collect();
+            let depth = rel.len();
+            let name = rel[depth - 1];
+            let parent_path = rel[..depth - 1].join("/");
+            let parent = if depth == 1 {
+                group
+            } else {
+                folder_ids[&format!("{prefix}{parent_path}")]
+            };
+            let note = folder_note.as_ref().and_then(|p| notes.get(p));
+            let kind = if depth == 1 { "product" } else { "feature" };
+            let source = note.map_or_else(|| format!("{folder}/"), |n| n.path.clone());
+            let candidates = note.map(|n| n.aliases.clone()).unwrap_or_default();
+            let id = import_node(
+                &tx,
+                workspace,
+                &mut log,
+                Some(parent),
+                kind,
+                name,
+                &candidates,
+                &source,
+                depth == 1,
+            )?;
+            if let Some(note) = note {
+                apply_note(&tx, workspace, &mut log, id, kind, note)?;
+            }
+            folder_ids.insert(folder.clone(), id);
+        }
+        // Remaining notes become leaves.
+        for (path, note) in notes.iter().filter(|(p, _)| p.starts_with(&prefix)) {
+            if folders
+                .values()
+                .any(|n| n.as_deref() == Some(path.as_str()))
+            {
+                continue;
+            }
+            let rel: Vec<&str> = path[prefix.len()..].split('/').collect();
+            let parent = if rel.len() == 1 {
+                group
+            } else {
+                folder_ids[&format!("{prefix}{}", rel[..rel.len() - 1].join("/"))]
+            };
+            let name = rel[rel.len() - 1].trim_end_matches(".md");
+            let id = import_node(
+                &tx,
+                workspace,
+                &mut log,
+                Some(parent),
+                "feature",
+                name,
+                &note.aliases,
+                path,
+                false,
+            )?;
+            apply_note(&tx, workspace, &mut log, id, "feature", note)?;
+        }
+    }
+
+    let changed = !log.created.is_empty()
+        || !log.reparented.is_empty()
+        || !log.linked.is_empty()
+        || !log.alias_ids.is_empty()
+        || log.summary.bodies_updated > 0;
+    if changed {
+        let payload = json!({
+            "notes": log.summary.notes,
+            "created_ids": log.created,
+            "reparented": log.reparented.iter().map(|(id, old)| json!({"id": id, "old_parent_id": old})).collect::<Vec<_>>(),
+            "reparented_ids": log.reparented.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+            "linked_ids": log.linked,
+            "alias_ids": log.alias_ids,
+        });
+        log.summary.tidy_id = Some(log_tidy(&tx, workspace, "import", None, &payload)?);
+    }
+    tx.execute(
+        "INSERT INTO kb_import_runs(workspace_id,started_at,finished_at,summary_json) VALUES(?1,?2,?3,?4)",
+        params![workspace, started, now(), log.summary.to_json().to_string()],
+    )?;
+    log.summary.run_id = tx.last_insert_rowid();
+    tx.commit()?;
+    Ok(log.summary)
+}
+
+/// True once an import run has finished for this workspace.
+pub fn import_has_run(store: &Store, workspace: &str) -> Result<bool> {
+    Ok(store.connect()?.query_row(
+        "SELECT EXISTS(SELECT 1 FROM kb_import_runs WHERE workspace_id=?1 AND finished_at IS NOT NULL)",
+        params![workspace],
+        |r| r.get(0),
+    )?)
+}
+
+/// The note body and source path of a node, if imported.
+pub fn node_note(
+    store: &Store,
+    workspace: &str,
+    id: i64,
+) -> Result<(Option<String>, Option<String>)> {
+    Ok(store.connect()?.query_row(
+        "SELECT body_md,source_note_path FROM space_nodes WHERE id=?1 AND workspace_id=?2",
+        params![id, workspace],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?)
+}
+
+fn undo_import(conn: &Connection, workspace: &str, p: &Value, ts: &str) -> Result<()> {
+    for entry in p["reparented"].as_array().into_iter().flatten() {
+        let id = entry["id"].as_i64().context("id")?;
+        let old = entry["old_parent_id"].as_i64();
+        let (name, _, _) = node_row(conn, workspace, id)?;
+        ensure_name_free(conn, workspace, old, &name, id)?;
+        conn.execute(
+            "UPDATE space_nodes SET parent_id=?1 WHERE id=?2",
+            params![old, id],
+        )?;
+    }
+    let created = ids(p, "created_ids");
+    for id in &created {
+        // Anything the owner placed under an imported node stays reachable.
+        let (_, parent, _) = node_row(conn, workspace, *id)?;
+        let mut stmt = conn.prepare(
+            "SELECT id,name FROM space_nodes WHERE parent_id=?1 AND archived_at IS NULL",
+        )?;
+        let kids = stmt
+            .query_map(params![id], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        drop(stmt);
+        for (kid, name) in kids {
+            if created.contains(&kid) {
+                continue;
+            }
+            ensure_name_free(conn, workspace, parent, &name, kid)?;
+            conn.execute(
+                "UPDATE space_nodes SET parent_id=?1 WHERE id=?2",
+                params![parent, kid],
+            )?;
+        }
+    }
+    for id in &created {
+        conn.execute(
+            "UPDATE space_nodes SET archived_at=?1 WHERE id=?2",
+            params![ts, id],
+        )?;
+    }
+    for id in ids(p, "linked_ids") {
+        conn.execute(
+            "UPDATE space_nodes SET source_note_path=NULL,source_digest=NULL,body_md=NULL,tags_json=NULL
+             WHERE id=?1",
+            params![id],
+        )?;
+    }
+    for id in ids(p, "alias_ids") {
+        conn.execute(
+            "UPDATE space_aliases SET removed_at=?1 WHERE id=?2",
+            params![ts, id],
+        )?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1701,5 +2317,159 @@ mod tests {
         assert_eq!(variant_hints(&snap).len(), 1);
         dismiss_hint(&store, &ws, find(&snap, "Bill"), find(&snap, "Billing")).unwrap();
         assert!(variant_hints(&snapshot(&store, &ws).unwrap()).is_empty());
+    }
+
+    fn fixture_vault() -> std::path::PathBuf {
+        let root = std::env::temp_dir().join(format!("log-inbox-vault-{}", Uuid::new_v4()));
+        let forms = root.join("03 Products/Sweet Forms");
+        std::fs::create_dir_all(forms.join("Scrive")).unwrap();
+        std::fs::create_dir_all(forms.join("Signicat")).unwrap();
+        std::fs::create_dir_all(root.join("03 Products/Sweet Next")).unwrap();
+        std::fs::create_dir_all(root.join("02 Engineering/Platform")).unwrap();
+        std::fs::create_dir_all(root.join(".obsidian")).unwrap();
+        let w = |p: std::path::PathBuf, c: &str| std::fs::write(p, c).unwrap();
+        w(
+            forms.join("Sweet Forms.md"),
+            "---\naliases: [Forms]\ntags: [product]\n---\n# Sweet Forms\nIndex.\n",
+        );
+        w(forms.join("Accessibility.md"), "Body A\n");
+        w(
+            forms.join("E-signing.md"),
+            "---\naliases:\n  - esign\n---\nSign it\n",
+        );
+        w(forms.join("Scrive/Scrive.md"), "Scrive note\n");
+        w(forms.join("Scrive/Webhooks.md"), "Hooks\n");
+        w(forms.join("Signicat/Setup.md"), "Setup\n");
+        w(
+            root.join("03 Products/Sweet Next/Sweet Next.md"),
+            "---\naliases: [SweetNext]\n---\nNext\n",
+        );
+        w(root.join("02 Engineering/Platform/Platform.md"), "Platform");
+        w(root.join("02 Engineering/Platform/Deploys.md"), "Deploys");
+        w(root.join(".obsidian/x.md"), "ignored");
+        root
+    }
+
+    #[test]
+    fn import_builds_tree_is_idempotent_and_adopts_event_nodes() {
+        let (store, ws) = setup();
+        ensure_nodes(
+            &store,
+            &ws,
+            &json!({"product":"SweetNext","feature":"Billing"}),
+        )
+        .unwrap();
+        let vault = fixture_vault();
+        let s1 = import_vault(&store, &ws, &vault, &[]).unwrap();
+        assert_eq!(s1.notes, 9);
+        assert!(s1.tidy_id.is_some());
+        let snap = snapshot(&store, &ws).unwrap();
+        let kind_of = |n: &str| {
+            snap.nodes
+                .iter()
+                .find(|x| x.name_norm == normalize(n))
+                .unwrap()
+        };
+        let (products, eng) = (kind_of("Products"), kind_of("Engineering"));
+        assert_eq!(
+            (products.kind.as_str(), products.parent_id),
+            ("group", None)
+        );
+        let forms = kind_of("Sweet Forms");
+        assert_eq!(
+            (forms.kind.as_str(), forms.parent_id),
+            ("product", Some(products.id))
+        );
+        let scrive = kind_of("Scrive");
+        assert_eq!(
+            (scrive.kind.as_str(), scrive.parent_id),
+            ("feature", Some(forms.id))
+        );
+        assert_eq!(kind_of("Webhooks").parent_id, Some(scrive.id));
+        assert_eq!(kind_of("Platform").parent_id, Some(eng.id));
+        assert_eq!(kind_of("Platform").kind, "product");
+        assert!(snap.nodes.iter().all(|n| n.name != "x"));
+        let (body, path) = node_note(&store, &ws, forms.id).unwrap();
+        assert!(body.unwrap().starts_with("# Sweet Forms"));
+        assert_eq!(
+            path.as_deref(),
+            Some("03 Products/Sweet Forms/Sweet Forms.md")
+        );
+        let (sb, _) = node_note(&store, &ws, kind_of("Scrive").id).unwrap();
+        assert_eq!(sb.as_deref(), Some("Scrive note\n"));
+
+        // The event node was adopted, not duplicated, and keeps its child.
+        let nexts: Vec<_> = snap
+            .nodes
+            .iter()
+            .filter(|n| squash(&n.name_norm) == "sweetnext")
+            .collect();
+        assert_eq!(nexts.len(), 1);
+        assert_eq!(nexts[0].parent_id, Some(products.id));
+        assert_eq!(kind_of("Billing").parent_id, Some(nexts[0].id));
+        let r = resolve(&json!({"product":"SweetNext","feature":"Billing"}), &snap);
+        assert_eq!(r.product_id, Some(nexts[0].id));
+        let by_alias = resolve(&json!({"product":"Forms","feature":"esign"}), &snap);
+        assert_eq!(by_alias.product_id, Some(forms.id));
+        assert_eq!(by_alias.feature_id, Some(kind_of("E-signing").id));
+        // Events resolve and ensure_nodes does not duplicate at any depth.
+        assert!(
+            ensure_nodes(
+                &store,
+                &ws,
+                &json!({"product":"forms","feature":"Webhooks"})
+            )
+            .unwrap()
+            .is_empty()
+        );
+
+        let count = snap.nodes.len();
+        let s2 = import_vault(&store, &ws, &vault, &[]).unwrap();
+        assert_eq!(
+            (
+                s2.nodes_created,
+                s2.bodies_updated,
+                s2.aliases_added,
+                s2.tidy_id
+            ),
+            (0, 0, 0, None)
+        );
+        assert_eq!(snapshot(&store, &ws).unwrap().nodes.len(), count);
+        assert!(import_has_run(&store, &ws).unwrap());
+
+        std::fs::write(
+            vault.join("03 Products/Sweet Forms/Accessibility.md"),
+            "Changed",
+        )
+        .unwrap();
+        let s3 = import_vault(&store, &ws, &vault, &[]).unwrap();
+        assert_eq!((s3.bodies_updated, s3.nodes_created), (1, 0));
+        let acc = find(&snapshot(&store, &ws).unwrap(), "Accessibility");
+        assert_eq!(
+            node_note(&store, &ws, acc).unwrap().0.as_deref(),
+            Some("Changed")
+        );
+        let _ = std::fs::remove_dir_all(vault);
+    }
+
+    #[test]
+    fn import_can_be_undone() {
+        let (store, ws) = setup();
+        ensure_nodes(&store, &ws, &json!({"product":"SweetNext"})).unwrap();
+        let vault = fixture_vault();
+        let s = import_vault(&store, &ws, &vault, &[]).unwrap();
+        undo(&store, s.tidy_id.unwrap()).unwrap();
+        let snap = snapshot(&store, &ws).unwrap();
+        assert_eq!(snap.nodes.len(), 1);
+        assert_eq!(snap.nodes[0].parent_id, None);
+        assert!(snap.aliases.is_empty());
+        let _ = std::fs::remove_dir_all(vault);
+    }
+
+    #[test]
+    fn front_matter_is_split_off() {
+        let (yaml, body) = split_front_matter("---\naliases: [A]\n---\nHi");
+        assert_eq!((yaml, body), (Some("aliases: [A]\n"), "Hi"));
+        assert_eq!(split_front_matter("no meta").0, None);
     }
 }
