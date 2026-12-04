@@ -299,7 +299,8 @@ The service operates on a workspace available to its Docker host. Signing in fro
 - Daily is the entry point: date bar, My notes, activity grouped by Space ("Open in Space"), draft including notes.
 - Space Start over (rebuild from events, 24 h restore that keeps text written since) and Delete for good (page plus its agent reports; owner notes and text kept).
 - Glossary at `docs/glossary.md` and `/glossary`.
-- Next: vault optional (no-vault first run, Copy and Mark as reviewed), then export and sync.
+- Navigation standard (docs/navigation.md): one shared header, full-height left rail and footer on every page; Daily calendar rail and two columns; Space Edit page with a more menu and a From agents list; Time report weeks rail with linkable week/view/space; Settings as its own page (Agents, Daily draft, Markdown sync, Overview, Account).
+- Next: onboarding (first-run setup with real agent keys, separate plan), then Markdown sync and export.
 
 ## Recall and navigation delivery
 
