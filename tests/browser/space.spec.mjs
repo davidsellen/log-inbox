@@ -183,7 +183,29 @@ async function mockSpace(page, options = {}) {
       );
       return route.fulfill({ json: { tidy_id } });
     }
-    let m = p.match(/^\/api\/v2\/space\/tidy\/(\d+)\/undo$/);
+    let m = p.match(/^\/api\/v2\/space\/(\d+)\/delete-preview$/);
+    if (m)
+      return route.fulfill({
+        json: { reports: 37, pages: 4, kept_pages: 0, ...state.deletePreview },
+      });
+    m = p.match(/^\/api\/v2\/space\/(\d+)\/delete$/);
+    if (m && method === "POST") {
+      const gone = new Set([Number(m[1])]);
+      for (let again = true; again;) {
+        again = false;
+        for (const x of state.nodes)
+          if (gone.has(x.parent_id) && !gone.has(x.id)) {
+            gone.add(x.id);
+            again = true;
+          }
+      }
+      const parent = state.nodes.find((x) => x.id === Number(m[1])).parent_id;
+      state.nodes = state.nodes.filter((x) => !gone.has(x.id));
+      return route.fulfill({
+        json: { reports: 37, pages: gone.size, kept_pages: 0, parent_id: parent },
+      });
+    }
+    m = p.match(/^\/api\/v2\/space\/tidy\/(\d+)\/undo$/);
     if (m) {
       const snap = state.snapshots[Number(m[1])];
       if (snap) state.nodes = snap;
@@ -1021,6 +1043,48 @@ test("Ignore from agents is offered on agent pages and sends ignore", async ({
   await expect(page.locator("#toast")).toContainText(
     "Removed ‘authentication’.",
   );
+});
+
+test("Delete for good confirms with counts, deletes and selects the parent", async ({
+  page,
+}) => {
+  const { calls } = await open(page);
+  await row(page, "fa:2").click();
+  await openMenuFor(page, 6);
+  await page
+    .locator("#menu")
+    .getByRole("menuitem", { name: "Remove…" })
+    .click();
+  const dlg = page.locator("#dlg");
+  await expect(
+    dlg.getByRole("button", { name: "Delete for good…" }),
+  ).toHaveClass(/danger/);
+  await dlg.getByRole("button", { name: "Delete for good…" }).click();
+  await expect(dlg.locator("#dt")).toHaveText("Delete ‘authentication’ for good?");
+  await expect(dlg).toContainText(
+    "Delete 37 agent reports and 4 pages for good. This can't be undone.",
+  );
+  expect(calls.some((c) => c.path === "/api/v2/space/6/delete")).toBe(false);
+  // Escape backs out without deleting.
+  await page.keyboard.press("Escape");
+  await expect(dlg).toBeHidden();
+  expect(calls.some((c) => c.path === "/api/v2/space/6/delete")).toBe(false);
+  await openMenuFor(page, 6);
+  await page
+    .locator("#menu")
+    .getByRole("menuitem", { name: "Remove…" })
+    .click();
+  await dlg.getByRole("button", { name: "Delete for good…" }).click();
+  const go = dlg.getByRole("button", { name: "Delete 37 reports" });
+  await expect(go).toHaveClass(/danger/);
+  await go.click();
+  expect(
+    calls.some((c) => c.path === "/api/v2/space/6/delete" && c.method === "POST"),
+  ).toBe(true);
+  await expect(row(page, 6)).toHaveCount(0);
+  await expect(page.locator("#toast")).toContainText("Deleted for good.");
+  await expect(page.locator("#toast").getByRole("button")).toHaveCount(0);
+  await expect(page.getByText("Recently removed (")).toHaveCount(0);
 });
 
 test("Recently removed lists pages and Restore brings one back", async ({

@@ -469,6 +469,11 @@ fn build_router(state: AppState) -> Router {
         .route("/api/v2/space/{id}/body", put(refocus_space_save_body))
         .route("/api/v2/space/{id}/history", get(refocus_space_history))
         .route(
+            "/api/v2/space/{id}/delete-preview",
+            get(refocus_space_delete_preview),
+        )
+        .route("/api/v2/space/{id}/delete", post(refocus_space_delete))
+        .route(
             "/api/v2/space/{id}/history/{revision}/restore",
             post(refocus_space_restore),
         )
@@ -1597,6 +1602,52 @@ async fn refocus_space_snapshot_restore(
     .map_err(|error| ApiError::internal(error.to_string()))?
     .map_err(space_write_error)?;
     Ok(Json(json!({"restored": id})))
+}
+
+fn delete_counts_json(c: &log_inbox_core::space::DeleteCounts) -> Value {
+    json!({"reports": c.reports, "pages": c.pages, "kept_pages": c.kept_pages})
+}
+
+async fn refocus_space_delete_preview(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<i64>,
+) -> Result<Json<Value>, ApiError> {
+    authorize_refocus(&state, &headers, "logs:read", false)?;
+    let profile = active_refocus_workspace(&state)?;
+    let store = state.store.clone();
+    let counts = tokio::task::spawn_blocking(move || {
+        log_inbox_core::space::delete_for_good_preview(&store, &profile.id, id)
+    })
+    .await
+    .map_err(|error| ApiError::internal(error.to_string()))?
+    .map_err(space_write_error)?;
+    Ok(Json(delete_counts_json(&counts)))
+}
+
+async fn refocus_space_delete(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<i64>,
+) -> Result<Json<Value>, ApiError> {
+    authorize_refocus(&state, &headers, "settings:write", true)?;
+    let profile = active_refocus_workspace(&state)?;
+    let store = state.store.clone();
+    let (counts, parent_id) = tokio::task::spawn_blocking(move || {
+        let parent = log_inbox_core::space::snapshot(&store, &profile.id)?
+            .nodes
+            .iter()
+            .find(|n| n.id == id)
+            .and_then(|n| n.parent_id);
+        let (counts, _) = log_inbox_core::space::delete_for_good(&store, &profile.id, id)?;
+        anyhow::Ok((counts, parent))
+    })
+    .await
+    .map_err(|error| ApiError::internal(error.to_string()))?
+    .map_err(space_write_error)?;
+    let mut body = delete_counts_json(&counts);
+    body["parent_id"] = json!(parent_id);
+    Ok(Json(body))
 }
 
 async fn refocus_space_tidy(

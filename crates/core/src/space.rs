@@ -10,7 +10,9 @@ use serde_json::{Value, json};
 
 use crate::store::Store;
 
+mod delete;
 mod rebuild;
+pub use delete::{DeleteCounts, delete_for_good, delete_for_good_preview};
 pub use rebuild::*;
 
 /// A node is flagged `new` for this many days after creation.
@@ -1368,6 +1370,7 @@ pub fn undo(store: &Store, tidy_id: i64) -> Result<()> {
             )?;
         }
         "remove" => undo_remove(&tx, &workspace, node_id.context("node_id")?, &p)?,
+        "delete" => return conflict("Deleting for good cannot be undone."),
         "learn_path" => {
             tx.execute(
                 "UPDATE space_path_rules SET removed_at=?1 WHERE id=?2",
@@ -1468,6 +1471,11 @@ pub fn list_tidy(
             },
             "create" => format!("Created page {name}"),
             "remove" => format!("Removed {name}"),
+            "delete" => format!(
+                "Deleted {} agent reports and {} pages for good",
+                p["reports"].as_u64().unwrap_or(0),
+                p["pages"].as_u64().unwrap_or(0)
+            ),
             "convert" => format!("{name} became a written page"),
             "import" => format!(
                 "Imported {} notes from your notes folder",
@@ -4163,6 +4171,158 @@ mod tests {
         assert_eq!(removed.len(), 1);
         assert_eq!((removed[0].node_id, removed[0].pages), (noise, 2));
         assert!(removed[0].has_text);
+    }
+
+    fn count_events(store: &Store, source_like: &str) -> i64 {
+        store
+            .connect()
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM log_events WHERE source LIKE ?1",
+                params![source_like],
+                |r| r.get(0),
+            )
+            .unwrap()
+    }
+
+    fn owner_note(store: &Store, meta: Value) {
+        store
+            .insert_event(crate::models::LogEventInput {
+                source: "owner/manual".into(),
+                level: None,
+                timestamp: None,
+                message: "My own note".into(),
+                metadata: meta.as_object().cloned(),
+                fingerprint: None,
+            })
+            .unwrap();
+    }
+
+    fn fk_violations(store: &Store) -> usize {
+        let conn = store.connect().unwrap();
+        let mut s = conn.prepare("PRAGMA foreign_key_check").unwrap();
+        s.query_map([], |_| Ok(())).unwrap().count()
+    }
+
+    #[test]
+    fn delete_for_good_removes_agent_reports_keeps_owner_notes_and_ignores_the_name() {
+        let (store, ws) = setup();
+        ev(&store, json!({"product":"P","feature":"Noise"}));
+        ev(&store, json!({"product":"P","feature":"Noise"}));
+        ev(&store, json!({"product":"P","feature":"Keep"}));
+        owner_note(&store, json!({"product":"P","feature":"Noise"}));
+        let snap = snapshot(&store, &ws).unwrap();
+        let (p, noise) = (find(&snap, "P"), find(&snap, "Noise"));
+        // Reviewed state hangs off the event rows and must not dangle.
+        let first: String = store
+            .connect()
+            .unwrap()
+            .query_row(
+                "SELECT id FROM log_events WHERE source='codex/test' ORDER BY id LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        store.mark_reviewed(&[first], "test", "tester").unwrap();
+
+        let before = delete_for_good_preview(&store, &ws, noise).unwrap();
+        assert_eq!(
+            before,
+            DeleteCounts { reports: 2, pages: 1, kept_pages: 0 }
+        );
+        assert_eq!(count_events(&store, "%"), 4, "preview changes nothing");
+
+        let (counts, tidy) = delete_for_good(&store, &ws, noise).unwrap();
+        assert_eq!(counts, before);
+        assert_eq!(count_events(&store, "codex/%"), 1);
+        assert_eq!(count_events(&store, "owner/manual"), 1);
+        let snap = snapshot(&store, &ws).unwrap();
+        assert!(snap.node(noise).is_none() && snap.node(p).is_some());
+        let gone: i64 = store
+            .connect()
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM space_nodes WHERE id=?1", params![noise], |r| r.get(0))
+            .unwrap();
+        assert_eq!(gone, 0);
+        assert!(list_removed(&store, &ws).unwrap().is_empty());
+        // The owner's note now falls to the page above (Other when it is gone too).
+        let r = resolve(&json!({"product":"P","feature":"Noise"}), &snap);
+        assert_eq!((r.product_id, r.feature_id), (Some(p), None));
+        // Future reports with the name are ignored.
+        ev(&store, json!({"product":"P","feature":"Noise"}));
+        assert!(snapshot(&store, &ws).unwrap().node(noise).is_none());
+        assert_eq!(snapshot(&store, &ws).unwrap().nodes.len(), 2);
+        assert_eq!(fk_violations(&store), 0);
+        // Logged without content, and not undoable.
+        let entries = list_tidy(&store, &ws, 5, None).unwrap();
+        assert_eq!(entries[0].action, "delete");
+        assert!(!entries[0].text.contains("Noise"));
+        assert!(undo(&store, tidy).is_err());
+        // Counts are real: a second delete of the same page is refused.
+        assert!(delete_for_good(&store, &ws, noise).is_err());
+    }
+
+    #[test]
+    fn delete_for_good_keeps_written_text_hidden_and_deletes_its_reports() {
+        let (store, ws) = setup();
+        ev(&store, json!({"product":"P","feature":"Noise"}));
+        ev(&store, json!({"product":"P","feature":"Noise","modules":["Deep"]}));
+        owner_note(&store, json!({"product":"P","feature":"Noise"}));
+        let snap = snapshot(&store, &ws).unwrap();
+        let noise = find(&snap, "Noise");
+        let (deep, _, _) = create_note(&store, &ws, Some(noise), "Deep").unwrap();
+        save_body(&store, &ws, deep, "Precious", &stamp(&store, &ws, deep)).unwrap();
+        let (sib, _, _) = create_note(&store, &ws, Some(noise), "Empty").unwrap();
+        let counts = delete_for_good_preview(&store, &ws, noise).unwrap();
+        assert_eq!(counts.reports, 2);
+        assert_eq!(counts.kept_pages, 2);
+        delete_for_good(&store, &ws, noise).unwrap();
+        assert_eq!(count_events(&store, "codex/%"), 0);
+        assert_eq!(count_events(&store, "owner/manual"), 1);
+        assert_eq!(body(&store, &ws, deep), "Precious");
+        let snap = snapshot(&store, &ws).unwrap();
+        assert!(snap.node(noise).is_none() && snap.node(deep).is_none());
+        assert!(snap.node(sib).is_none());
+        let removed = list_removed(&store, &ws).unwrap();
+        assert_eq!(removed.len(), 1);
+        assert_eq!((removed[0].node_id, removed[0].pages), (noise, 2));
+        assert!(removed[0].has_text && removed[0].ignored);
+        ev(&store, json!({"product":"P","feature":"Noise"}));
+        assert_eq!(count_events(&store, "codex/%"), 1);
+        assert!(snapshot(&store, &ws).unwrap().node(noise).is_none());
+        assert_eq!(fk_violations(&store), 0);
+    }
+
+    #[test]
+    fn delete_for_good_drops_the_hours_from_the_time_report() {
+        let (store, ws) = setup();
+        ev(&store, json!({"product":"P","feature":"Noise"}));
+        ev(&store, json!({"product":"P","feature":"Keep"}));
+        let snap = snapshot(&store, &ws).unwrap();
+        let noise = find(&snap, "Noise");
+        let day = Utc::now().date_naive();
+        let rows = |store: &Store| {
+            store
+                .time_report(&ws, "UTC", day, day, Default::default())
+                .unwrap()
+                .days
+                .iter()
+                .flat_map(|d| d.rows.clone())
+                .flat_map(|r| r.event_ids)
+                .count()
+        };
+        assert!(rows(&store) > 0);
+        let before = count_events(&store, "%");
+        delete_for_good(&store, &ws, noise).unwrap();
+        assert_eq!(count_events(&store, "%"), before - 1);
+        let ids: Vec<String> = store
+            .time_report(&ws, "UTC", day, day, Default::default())
+            .unwrap()
+            .days
+            .iter()
+            .flat_map(|d| d.rows.iter().flat_map(|r| r.event_ids.clone()))
+            .collect();
+        assert_eq!(ids.len() as i64, before - 1);
     }
 
     #[test]

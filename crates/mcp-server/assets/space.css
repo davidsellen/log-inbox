@@ -1187,6 +1187,19 @@ body {
 #dopts p {
   margin: 4px 2px 0;
 }
+#dopts button.danger {
+  color: #fff;
+  background: var(--red);
+  border-color: var(--red);
+}
+#dopts button.danger:hover {
+  background: #8d2323;
+}
+#dopts p#dconfirm {
+  margin: 8px 2px 0;
+  color: var(--red);
+  font-weight: 600;
+}
 #dopts .dfoot {
   display: flex;
   justify-content: flex-end;

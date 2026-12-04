@@ -1363,9 +1363,60 @@ function openRemove(id) {
     n.origin === "agent"
       ? `<button data-rm="ignore">Ignore from agents</button><p>Agents' reports about ‘${esc(n.name)}’ won't create pages. Their time still counts under ${esc(where)}.</p>`
       : ""
-  }<div class="dfoot"><button data-rm="cancel">Cancel</button></div>`;
+  }<button class="danger" data-rm="delete">Delete for good…</button><p>Permanently deletes it and the agent reports about it. Your own notes and written text are kept.</p><div class="dfoot"><button data-rm="cancel">Cancel</button></div>`;
   $("#dlg").hidden = false;
   $("button", o).focus();
+}
+
+const plural = (n, w) => `${n} ${w}${n === 1 ? "" : "s"}`;
+
+async function confirmDelete(id) {
+  const n = get(id);
+  if (!n) return;
+  showError("");
+  let c;
+  try {
+    c = await api(`/api/v2/space/${n.raw}/delete-preview`);
+  } catch (error) {
+    closePick();
+    fail(error);
+    return;
+  }
+  $("#dt").textContent = `Delete ‘${n.name}’ for good?`;
+  $("#dh").textContent = "";
+  const kept = c.kept_pages
+    ? ` ${plural(c.kept_pages, "page")} with your written text ${c.kept_pages === 1 ? "is" : "are"} kept and move${c.kept_pages === 1 ? "s" : ""} to Recently removed.`
+    : "";
+  const label = c.reports ? `Delete ${plural(c.reports, "report")}` : "Delete page";
+  const o = $("#dopts");
+  o.innerHTML = `<p id="dconfirm" role="alert">Delete ${plural(c.reports, "agent report")} and ${plural(c.pages, "page")} for good. This can't be undone.${esc(kept)} Your own notes are kept.</p><button class="danger" data-rm="confirm-delete">${esc(label)}</button><div class="dfoot"><button data-rm="cancel">Cancel</button></div>`;
+  rm = { id };
+  $("button", o).focus();
+}
+
+async function deleteForGood(id) {
+  const n = get(id);
+  if (!n) return;
+  if (ed) await leaveEditor();
+  showError("");
+  let r;
+  try {
+    r = await api(`/api/v2/space/${n.raw}/delete`, {
+      method: "POST",
+      body: "{}",
+    });
+  } catch (error) {
+    fail(error);
+    return;
+  }
+  const inside = sel === id || desc(id).some((x) => x.id === sel);
+  if (inside) sel = n.p;
+  if (inside || foc === id) foc = n.p || undefined;
+  detail = null;
+  await reload();
+  renderAll(true);
+  toast("Deleted for good.");
+  return r;
 }
 
 async function takeAway(id, ignore) {
@@ -1589,8 +1640,13 @@ $("#dlg").addEventListener("click", (e) => {
   if (o && rm) {
     const { id } = rm;
     const k = o.dataset.rm;
+    if (k === "delete") {
+      void confirmDelete(id);
+      return;
+    }
     closePick();
-    if (k !== "cancel") void takeAway(id, k === "ignore");
+    if (k === "confirm-delete") void deleteForGood(id);
+    else if (k !== "cancel") void takeAway(id, k === "ignore");
     return;
   }
   const b = e.target.closest("#dl button");

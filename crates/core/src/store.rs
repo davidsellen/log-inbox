@@ -1446,6 +1446,34 @@ impl Store {
             transaction.execute("INSERT INTO schema_migrations(version,name,applied_at) VALUES(37,'space start over snapshots',?1)", params![Utc::now().to_rfc3339()])?;
             transaction.commit()?;
         }
+        if current < 38 {
+            // Same rebuild pattern as 36: foreign keys off, verify, then on.
+            conn.pragma_update(None, "foreign_keys", "OFF")?;
+            let result = (|| -> Result<()> {
+                let transaction = conn.transaction()?;
+                transaction.execute_batch(
+                    "CREATE TABLE space_tidy_log_new (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        workspace_id TEXT NOT NULL REFERENCES workspace_profiles(id) ON DELETE CASCADE,
+                        action TEXT NOT NULL CHECK(action IN ('rename','merge','move','learn_path','import','create','convert','remove','delete')),
+                        node_id INTEGER,
+                        payload_json TEXT NOT NULL,
+                        created_at TEXT NOT NULL,
+                        undone_at TEXT
+                    );
+                    INSERT INTO space_tidy_log_new(id,workspace_id,action,node_id,payload_json,created_at,undone_at)
+                        SELECT id,workspace_id,action,node_id,payload_json,created_at,undone_at FROM space_tidy_log;
+                    DROP TABLE space_tidy_log;
+                    ALTER TABLE space_tidy_log_new RENAME TO space_tidy_log;",
+                )?;
+                ensure_foreign_key_integrity(&transaction)?;
+                transaction.execute("INSERT INTO schema_migrations(version,name,applied_at) VALUES(38,'space tidy log: delete for good',?1)", params![Utc::now().to_rfc3339()])?;
+                transaction.commit()?;
+                Ok(())
+            })();
+            conn.pragma_update(None, "foreign_keys", "ON")?;
+            result?;
+        }
         ensure_foreign_key_integrity(&conn)?;
         Ok(())
     }
@@ -3015,7 +3043,7 @@ mod tests {
     #[test]
     fn applies_versioned_schema_migrations_idempotently() {
         let store = temp_store();
-        assert_eq!(store.schema_version().expect("version reads"), 37);
+        assert_eq!(store.schema_version().expect("version reads"), 38);
         let snapshot_columns: Vec<String> = store
             .connect()
             .unwrap()
@@ -3036,7 +3064,7 @@ mod tests {
         }
 
         store.initialize().expect("reinitialization succeeds");
-        assert_eq!(store.schema_version().expect("version remains"), 37);
+        assert_eq!(store.schema_version().expect("version remains"), 38);
     }
 
     #[test]
@@ -3104,7 +3132,7 @@ mod tests {
         let verification = store
             .create_verified_backup(&backup_path)
             .expect("backup succeeds");
-        assert_eq!(verification.schema_version, 37);
+        assert_eq!(verification.schema_version, 38);
         assert_eq!(verification.event_count, 1);
         assert_eq!(verification.integrity_check, "ok");
         assert!(store.create_verified_backup(&backup_path).is_err());
