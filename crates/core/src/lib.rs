@@ -13,6 +13,7 @@ pub mod knowledge_promotion;
 pub mod models;
 pub mod redaction;
 pub mod settings;
+pub mod space;
 pub mod store;
 pub mod time_report;
 pub mod workspace;

@@ -98,6 +98,24 @@ def git_identity(cwd):
     return (repo or None, worktree)
 
 
+def changed_folders(cwd, max_depth=2, limit=10):
+    """Top-level changed folder prefixes (never file contents), or []."""
+    try:
+        names = set()
+        for args in (["diff", "--name-only", "HEAD"],
+                     ["ls-files", "--others", "--exclude-standard"]):
+            out = subprocess.run(["git", "-C", cwd, *args],
+                                 capture_output=True, text=True, timeout=2).stdout
+            names.update(line.strip() for line in out.splitlines() if line.strip())
+        folders = set()
+        for name in names:
+            parts = name.split("/")[:-1][:max_depth]
+            folders.add("/".join(parts) if parts else ".")
+        return sorted(folders)[:limit]
+    except Exception:
+        return []
+
+
 def main():
     try:
         data = json.load(sys.stdin)
@@ -175,6 +193,13 @@ def main():
         ).stdout.strip()
         if branch:
             metadata["branch"] = branch
+    except Exception:
+        pass
+
+    try:
+        paths = changed_folders(cwd)
+        if paths:
+            metadata["paths"] = paths
     except Exception:
         pass
 

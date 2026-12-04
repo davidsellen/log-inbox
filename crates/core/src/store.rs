@@ -1192,6 +1192,54 @@ impl Store {
             transaction.execute("INSERT INTO schema_migrations(version,name,applied_at) VALUES(30,'time report owner overrides',?1)", params![Utc::now().to_rfc3339()])?;
             transaction.commit()?;
         }
+        if current < 31 {
+            let transaction = conn.transaction()?;
+            transaction.execute_batch(
+                "CREATE TABLE IF NOT EXISTS space_nodes (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    workspace_id TEXT NOT NULL REFERENCES workspace_profiles(id) ON DELETE CASCADE,
+                    parent_id INTEGER REFERENCES space_nodes(id),
+                    kind TEXT NOT NULL CHECK(kind IN ('product','feature')),
+                    name TEXT NOT NULL,
+                    name_norm TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    archived_at TEXT
+                );
+                CREATE UNIQUE INDEX IF NOT EXISTS idx_space_nodes_unique_name
+                    ON space_nodes(workspace_id, COALESCE(parent_id, 0), name_norm);
+                CREATE TABLE IF NOT EXISTS space_aliases (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    workspace_id TEXT NOT NULL REFERENCES workspace_profiles(id) ON DELETE CASCADE,
+                    node_id INTEGER NOT NULL REFERENCES space_nodes(id),
+                    raw_field TEXT NOT NULL,
+                    raw_value_norm TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    removed_at TEXT
+                );
+                CREATE INDEX IF NOT EXISTS idx_space_aliases_lookup
+                    ON space_aliases(workspace_id, raw_field, raw_value_norm);
+                CREATE TABLE IF NOT EXISTS space_path_rules (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    workspace_id TEXT NOT NULL REFERENCES workspace_profiles(id) ON DELETE CASCADE,
+                    node_id INTEGER NOT NULL REFERENCES space_nodes(id),
+                    repo TEXT NOT NULL,
+                    path_prefix TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    removed_at TEXT
+                );
+                CREATE TABLE IF NOT EXISTS space_tidy_log (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    workspace_id TEXT NOT NULL REFERENCES workspace_profiles(id) ON DELETE CASCADE,
+                    action TEXT NOT NULL CHECK(action IN ('rename','merge','move','learn_path')),
+                    node_id INTEGER,
+                    payload_json TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    undone_at TEXT
+                );",
+            )?;
+            transaction.execute("INSERT INTO schema_migrations(version,name,applied_at) VALUES(31,'space nodes, aliases, path rules and tidy log',?1)", params![Utc::now().to_rfc3339()])?;
+            transaction.commit()?;
+        }
         ensure_foreign_key_integrity(&conn)?;
         Ok(())
     }
@@ -2731,10 +2779,10 @@ mod tests {
     #[test]
     fn applies_versioned_schema_migrations_idempotently() {
         let store = temp_store();
-        assert_eq!(store.schema_version().expect("version reads"), 30);
+        assert_eq!(store.schema_version().expect("version reads"), 31);
 
         store.initialize().expect("reinitialization succeeds");
-        assert_eq!(store.schema_version().expect("version remains"), 30);
+        assert_eq!(store.schema_version().expect("version remains"), 31);
     }
 
     #[test]
@@ -2802,7 +2850,7 @@ mod tests {
         let verification = store
             .create_verified_backup(&backup_path)
             .expect("backup succeeds");
-        assert_eq!(verification.schema_version, 30);
+        assert_eq!(verification.schema_version, 31);
         assert_eq!(verification.event_count, 1);
         assert_eq!(verification.integrity_check, "ok");
         assert!(store.create_verified_backup(&backup_path).is_err());
