@@ -13,3 +13,5 @@
 - Keep log messages concise and structured. Never send secrets, source contents, full diffs, personal data, or large command output.
 
 Pass the same event fields used by the ingest API directly to `log_activity`: `source`, `level`, `message`, and structured `metadata`. For completion events, set `event_type=complete` and `status=succeeded`; use matching terminal values for blocked or failed work.
+
+UI terms are defined in `docs/glossary.md`; keep it in step when you rename or add a user-facing term.

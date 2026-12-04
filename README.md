@@ -158,3 +158,5 @@ The collector and dashboard bind to loopback by default. Put them behind an auth
 ## License
 
 Log Inbox is open-source software licensed under the [MIT License](LICENSE).
+
+Plain-language definitions of the words used in the app are in [docs/glossary.md](docs/glossary.md); keep them in step with the UI.

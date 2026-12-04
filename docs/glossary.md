@@ -1,0 +1,174 @@
+# Log Inbox glossary
+
+Plain-language terms as the UI shows them. Terms marked "(coming)" are planned, not built yet.
+Pages: Daily (`/`), Space (`/space`), Time report (`/time-report`), Settings (`/?view=settings`).
+
+## Agents and events
+
+**Event**
+One short report saved by Log Inbox: a message, a time, a source and some details. Events are never rewritten.
+Where you see it: Daily > Today's activity; Time report (the hours are worked out from events).
+
+**Agent report**
+An event sent by a coding agent (Claude Code, Codex and so on) about work it did. It carries details such as product, repository and work item.
+Where you see it: Daily > Today's activity; Space > Recent work; Settings > General > Connect an agent.
+
+**Your entry (owner/manual)**
+Something you typed yourself instead of an agent. It is stored as an event too, and marked as yours.
+Where you see it: Daily > My notes; Time report > Quick add and rows tagged "added by you" or "your entry".
+
+**Source**
+The tool or agent that sent an event, such as a connected agent type. Settings shows when each last reported.
+Where you see it: Settings > General > Connected activity sources; Daily > Today's activity (search matches source).
+
+**Session**
+One run of an agent. Start and stop signals from a session are folded into a single group, and the Time report counts time between events of the same session.
+Where you see it: Daily > Today's activity; Time report (row estimates).
+
+**Work item**
+The task or ticket an agent reports on, shown as `#id` after the project name.
+Where you see it: Time report rows (for example "Project #123").
+
+**Outcome**
+The result of the work, one of the fact fields of a draft (with Decision, Trade-off, Validation, Blocker, Follow-up). Empty fields are left out.
+Where you see it: Daily > Daily draft.
+
+## Space
+
+**Space**
+One tree of your products and their features, with a page for each. Agent reports are matched to it when you read them, so the tree can be tidied without changing any event.
+Where you see it: Space page (header link "Space").
+
+**Product**
+A top-level page for something you build. Agent reports that name a product by name or alias land here.
+Where you see it: Space > tree; Time report > Quick add (type `[` to pick one).
+
+**Feature**
+A page inside a product, for one part of it (a module, repository or similar).
+Where you see it: Space > tree, under a product.
+
+**Group (Products/Engineering)**
+A folder-level heading brought in from your notes folder (by default the "03 Products" and "02 Engineering" folders). Groups hold products but have no page of their own.
+Where you see it: Space > tree, top level.
+
+**Page (written / imported / from agents)**
+A node in the tree. Written pages you typed in Space. Imported pages came from your notes folder. Pages "from agents" only grew from agent reports.
+Where you see it: Space > tree and page editor.
+
+**From agents**
+Pages that exist only because agents reported on them. They wait under "From agents" and become written pages once you edit or move them.
+Where you see it: Space > tree ("From agents"), the "from agents" tag on a page.
+
+**Alias**
+An old or alternative name that still points to a page, so agents using it do not create a duplicate. Renaming, merging and folding keep the old name as an alias.
+Where you see it: Space > Rename, Merge into... (no separate list; it works behind the scenes).
+
+**Tidy (Merge, Move, Fold, Rename)**
+Undoable clean-ups of the tree. Merge joins a page into another. Move puts it under a new parent. Fold folds a feature into its parent, which keeps its history and hours. Rename changes the name.
+Where you see it: Space > page menu (Move to..., Merge into..., Rename, Remove...); toast with Undo after each.
+
+**"to tidy" suggestions**
+Suggested merges and moves, for example an agent page with the same name as a written page. Nothing changes until you choose; "Not the same" dismisses one.
+Where you see it: Space > "N to tidy" link, the To tidy list, and a note on the page.
+
+**Remove (Hide this page, Ignore from agents)**
+Remove... takes noise out of the tree. Hide this page hides it and everything inside, keeping text and time. Ignore from agents (agent pages only) also stops later agent reports from bringing it back. Time still counts under the page above, or Other.
+Where you see it: Space > page menu > Remove... dialog.
+
+**Recently removed**
+The list of hidden pages, each with Restore.
+Where you see it: Space > Recently removed.
+
+**Start over (coming)**
+Planned way to reset Space and rebuild it. Not in the app yet.
+Where you see it: nowhere yet.
+
+**History (versions)**
+Earlier versions of a page's text, kept when you save or import. You can restore one.
+Where you see it: Space > page editor > History > Earlier versions > Restore.
+
+## Daily
+
+**Daily**
+The page for one day: your notes, a draft summary and the day's activity. It is the home page.
+Where you see it: Daily page (header "Daily"), with Today, Previous/Next and Search history.
+
+**My notes**
+Notes you add to a day with "Add a note". They are saved at once and never rewritten by the model.
+Where you see it: Daily > My notes.
+
+**Today's activity**
+The agent reports for the selected day, in a scrollable panel with search. Collapsed by default.
+Where you see it: Daily > Today's activity.
+
+**Daily draft (the summary)**
+A review copy of the day, made with Create draft (AI summary or Activity list). Nothing is written to your daily note until you review and confirm.
+Where you see it: Daily > Daily draft; options under Draft options.
+
+**Revision**
+One saved version of a draft. Editing or regenerating makes a new revision; old ones are never changed.
+Where you see it: Daily > Daily draft (for example "Generated without reference notes").
+
+**Mark as reviewed (coming)**
+Planned for days without a notes folder: confirms the draft as the day's summary without writing a file, and the time report then uses that text.
+Where you see it: nowhere yet (Daily > Daily draft, once built).
+
+**Apply (only with a notes folder)**
+Writes the draft into your daily Markdown note, inside a managed block only. It starts with Review & save, shows the exact change, and only Confirm Apply writes. Needs a notes folder.
+Where you see it: Daily > Review & save > Apply to Markdown dialog; Settings > Markdown destination.
+
+**Context used / Reference notes (legacy, now part of Space)**
+Older Daily feature that linked names to notes and showed which notes a draft used. Space now holds this knowledge. The old screens (Reference notes, Context used) still exist in Daily/Settings.
+Where you see it: Daily > Context used; Settings > General > Reference notes.
+
+## Time report
+
+**Time report**
+Hours per day or week, grouped by Space page, ready for a time sheet. Your changes never alter the activity.
+Where you see it: Time report page.
+
+**Estimate**
+Hours worked out from the gaps between an agent's updates in a session (long gaps are ignored). It is a lower bound: meetings and unreported work are not counted.
+Where you see it: Time report > each row ("estimate", "est. N h"; "Use estimated hours" restores it).
+
+**Edited**
+A row where you changed the hours or description. Shown as "edited by you".
+Where you see it: Time report > row label.
+
+**Added by you**
+A row made from a Quick add entry. It can be undone.
+Where you see it: Time report > row label "added by you".
+
+**Agents active**
+How long agents were active that day, compared with what you reported. For example "Reported 6 h · agents active about 5 h".
+Where you see it: Time report > day heading.
+
+**Other**
+Where time lands when an event names no known product. It also receives the time of removed pages.
+Where you see it: Time report (project column); Space > Remove dialog.
+
+**Quick add**
+A one-line way to add missing time, such as `[Sweet CRM > Onboarding] customer call 45m`, with an optional day word. It is saved as an event and counted.
+Where you see it: Time report > Quick add card.
+
+**Week view**
+A grid of one week, Monday to Sunday: one row per Space page, with a Total column and a Total row. A cell with one entry can be edited in place; a cell with several jumps to that day in Days view. A bar shows how much of the 40 hour week is reported.
+Where you see it: Time report > Week.
+
+**Totals**
+Sums of hours per day and for the chosen period.
+Where you see it: Time report > day totals and the Total row.
+
+## Notes folder
+
+**Notes folder (vault)**
+The folder of Markdown notes you connect. Daily writes to it, and Space reads from it. Space says "No notes folder connected" if none is set.
+Where you see it: Space > footer; Settings > Markdown destination.
+
+**Import**
+Reads Markdown notes from the notes folder into Space as imported pages (by default the "03 Products" and "02 Engineering" folders). Pages you edited in Log Inbox are left as they are.
+Where you see it: Space > "Bring in notes".
+
+**Export (coming)**
+Planned way to send pages back to the notes folder. Not built. The Time report has Copy and Download CSV, which are different.
+Where you see it: nowhere yet.

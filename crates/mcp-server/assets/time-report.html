@@ -25,10 +25,10 @@
       <div>
         <h1>Time report</h1>
         <p class="subtle tr-intro">
-          One row per day and project, ready for your time sheet. Hours are
-          estimated from when your agents reported progress, so they are a lower
-          bound: meetings and work without agent updates are not counted. Adjust
-          anything before you send it; your changes never alter the activity.
+          What was worked on, grouped like your Space. Agents estimate the
+          hours; change any number you like. Hours are estimated from when your
+          agents reported progress, so they are a lower bound: meetings and work
+          without agent updates are not counted.
         </p>
       </div>
       <div id="tr-signin" class="notice" hidden>
@@ -118,54 +118,59 @@
         <button id="tr-load" type="submit" class="primary">Show report</button>
         <p id="tr-form-error" class="tr-form-error" role="alert" hidden></p>
       </form>
+      <div id="tr-bar" class="tr-bar" hidden>
+        <div class="tr-bar-left">
+          <span class="seg" role="group" aria-label="View">
+            <button id="tr-mode-days" type="button" aria-pressed="true">
+              Days
+            </button>
+            <button id="tr-mode-week" type="button" aria-pressed="false">
+              Week
+            </button>
+          </span>
+          <span id="tr-week-nav" class="tr-week-nav" hidden>
+            <button id="tr-week-prev" type="button" aria-label="Previous week">
+              ‹
+            </button>
+            <button id="tr-week-next" type="button" aria-label="Next week">
+              ›
+            </button>
+          </span>
+          <span id="tr-range" class="tr-range"></span>
+        </div>
+        <div class="tr-export">
+          <button id="tr-copy" type="button">Copy</button>
+          <button id="tr-csv" type="button">Download CSV</button>
+        </div>
+      </div>
+      <p id="tr-stale" class="notice" hidden>
+        The period or filters changed. Choose <strong>Show report</strong> to
+        update before copying or downloading.
+      </p>
       <div id="tr-status" role="status" class="subtle"></div>
       <div id="tr-locked" class="notice" hidden>
         Editing is locked. <a href="/">Unlock changes on Daily</a>, then reload
         this page.
       </div>
-      <section
-        id="tr-summary"
-        class="card"
-        hidden
-        aria-labelledby="tr-totals-title"
-      >
-        <div class="tr-summary-head">
-          <h2 id="tr-totals-title">Totals</h2>
-          <div class="tr-export">
-            <button id="tr-copy" type="button">Copy as table</button>
-            <button id="tr-csv" type="button">Download CSV</button>
+      <section id="tr-body" class="card"></section>
+      <p class="tr-gloss">
+        <a href="/glossary" id="tr-gloss">What do these words mean?</a>
+      </p>
+      <div id="gl" hidden>
+        <div
+          class="box"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="gl-title"
+        >
+          <h2 id="gl-title">What do these words mean?</h2>
+          <dl id="gl-list"></dl>
+          <div class="foot">
+            <a href="/glossary">Full glossary</a>
+            <button class="primary" id="gl-close" type="button">Close</button>
           </div>
         </div>
-        <p id="tr-stale" class="notice" hidden>
-          The period or filters changed. Choose <strong>Show report</strong> to
-          update before copying or downloading.
-        </p>
-        <table class="tr-totals">
-          <thead>
-            <tr>
-              <th scope="col">Project</th>
-              <th scope="col" class="num">Hours</th>
-              <th scope="col" class="num">Days</th>
-            </tr>
-          </thead>
-          <tbody id="tr-totals"></tbody>
-        </table>
-        <div class="tr-summary-foot">
-          <p id="tr-ai-help" class="subtle">
-            <strong>Rewrite with AI</strong> turns a row's reported outcomes
-            into a plain sentence using your default Daily model. Only those
-            outcomes are sent, with secrets removed. It never replaces text you
-            wrote unless you confirm.
-          </p>
-          <button
-            id="tr-signals"
-            type="button"
-            class="link-button"
-            hidden
-          ></button>
-        </div>
-      </section>
-      <div id="tr-days"></div>
+      </div>
     </main>
     <script type="module" src="/assets/time-report.js"></script>
   </body>
