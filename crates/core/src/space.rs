@@ -51,6 +51,8 @@ pub struct Snapshot {
     pub nodes: Vec<Node>,
     pub aliases: Vec<Alias>,
     pub path_rules: Vec<PathRule>,
+    /// Pairs `(low id, high id)` the owner said are not the same thing.
+    pub dismissed: Vec<(i64, i64)>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -292,10 +294,16 @@ fn load_snapshot(conn: &Connection, workspace: &str) -> Result<Snapshot> {
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut dismissed_stmt =
+        conn.prepare("SELECT a_id,b_id FROM space_hint_dismissals WHERE workspace_id=?1")?;
+    let dismissed = dismissed_stmt
+        .query_map(params![workspace], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(Snapshot {
         nodes,
         aliases,
         path_rules,
+        dismissed,
     })
 }
 
@@ -396,7 +404,56 @@ fn ids(v: &Value, key: &str) -> Vec<i64> {
         .unwrap_or_default()
 }
 
-/// Rename a node. Returns the tidy id.
+/// A change refused for a reason the owner can act on. Its text is plain
+/// language and safe to show on the page.
+#[derive(Debug)]
+pub struct Conflict(pub String);
+
+impl std::fmt::Display for Conflict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Conflict {}
+
+fn conflict<T>(message: impl Into<String>) -> Result<T> {
+    Err(anyhow::Error::new(Conflict(message.into())))
+}
+
+/// The plain-language text of a [`Conflict`] error, if it is one.
+pub fn conflict_message(error: &anyhow::Error) -> Option<&str> {
+    error.downcast_ref::<Conflict>().map(|c| c.0.as_str())
+}
+
+/// Whether the error came from the database rather than from a plain rule.
+pub fn is_database_error(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| cause.is::<rusqlite::Error>())
+}
+
+/// Fail with a conflict when a live node under `parent` already has this name.
+fn ensure_name_free(
+    conn: &Connection,
+    workspace: &str,
+    parent: Option<i64>,
+    display: &str,
+    except: i64,
+) -> Result<()> {
+    let taken: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM space_nodes
+           WHERE workspace_id=?1 AND COALESCE(parent_id,0)=COALESCE(?2,0)
+             AND name_norm=?3 AND archived_at IS NULL AND id!=?4)",
+        params![workspace, parent, normalize(display), except],
+        |r| r.get(0),
+    )?;
+    if taken {
+        return conflict(format!("Another item here is already called {display}."));
+    }
+    Ok(())
+}
+
+/// Rename a node. The old name stays as an alias so agents that still send
+/// it do not create a duplicate. Returns the tidy id.
 pub fn rename(store: &Store, workspace: &str, node_id: i64, new_name: &str) -> Result<i64> {
     anyhow::ensure!(
         !normalize(new_name).is_empty(),
@@ -404,21 +461,114 @@ pub fn rename(store: &Store, workspace: &str, node_id: i64, new_name: &str) -> R
     );
     let mut conn = store.connect()?;
     let tx = conn.transaction()?;
-    let (old, _, _) = node_row(&tx, workspace, node_id)?;
+    let (old, parent, kind) = node_row(&tx, workspace, node_id)?;
     let display = new_name.split_whitespace().collect::<Vec<_>>().join(" ");
+    ensure_name_free(&tx, workspace, parent, &display, node_id)?;
     tx.execute(
         "UPDATE space_nodes SET name=?1,name_norm=?2 WHERE id=?3",
         params![display, normalize(&display), node_id],
     )?;
+    let alias_id = if normalize(&old) == normalize(&display) {
+        None
+    } else {
+        tx.execute(
+            "INSERT INTO space_aliases(workspace_id,node_id,raw_field,raw_value_norm,created_at)
+             VALUES(?1,?2,?3,?4,?5)",
+            params![workspace, node_id, kind, normalize(&old), now()],
+        )?;
+        Some(tx.last_insert_rowid())
+    };
     let id = log_tidy(
         &tx,
         workspace,
         "rename",
         Some(node_id),
-        &json!({"old_name": old, "new_name": display}),
+        &json!({"old_name": old, "new_name": display, "alias_id": alias_id}),
     )?;
     tx.commit()?;
     Ok(id)
+}
+
+fn live_children(conn: &Connection, parent: i64) -> Result<Vec<(i64, String)>> {
+    let mut stmt = conn.prepare(
+        "SELECT id,name_norm FROM space_nodes WHERE parent_id=?1 AND archived_at IS NULL ORDER BY id",
+    )?;
+    let rows = stmt
+        .query_map(params![parent], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
+fn node_ids(conn: &Connection, sql: &str, id: i64) -> Result<Vec<i64>> {
+    let mut stmt = conn.prepare(sql)?;
+    let rows = stmt
+        .query_map(params![id], |r| r.get(0))?
+        .collect::<rusqlite::Result<Vec<i64>>>()?;
+    Ok(rows)
+}
+
+/// Merge `source` into `target` inside an open transaction. Same-named
+/// children are merged into the target's child, recursively. Returns the
+/// payload needed to undo it, nested merges included.
+fn merge_in_tx(conn: &Connection, workspace: &str, source: i64, target: i64) -> Result<Value> {
+    let (src_name, src_parent, src_kind) = node_row(conn, workspace, source)?;
+    let (_, _, tgt_kind) = node_row(conn, workspace, target)?;
+    anyhow::ensure!(
+        src_kind == tgt_kind,
+        "can only merge nodes of the same kind"
+    );
+
+    let target_children = live_children(conn, target)?;
+    let mut nested = Vec::new();
+    for (child, norm) in live_children(conn, source)? {
+        if let Some((twin, _)) = target_children.iter().find(|(_, n)| *n == norm) {
+            nested.push(merge_in_tx(conn, workspace, child, *twin)?);
+        }
+    }
+    let children = node_ids(
+        conn,
+        "SELECT id FROM space_nodes WHERE parent_id=?1 AND archived_at IS NULL",
+        source,
+    )?;
+    let aliases = node_ids(
+        conn,
+        "SELECT id FROM space_aliases WHERE node_id=?1 AND removed_at IS NULL",
+        source,
+    )?;
+    let rules = node_ids(
+        conn,
+        "SELECT id FROM space_path_rules WHERE node_id=?1 AND removed_at IS NULL",
+        source,
+    )?;
+    for c in &children {
+        conn.execute(
+            "UPDATE space_nodes SET parent_id=?1 WHERE id=?2",
+            params![target, c],
+        )?;
+    }
+    conn.execute(
+        "UPDATE space_aliases SET node_id=?1 WHERE node_id=?2 AND removed_at IS NULL",
+        params![target, source],
+    )?;
+    conn.execute(
+        "UPDATE space_path_rules SET node_id=?1 WHERE node_id=?2 AND removed_at IS NULL",
+        params![target, source],
+    )?;
+    conn.execute(
+        "UPDATE space_nodes SET archived_at=?1 WHERE id=?2",
+        params![now(), source],
+    )?;
+    conn.execute(
+        "INSERT INTO space_aliases(workspace_id,node_id,raw_field,raw_value_norm,created_at)
+         VALUES(?1,?2,?3,?4,?5)",
+        params![workspace, target, src_kind, normalize(&src_name), now()],
+    )?;
+    let alias_id = conn.last_insert_rowid();
+    Ok(json!({
+        "source_id": source, "target_id": target, "source_parent_id": src_parent,
+        "alias_id": alias_id, "moved_children": children,
+        "moved_aliases": aliases, "moved_rules": rules, "nested": nested,
+    }))
 }
 
 /// Merge `source` into `target`: archive the source, alias its name to the
@@ -427,67 +577,8 @@ pub fn merge(store: &Store, workspace: &str, source: i64, target: i64) -> Result
     anyhow::ensure!(source != target, "cannot merge a node into itself");
     let mut conn = store.connect()?;
     let tx = conn.transaction()?;
-    let (src_name, src_parent, src_kind) = node_row(&tx, workspace, source)?;
-    let (_, _, tgt_kind) = node_row(&tx, workspace, target)?;
-    anyhow::ensure!(
-        src_kind == tgt_kind,
-        "can only merge nodes of the same kind"
-    );
-
-    let column = |sql: &str, id: i64| -> Result<Vec<i64>> {
-        let mut stmt = tx.prepare(sql)?;
-        let rows = stmt
-            .query_map(params![id], |r| r.get(0))?
-            .collect::<rusqlite::Result<Vec<i64>>>()?;
-        Ok(rows)
-    };
-    let children = column(
-        "SELECT id FROM space_nodes WHERE parent_id=?1 AND archived_at IS NULL",
-        source,
-    )?;
-    let aliases = column(
-        "SELECT id FROM space_aliases WHERE node_id=?1 AND removed_at IS NULL",
-        source,
-    )?;
-    let rules = column(
-        "SELECT id FROM space_path_rules WHERE node_id=?1 AND removed_at IS NULL",
-        source,
-    )?;
-    for c in &children {
-        tx.execute(
-            "UPDATE space_nodes SET parent_id=?1 WHERE id=?2",
-            params![target, c],
-        )?;
-    }
-    tx.execute(
-        "UPDATE space_aliases SET node_id=?1 WHERE node_id=?2 AND removed_at IS NULL",
-        params![target, source],
-    )?;
-    tx.execute(
-        "UPDATE space_path_rules SET node_id=?1 WHERE node_id=?2 AND removed_at IS NULL",
-        params![target, source],
-    )?;
-    tx.execute(
-        "UPDATE space_nodes SET archived_at=?1 WHERE id=?2",
-        params![now(), source],
-    )?;
-    tx.execute(
-        "INSERT INTO space_aliases(workspace_id,node_id,raw_field,raw_value_norm,created_at)
-         VALUES(?1,?2,?3,?4,?5)",
-        params![workspace, target, src_kind, normalize(&src_name), now()],
-    )?;
-    let alias_id = tx.last_insert_rowid();
-    let id = log_tidy(
-        &tx,
-        workspace,
-        "merge",
-        Some(source),
-        &json!({
-            "source_id": source, "target_id": target, "source_parent_id": src_parent,
-            "alias_id": alias_id, "moved_children": children,
-            "moved_aliases": aliases, "moved_rules": rules,
-        }),
-    )?;
+    let payload = merge_in_tx(&tx, workspace, source, target)?;
+    let id = log_tidy(&tx, workspace, "merge", Some(source), &payload)?;
     tx.commit()?;
     Ok(id)
 }
@@ -501,7 +592,7 @@ pub fn move_node(
 ) -> Result<i64> {
     let mut conn = store.connect()?;
     let tx = conn.transaction()?;
-    let (_, old_parent, kind) = node_row(&tx, workspace, node_id)?;
+    let (name, old_parent, kind) = node_row(&tx, workspace, node_id)?;
     if let Some(p) = new_parent {
         anyhow::ensure!(p != node_id, "cannot move a node under itself");
         let (_, _, pkind) = node_row(&tx, workspace, p)?;
@@ -510,6 +601,7 @@ pub fn move_node(
             "only features can be moved, and only under a product"
         );
     }
+    ensure_name_free(&tx, workspace, new_parent, &name, node_id)?;
     tx.execute(
         "UPDATE space_nodes SET parent_id=?1 WHERE id=?2",
         params![new_parent, node_id],
@@ -554,63 +646,134 @@ pub fn learn_path(
     Ok(id)
 }
 
-/// Undo a tidy action. Fails if it was already undone.
+/// Every node a tidy entry touched: subject, merge source/target, moved
+/// children (nested merges included) and old/new parents.
+fn touched_nodes(subject: Option<i64>, p: &Value, out: &mut Vec<i64>) {
+    out.extend(subject);
+    for key in ["source_id", "target_id", "old_parent_id", "new_parent_id"] {
+        out.extend(p[key].as_i64());
+    }
+    out.extend(ids(p, "moved_children"));
+    if let Some(nested) = p["nested"].as_array() {
+        for n in nested {
+            touched_nodes(None, n, out);
+        }
+    }
+}
+
+fn undo_merge(conn: &Connection, workspace: &str, p: &Value, ts: &str) -> Result<()> {
+    let source = p["source_id"].as_i64().context("source_id")?;
+    let (src_name, _, _) = node_row(conn, workspace, source)?;
+    ensure_name_free(
+        conn,
+        workspace,
+        p["source_parent_id"].as_i64(),
+        &src_name,
+        source,
+    )?;
+    conn.execute(
+        "UPDATE space_nodes SET archived_at=NULL WHERE id=?1",
+        params![source],
+    )?;
+    conn.execute(
+        "UPDATE space_aliases SET removed_at=?1 WHERE id=?2",
+        params![ts, p["alias_id"].as_i64()],
+    )?;
+    for (key, table) in [
+        ("moved_aliases", "space_aliases"),
+        ("moved_rules", "space_path_rules"),
+    ] {
+        for id in ids(p, key) {
+            conn.execute(
+                &format!("UPDATE {table} SET node_id=?1 WHERE id=?2"),
+                params![source, id],
+            )?;
+        }
+    }
+    for id in ids(p, "moved_children") {
+        conn.execute(
+            "UPDATE space_nodes SET parent_id=?1 WHERE id=?2",
+            params![source, id],
+        )?;
+    }
+    if let Some(nested) = p["nested"].as_array() {
+        for n in nested.iter().rev() {
+            undo_merge(conn, workspace, n, ts)?;
+        }
+    }
+    Ok(())
+}
+
+/// Undo a tidy action. Fails if it was already undone, or if a newer change
+/// that is still in effect touched the same nodes.
 pub fn undo(store: &Store, tidy_id: i64) -> Result<()> {
     let mut conn = store.connect()?;
     let tx = conn.transaction()?;
-    let (action, node_id, payload, undone): (String, Option<i64>, String, Option<String>) = tx
+    let (workspace, action, node_id, payload, undone): (
+        String,
+        String,
+        Option<i64>,
+        String,
+        Option<String>,
+    ) = tx
         .query_row(
-            "SELECT action,node_id,payload_json,undone_at FROM space_tidy_log WHERE id=?1",
+            "SELECT workspace_id,action,node_id,payload_json,undone_at FROM space_tidy_log WHERE id=?1",
             params![tidy_id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
         )
         .optional()?
         .with_context(|| format!("tidy {tidy_id} not found"))?;
     anyhow::ensure!(undone.is_none(), "tidy {tidy_id} was already undone");
     let p: Value = serde_json::from_str(&payload)?;
+
+    let mut mine = Vec::new();
+    touched_nodes(node_id, &p, &mut mine);
+    let later = {
+        let mut stmt = tx.prepare(
+            "SELECT node_id,payload_json FROM space_tidy_log
+             WHERE workspace_id=?1 AND id>?2 AND undone_at IS NULL",
+        )?;
+        stmt.query_map(params![workspace, tidy_id], |r| {
+            Ok((r.get::<_, Option<i64>>(0)?, r.get::<_, String>(1)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    for (subject, later_payload) in later {
+        let lp: Value = serde_json::from_str(&later_payload).unwrap_or(Value::Null);
+        let mut theirs = Vec::new();
+        touched_nodes(subject, &lp, &mut theirs);
+        if theirs.iter().any(|id| mine.contains(id)) {
+            return conflict("Undo the newer change first.");
+        }
+    }
+
     let ts = now();
     match action.as_str() {
         "rename" => {
             let old = p["old_name"].as_str().unwrap_or_default();
+            let id = node_id.context("node_id")?;
+            let (_, parent, _) = node_row(&tx, &workspace, id)?;
+            ensure_name_free(&tx, &workspace, parent, old, id)?;
             tx.execute(
                 "UPDATE space_nodes SET name=?1,name_norm=?2 WHERE id=?3",
-                params![old, normalize(old), node_id],
+                params![old, normalize(old), id],
             )?;
-        }
-        "merge" => {
-            let source = p["source_id"].as_i64().context("source_id")?;
-            let target = p["target_id"].as_i64().context("target_id")?;
-            tx.execute(
-                "UPDATE space_nodes SET archived_at=NULL WHERE id=?1",
-                params![source],
-            )?;
-            tx.execute(
-                "UPDATE space_aliases SET removed_at=?1 WHERE id=?2",
-                params![ts, p["alias_id"].as_i64()],
-            )?;
-            for (key, table) in [
-                ("moved_aliases", "space_aliases"),
-                ("moved_rules", "space_path_rules"),
-            ] {
-                for id in ids(&p, key) {
-                    tx.execute(
-                        &format!("UPDATE {table} SET node_id=?1 WHERE id=?2"),
-                        params![source, id],
-                    )?;
-                }
-            }
-            for id in ids(&p, "moved_children") {
+            if let Some(alias) = p["alias_id"].as_i64() {
                 tx.execute(
-                    "UPDATE space_nodes SET parent_id=?1 WHERE id=?2",
-                    params![source, id],
+                    "UPDATE space_aliases SET removed_at=?1 WHERE id=?2",
+                    params![ts, alias],
                 )?;
             }
-            let _ = target;
         }
+        "merge" => undo_merge(&tx, &workspace, &p, &ts)?,
         "move" => {
+            let id = node_id.context("node_id")?;
+            let (name, _, _) = node_row(&tx, &workspace, id)?;
+            let old_parent = p["old_parent_id"].as_i64();
+            ensure_name_free(&tx, &workspace, old_parent, &name, id)?;
             tx.execute(
                 "UPDATE space_nodes SET parent_id=?1 WHERE id=?2",
-                params![p["old_parent_id"].as_i64(), node_id],
+                params![old_parent, id],
             )?;
         }
         "learn_path" => {
@@ -770,9 +933,25 @@ fn squash(norm: &str) -> String {
     norm.chars().filter(|c| c.is_alphanumeric()).collect()
 }
 
+/// Remember that two nodes are not the same thing, so no hint is shown for
+/// them again.
+pub fn dismiss_hint(store: &Store, workspace: &str, a: i64, b: i64) -> Result<()> {
+    let (low, high) = (a.min(b), a.max(b));
+    let conn = store.connect()?;
+    node_row(&conn, workspace, low)?;
+    node_row(&conn, workspace, high)?;
+    conn.execute(
+        "INSERT OR IGNORE INTO space_hint_dismissals(workspace_id,a_id,b_id,created_at)
+         VALUES(?1,?2,?3,?4)",
+        params![workspace, low, high, now()],
+    )?;
+    Ok(())
+}
+
 /// Pairs `(variant, target)` of same-kind siblings whose names look like the
-/// same thing: equal after dropping spaces and punctuation, or one contains
-/// the other (at least 4 characters). The newer node is the variant.
+/// same thing: equal after dropping spaces and punctuation, or the shorter
+/// squashed name (at least 4 characters) is a prefix of the longer. Pairs the
+/// owner dismissed are left out. The newer node is the variant.
 pub fn variant_hints(snapshot: &Snapshot) -> Vec<(i64, i64)> {
     let mut hints = Vec::new();
     for (i, a) in snapshot.nodes.iter().enumerate() {
@@ -780,13 +959,19 @@ pub fn variant_hints(snapshot: &Snapshot) -> Vec<(i64, i64)> {
             if a.kind != b.kind || a.parent_id != b.parent_id {
                 continue;
             }
+            if snapshot
+                .dismissed
+                .contains(&(a.id.min(b.id), a.id.max(b.id)))
+            {
+                continue;
+            }
             let (sa, sb) = (squash(&a.name_norm), squash(&b.name_norm));
-            let (short, long) = if sa.len() <= sb.len() {
+            let (short, long) = if sa.chars().count() <= sb.chars().count() {
                 (&sa, &sb)
             } else {
                 (&sb, &sa)
             };
-            if sa == sb || (short.chars().count() >= 4 && long.contains(short.as_str())) {
+            if sa == sb || (short.chars().count() >= 4 && long.starts_with(short.as_str())) {
                 // `nodes` is ordered by id, so `b` is the newer one.
                 hints.push((b.id, a.id));
             }
@@ -1235,5 +1420,121 @@ mod tests {
                 (find(&snap, "Bill"), find(&snap, "Billing")),
             ]
         );
+    }
+
+    #[test]
+    fn rename_leaves_an_alias_that_prevents_a_duplicate() {
+        let (store, ws) = setup();
+        ensure_nodes(&store, &ws, &json!({"product":"Forms"})).unwrap();
+        let forms = find(&snapshot(&store, &ws).unwrap(), "Forms");
+        let t = rename(&store, &ws, forms, "Sweet Forms").unwrap();
+        assert!(
+            ensure_nodes(&store, &ws, &json!({"product":"forms"}))
+                .unwrap()
+                .is_empty()
+        );
+        let snap = snapshot(&store, &ws).unwrap();
+        assert_eq!(snap.nodes.len(), 1);
+        let r = resolve(&json!({"product":"Forms"}), &snap);
+        assert_eq!((r.product_id, r.via), (Some(forms), Via::Alias));
+        undo(&store, t).unwrap();
+        let snap = snapshot(&store, &ws).unwrap();
+        assert!(snap.aliases.is_empty());
+        assert_eq!(snap.node(forms).unwrap().name, "Forms");
+    }
+
+    #[test]
+    fn name_collisions_are_plain_conflicts() {
+        let (store, ws) = setup();
+        ensure_nodes(&store, &ws, &json!({"product":"A","feature":"X"})).unwrap();
+        ensure_nodes(&store, &ws, &json!({"product":"B","feature":"x"})).unwrap();
+        ensure_nodes(&store, &ws, &json!({"product":"Beta"})).unwrap();
+        let snap = snapshot(&store, &ws).unwrap();
+        let (a, b) = (find(&snap, "A"), find(&snap, "B"));
+        let err = rename(&store, &ws, b, "a").unwrap_err();
+        assert_eq!(
+            conflict_message(&err),
+            Some("Another item here is already called a.")
+        );
+        assert!(!is_database_error(&err));
+        let fx = snap
+            .nodes
+            .iter()
+            .find(|n| n.parent_id == Some(b))
+            .unwrap()
+            .id;
+        let err = move_node(&store, &ws, fx, Some(a)).unwrap_err();
+        assert!(conflict_message(&err).unwrap().contains("already called"));
+        // an archived name does not block a new one
+        let beta = find(&snap, "Beta");
+        let t = merge(&store, &ws, beta, a).unwrap();
+        rename(&store, &ws, b, "Beta").unwrap();
+        let err = undo(&store, t).unwrap_err();
+        assert!(conflict_message(&err).is_some());
+    }
+
+    #[test]
+    fn undo_out_of_order_is_rejected() {
+        let (store, ws) = setup();
+        ensure_nodes(&store, &ws, &json!({"product":"A"})).unwrap();
+        ensure_nodes(&store, &ws, &json!({"product":"C"})).unwrap();
+        let snap = snapshot(&store, &ws).unwrap();
+        let (a, c) = (find(&snap, "A"), find(&snap, "C"));
+        let first = rename(&store, &ws, a, "Alpha").unwrap();
+        let second = rename(&store, &ws, a, "Alpha One").unwrap();
+        let unrelated = rename(&store, &ws, c, "Gamma").unwrap();
+        let err = undo(&store, first).unwrap_err();
+        assert_eq!(conflict_message(&err), Some("Undo the newer change first."));
+        undo(&store, unrelated).unwrap();
+        undo(&store, second).unwrap();
+        undo(&store, first).unwrap();
+        assert_eq!(snapshot(&store, &ws).unwrap().node(a).unwrap().name, "A");
+    }
+
+    #[test]
+    fn merge_combines_same_named_features_and_undoes() {
+        let (store, ws) = setup();
+        ensure_nodes(
+            &store,
+            &ws,
+            &json!({"product":"Sweet Forms","feature":"Builder"}),
+        )
+        .unwrap();
+        ensure_nodes(&store, &ws, &json!({"product":"Forms","feature":"builder"})).unwrap();
+        ensure_nodes(&store, &ws, &json!({"product":"Forms","feature":"Export"})).unwrap();
+        let snap = snapshot(&store, &ws).unwrap();
+        let (target, source) = (find(&snap, "Sweet Forms"), find(&snap, "Forms"));
+        let tidy = merge(&store, &ws, source, target).unwrap();
+        let snap = snapshot(&store, &ws).unwrap();
+        let features: Vec<_> = snap.nodes.iter().filter(|n| n.kind == "feature").collect();
+        assert_eq!(features.len(), 2);
+        assert!(features.iter().all(|n| n.parent_id == Some(target)));
+        let r = resolve(&json!({"product":"Forms","feature":"Builder"}), &snap);
+        assert_eq!(r.product_id, Some(target));
+        assert!(r.feature_id.is_some());
+
+        undo(&store, tidy).unwrap();
+        let snap = snapshot(&store, &ws).unwrap();
+        assert_eq!(snap.nodes.iter().filter(|n| n.kind == "feature").count(), 3);
+        assert_eq!(
+            snap.nodes
+                .iter()
+                .filter(|n| n.parent_id == Some(source))
+                .count(),
+            2
+        );
+    }
+
+    #[test]
+    fn dismissed_hints_stay_hidden() {
+        let (store, ws) = setup();
+        for p in ["Billing", "Bill", "Xbilling"] {
+            ensure_nodes(&store, &ws, &json!({ "product": p })).unwrap();
+        }
+        let snap = snapshot(&store, &ws).unwrap();
+        // "Xbilling" only contains "bill"; it is not a prefix match.
+        assert_eq!(variant_hints(&snap).len(), 1);
+        dismiss_hint(&store, &ws, find(&snap, "Bill"), find(&snap, "Billing")).unwrap();
+        assert!(variant_hints(&snapshot(&store, &ws).unwrap()).is_empty());
     }
 }

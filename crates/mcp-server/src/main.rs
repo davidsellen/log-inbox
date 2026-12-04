@@ -446,6 +446,10 @@ fn build_router(state: AppState) -> Router {
             "/api/v2/space/tidy/{id}/undo",
             post(refocus_space_tidy_undo),
         )
+        .route(
+            "/api/v2/space/hints/dismiss",
+            post(refocus_space_dismiss_hint),
+        )
         .route("/api/v2/space/{id}", get(refocus_space_node))
         .route("/assets/{name}", get(dashboard_asset))
         .route("/favicon.ico", get(favicon))
@@ -1283,7 +1287,7 @@ async fn refocus_space_tidy(
     })
     .await
     .map_err(|error| ApiError::internal(error.to_string()))?
-    .map_err(|error| ApiError::bad_request(error.to_string()))?;
+    .map_err(space_write_error)?;
     Ok(Json(json!({"tidy_id": tidy_id})))
 }
 
@@ -1305,8 +1309,44 @@ async fn refocus_space_tidy_undo(
     })
     .await
     .map_err(|error| ApiError::internal(error.to_string()))?
-    .map_err(|error| ApiError::bad_request(error.to_string()))?;
+    .map_err(space_write_error)?;
     Ok(Json(json!({"undone": tidy_id})))
+}
+
+/// Plain-language errors for Space writes: conflicts become 409, database
+/// failures never reach the page as raw text.
+fn space_write_error(error: anyhow::Error) -> ApiError {
+    if let Some(message) = log_inbox_core::space::conflict_message(&error) {
+        return ApiError::conflict(message);
+    }
+    if log_inbox_core::space::is_database_error(&error) {
+        tracing::warn!(%error, "space write failed");
+        return ApiError::conflict("Another item here is already called that.");
+    }
+    ApiError::bad_request(error.to_string())
+}
+
+#[derive(Debug, Deserialize)]
+struct SpaceDismissRequest {
+    variant_id: i64,
+    target_id: i64,
+}
+
+async fn refocus_space_dismiss_hint(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(input): Json<SpaceDismissRequest>,
+) -> Result<Json<Value>, ApiError> {
+    authorize_refocus(&state, &headers, "settings:write", true)?;
+    let profile = active_refocus_workspace(&state)?;
+    let store = state.store.clone();
+    tokio::task::spawn_blocking(move || {
+        log_inbox_core::space::dismiss_hint(&store, &profile.id, input.variant_id, input.target_id)
+    })
+    .await
+    .map_err(|error| ApiError::internal(error.to_string()))?
+    .map_err(space_write_error)?;
+    Ok(Json(json!({"dismissed": true})))
 }
 
 #[derive(Debug, Deserialize)]

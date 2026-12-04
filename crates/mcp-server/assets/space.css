@@ -57,7 +57,7 @@
   min-width: 0;
 }
 .sp-select:hover {
-  background: #f1f4f2;
+  background: var(--sp-hover);
 }
 .sp-select[aria-current="true"] {
   background: var(--green-soft);
@@ -80,6 +80,24 @@
   color: var(--muted);
   font-weight: 600;
   white-space: nowrap;
+}
+.sp-shell {
+  --sp-hover: #f1f4f2;
+}
+.sp-sr {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+}
+.sp-node h2:focus {
+  outline: none;
+}
+.sp-node h2:focus-visible {
+  outline: 2px solid var(--green);
+  outline-offset: 2px;
 }
 .sp-dot {
   display: inline-block;
@@ -117,7 +135,7 @@
   border-color: transparent;
 }
 .sp-menu > button:hover {
-  background: #f1f4f2;
+  background: var(--sp-hover);
 }
 .sp-inline {
   display: flex;
@@ -191,7 +209,7 @@
 }
 .sp-days li {
   display: grid;
-  grid-template-columns: 110px 60px 1fr;
+  grid-template-columns: 110px 1fr;
   gap: 10px;
   padding: 8px 0;
   border-top: 1px solid var(--line);
@@ -238,7 +256,7 @@
   font:
     13px ui-monospace,
     monospace;
-  background: #f1f4f2;
+  background: var(--sp-hover);
   border: 1px solid var(--line);
   border-radius: 6px;
   padding: 2px 8px;
@@ -254,7 +272,7 @@
     grid-template-columns: 1fr;
   }
   .sp-days li {
-    grid-template-columns: 80px 50px 1fr;
+    grid-template-columns: 80px 1fr;
   }
 }
 .sp-shell .link-button {

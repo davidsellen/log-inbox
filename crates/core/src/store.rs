@@ -1206,7 +1206,15 @@ impl Store {
                     archived_at TEXT
                 );
                 CREATE UNIQUE INDEX IF NOT EXISTS idx_space_nodes_unique_name
-                    ON space_nodes(workspace_id, COALESCE(parent_id, 0), name_norm);
+                    ON space_nodes(workspace_id, COALESCE(parent_id, 0), name_norm)
+                    WHERE archived_at IS NULL;
+                CREATE TABLE IF NOT EXISTS space_hint_dismissals (
+                    workspace_id TEXT NOT NULL REFERENCES workspace_profiles(id) ON DELETE CASCADE,
+                    a_id INTEGER NOT NULL REFERENCES space_nodes(id),
+                    b_id INTEGER NOT NULL REFERENCES space_nodes(id),
+                    created_at TEXT NOT NULL,
+                    PRIMARY KEY(workspace_id, a_id, b_id)
+                );
                 CREATE TABLE IF NOT EXISTS space_aliases (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     workspace_id TEXT NOT NULL REFERENCES workspace_profiles(id) ON DELETE CASCADE,

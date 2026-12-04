@@ -59,6 +59,10 @@ const dayLabel = (date) =>
     day: "numeric",
     month: "short",
   });
+const weekdayLabel = (date) =>
+  new Date(`${date}T12:00:00`).toLocaleDateString(undefined, {
+    weekday: "short",
+  });
 const nodeById = (id) => state.nodes.find((node) => node.id === id);
 const children = (id) => state.nodes.filter((node) => node.parent_id === id);
 
@@ -76,11 +80,24 @@ function signedOut() {
 
 function handleFailure(error) {
   if (error.status === 401) return signedOut();
+  if (error.status === 403)
+    return showError("Unlock changes on Daily, then try again.");
   if (error.status === 0) {
     $("sp-offline").hidden = false;
     return;
   }
   showError(error.message);
+}
+
+// ---- Focus helpers ----
+
+function focusSelected() {
+  const row = document.querySelector(`[data-key="select:${state.selected}"]`);
+  (row || document.querySelector("#sp-node h2"))?.focus();
+}
+
+function focusMore(id) {
+  document.querySelector(`[data-key="more:${id}"]`)?.focus();
 }
 
 // ---- Undo notice ----
@@ -97,6 +114,7 @@ async function undoTidy(tidyId) {
     state.undo = null;
     state.menu = null;
     await reload();
+    focusSelected();
   } catch (error) {
     handleFailure(error);
   }
@@ -111,7 +129,14 @@ async function tidy(body, text) {
       method: "POST",
       body: JSON.stringify(body),
     });
-    state.undo = { tidyId: result.tidy_id, text, nodeId: body.node_id };
+    const earlier = state.undo
+      ? " Earlier changes can be undone from Recent tidy-ups."
+      : "";
+    state.undo = {
+      tidyId: result.tidy_id,
+      text: text + earlier,
+      nodeId: body.node_id,
+    };
     state.menu = null;
     if (body.action === "merge") state.selected = body.target_id;
     await reload();
@@ -133,10 +158,11 @@ function mergeTargets(node) {
 function menuFor(node) {
   const menu = el("div", "sp-menu");
   menu.setAttribute("role", "group");
-  menu.setAttribute("aria-label", `Tend ${node.name}`);
+  menu.setAttribute("aria-label", `Options for ${node.name}`);
   const close = () => {
     state.menu = null;
     renderTree();
+    focusMore(node.id);
   };
   const sub = state.menu.sub;
   const canTidy = Boolean(state.csrf);
@@ -166,8 +192,12 @@ function menuFor(node) {
     input.value = node.name;
     input.setAttribute("aria-label", "New name");
     const save = button("Save", "primary", () => {
-      const name = input.value.trim();
-      if (!name) return;
+      const name = input.value.trim().replace(/\s+/g, " ");
+      if (!name) return showError("Give it a name.");
+      if (name === node.name) {
+        showError("");
+        return close();
+      }
       void tidy(
         { action: "rename", node_id: node.id, name },
         `Renamed to ${name}.`,
@@ -205,7 +235,7 @@ function menuFor(node) {
       if (merging)
         void tidy(
           { action: "merge", node_id: node.id, target_id: other.id },
-          `Merged ${node.name} into ${other.name}. Future ${node.name} events land in ${other.name}.`,
+          `Merged ${node.name} into ${other.name}. Its hours now count under ${other.name}.`,
         );
       else
         void tidy(
@@ -229,18 +259,15 @@ function treeList(parentId) {
   for (const node of items) {
     const item = el("li");
     const row = el("div", "sp-row");
-    const select = button("", "sp-select", () => {
-      state.selected = node.id;
-      renderTree();
-      void loadDetail();
-    });
+    const select = button("", "sp-select", () => selectNode(node.id));
+    select.dataset.key = `select:${node.id}`;
     if (state.selected === node.id) select.setAttribute("aria-current", "true");
     const name = el("span", "sp-name");
     const title = el("span");
     if (node.is_new) {
       const dot = el("span", "sp-dot");
-      dot.title = "New this week";
-      title.append(dot);
+      dot.title = "New in the last 7 days";
+      title.append(dot, el("span", "sp-sr", "New"));
     }
     title.append(node.name);
     name.append(
@@ -262,7 +289,8 @@ function treeList(parentId) {
         state.menu?.id === node.id ? null : { id: node.id, sub: null };
       renderTree();
     });
-    more.setAttribute("aria-label", `Tend ${node.name}`);
+    more.dataset.key = `more:${node.id}`;
+    more.setAttribute("aria-label", `Options for ${node.name}`);
     more.setAttribute("aria-expanded", String(state.menu?.id === node.id));
     row.append(select, more);
     item.append(row);
@@ -281,7 +309,17 @@ function treeList(parentId) {
         `Merge ${node.name} into ${hint.target_name}`,
       );
       merge.disabled = !state.csrf;
-      note.append(merge);
+      merge.dataset.key = `hint-merge:${node.id}`;
+      const dismiss = button("Not the same", "link-button", () =>
+        dismissHint(node.id, hint.target_id),
+      );
+      dismiss.dataset.key = `hint-dismiss:${node.id}`;
+      dismiss.setAttribute(
+        "aria-label",
+        `${node.name} is not the same as ${hint.target_name}`,
+      );
+      dismiss.disabled = !state.csrf;
+      note.append(merge, " ", dismiss);
       item.append(note);
     }
     if (state.menu?.id === node.id) item.append(menuFor(node));
@@ -292,7 +330,28 @@ function treeList(parentId) {
   return list;
 }
 
+async function dismissHint(variantId, targetId) {
+  showError("");
+  try {
+    await api("/api/v2/space/hints/dismiss", {
+      method: "POST",
+      body: JSON.stringify({ variant_id: variantId, target_id: targetId }),
+    });
+    await reload();
+    focusSelected();
+  } catch (error) {
+    handleFailure(error);
+  }
+}
+
+function selectNode(id) {
+  state.selected = id;
+  renderTree();
+  void loadDetail(true);
+}
+
 function renderTree() {
+  const focused = document.activeElement?.dataset?.key;
   const roots = treeList(null);
   $("sp-tree").replaceChildren(
     ...(roots
@@ -305,6 +364,7 @@ function renderTree() {
           ),
         ]),
   );
+  if (focused) document.querySelector(`[data-key="${focused}"]`)?.focus();
 }
 
 // ---- Node page ----
@@ -318,7 +378,9 @@ function renderNode() {
   }
   const node = detail.node;
   const title = el("h2");
-  if (node.is_new) title.append(el("span", "sp-dot"));
+  title.tabIndex = -1;
+  if (node.is_new)
+    title.append(el("span", "sp-dot"), el("span", "sp-sr", "New"));
   title.append(node.name);
   const head = el("div");
   head.append(
@@ -328,13 +390,15 @@ function renderNode() {
       "subtle",
       `${node.kind === "feature" && node.parent_name ? `${node.parent_name} › ` : ""}Last activity ${
         detail.last_activity ? dayLabel(detail.last_activity) : "none yet"
-      } · ${hoursText(detail.minutes_this_week)} this week`,
+      } · ${hoursText(detail.minutes_this_week)} in the last 7 days`,
     ),
   );
   const parts = [head];
   if (node.is_new) {
     const notice = el("div", "notice info");
-    notice.append(el("p", "", "First seen this week. Nothing to confirm."));
+    notice.append(
+      el("p", "", "First seen in the last 7 days. Nothing to confirm."),
+    );
     parts.push(notice);
   }
   if (detail.variant_hint) {
@@ -372,7 +436,7 @@ function renderNode() {
     for (const day of ordered) {
       const bar = el("i");
       bar.style.height = `${(day.minutes / peak) * 100}%`;
-      bar.append(el("span", "", dayLabel(day.date).split(" ")[0]));
+      bar.append(el("span", "", weekdayLabel(day.date)));
       bars.append(bar);
     }
     const list = el("ul", "sp-days");
@@ -400,11 +464,7 @@ function renderNode() {
   if (detail.children.length)
     for (const child of detail.children)
       featureChips.append(
-        button(child.name, "quiet", () => {
-          state.selected = child.id;
-          renderTree();
-          void loadDetail();
-        }),
+        button(child.name, "quiet", () => selectNode(child.id)),
       );
   else featureChips.append(el("span", "subtle", "None"));
   features.append(featureChips);
@@ -423,27 +483,40 @@ function renderNode() {
     const log = el("div");
     log.append(el("h3", "", "Recent tidy-ups"));
     const list = el("ul", "sp-summary");
-    for (const entry of detail.tidy) list.append(el("li", "", entry.text));
+    for (const entry of detail.tidy)
+      list.append(
+        el("li", "", entry.undone ? `${entry.text} (undone)` : entry.text),
+      );
     log.append(list);
     parts.push(log);
   }
   root.replaceChildren(...parts);
 }
 
-async function loadDetail() {
-  if (state.selected == null) {
+async function loadDetail(focusHeading = false) {
+  const wanted = state.selected;
+  if (wanted == null) {
     state.detail = null;
     return renderNode();
   }
   try {
-    state.detail = await api(`/api/v2/space/${state.selected}`);
+    const detail = await api(`/api/v2/space/${wanted}`);
+    if (state.selected !== wanted) return; // a newer selection won
+    state.detail = detail;
   } catch (error) {
+    if (state.selected !== wanted) return;
     if (error.status === 404) {
       state.selected = null;
       state.detail = null;
     } else return handleFailure(error);
   }
   renderNode();
+  if (focusHeading) {
+    const root = $("sp-node");
+    if (window.matchMedia("(max-width: 760px)").matches)
+      root.scrollIntoView({ block: "start" });
+    root.querySelector("h2")?.focus({ preventScroll: true });
+  }
 }
 
 // ---- Tidy-ups list ----
@@ -454,7 +527,13 @@ function renderTidy() {
   $("sp-tidy").hidden = !state.tidyOpen;
   const items = state.tidy.map((entry) => {
     const item = el("li");
-    item.append(el("span", entry.undone ? "undone" : "", entry.text));
+    item.append(
+      el(
+        "span",
+        entry.undone ? "undone" : "",
+        entry.undone ? `${entry.text} (undone)` : entry.text,
+      ),
+    );
     if (!entry.undone) {
       const undo = button("Undo", "link-button", () => void undoTidy(entry.id));
       undo.setAttribute("aria-label", `Undo: ${entry.text}`);
@@ -470,6 +549,7 @@ function renderTidy() {
 // ---- Loading ----
 
 async function reload() {
+  $("sp-offline").hidden = true;
   const [space, tidyList] = await Promise.all([
     api("/api/v2/space"),
     api("/api/v2/space/tidy?limit=10"),
@@ -486,6 +566,14 @@ async function reload() {
   renderTidy();
   await loadDetail();
 }
+
+document.addEventListener("keydown", (event) => {
+  if (event.key !== "Escape" || !state.menu) return;
+  const id = state.menu.id;
+  state.menu = null;
+  renderTree();
+  focusMore(id);
+});
 
 async function boot() {
   $("sp-retry").addEventListener("click", () => {
