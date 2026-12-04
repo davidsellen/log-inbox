@@ -15,6 +15,7 @@ import { createGenerationModels } from "./daily-generation.js";
 import { createSettings } from "./daily-settings.js";
 import { createHistory } from "./daily-history.js";
 import { createDashboard } from "./daily-dashboard.js";
+import { createQuickAdd, formatDuration } from "./quick-add.js";
 import {
   renderRecapEditor,
   readRecapEditor,
@@ -34,6 +35,7 @@ const state = {
   view: "daily",
   saving: false,
   applyPreview: null,
+  spaceNodes: [],
 };
 const agentMetadataFields = [
   "task_id",
@@ -60,6 +62,7 @@ const agentMetadataFields = [
   "canonical_note_candidates",
 ];
 let dayLoadVersion = 0;
+let quickAdd = null;
 const notice = (message, error = false) => {
   const el = $("notice");
   el.textContent = message || "";
@@ -268,8 +271,8 @@ function renderDaily() {
   $("dismiss").textContent = dismissed ? "Reopen" : "Dismiss";
   $("dismiss").disabled = !state.csrf || state.saving;
   $("generate").classList.toggle("primary", !data.current_revision);
-  $("add-note").disabled = !state.csrf;
-  renderManual(data.manual_entries || []);
+  renderDayCount(data);
+  renderManual(data);
   renderCandidate(data.current_revision?.content);
   renderEvidence(
     data.automated_evidence?.events || [],
@@ -370,12 +373,11 @@ function renderAttentionDays() {
   }
 }
 
-function renderDayAvailability() {
-  const data = state.data;
-  const hasActivity = Boolean(data.automated_evidence?.events?.length);
-  const empty = !(
+function isEmptyDay(data = state.data) {
+  return !(
+    data.owner_notes?.length ||
     data.manual_entries?.length ||
-    hasActivity ||
+    data.automated_evidence?.events?.length ||
     data.current_revision ||
     data.current_snapshot_evidence?.length ||
     data.expired_evidence_count ||
@@ -385,11 +387,19 @@ function renderDayAvailability() {
     data.day?.generation_status === "failed" ||
     activeAttempt()
   );
+}
+
+// The note line, Activity and the draft always show; an empty day just says so.
+function renderDayAvailability() {
+  const data = state.data;
+  const empty = isEmptyDay(data);
   $("empty-day").hidden = !empty;
-  $("notes-card").hidden = empty;
-  $("draft-card").hidden = empty;
-  $("activity-card").hidden = !hasActivity;
-  $("empty-add-note").disabled = !state.csrf;
+  $("notes-card").hidden = false;
+  $("draft-card").hidden = false;
+  $("activity-card").hidden = false;
+  $("draft-intro").textContent = empty
+    ? "Nothing to summarize yet."
+    : "Turn today's notes and activity into a draft you can edit.";
   if (!empty) return;
   const today = state.overview?.today || localDate();
   const isToday = state.date === today;
@@ -400,10 +410,10 @@ function renderDayAvailability() {
       ? "Nothing recorded yet."
       : "Nothing recorded for this day.";
   $("empty-day-message").textContent = isToday
-    ? "Add a note whenever you're ready. Connected activity appears here automatically."
+    ? "Add a note below whenever you're ready. Connected activity appears here automatically."
     : future
       ? "This date is in the future. You can add a note ahead of time."
-      : "You can add a note or use Search history to find earlier work.";
+      : "You can add a note below or use Search history to find earlier work.";
 }
 
 // Frozen reference context belongs to the Daily revision, not reference setup.
@@ -570,45 +580,160 @@ function renderContext() {
 }
 
 // Manual notes and the structured draft editor.
-function renderManual(entries) {
-  const root = $("manual-list");
-  root.replaceChildren();
-  if (!entries.length) {
-    const p = document.createElement("div");
-    p.className = "empty";
-    p.textContent = "No manual notes for this day.";
-    root.append(p);
-    return;
+const plural = (count, word) => `${count} ${word}${count === 1 ? "" : "s"}`;
+
+// "12 agent reports · 2 notes" under the date.
+function renderDayCount(data) {
+  const reports = (data.automated_evidence?.events || []).filter(
+    (event) => !isLifecycleSignal(event),
+  ).length;
+  const notes =
+    (data.owner_notes?.length || 0) + (data.manual_entries?.length || 0);
+  $("day-count").textContent =
+    `${reports ? plural(reports, "agent report") : "No agent reports"} · ${notes ? plural(notes, "note") : "no notes"}`;
+}
+
+async function loadSpaceNodes() {
+  try {
+    const response = await fetch("/api/v2/space");
+    state.spaceNodes = response.ok ? (await response.json()).nodes || [] : [];
+  } catch {
+    // Suggestions are a convenience; typing a full line still works.
+    state.spaceNodes = [];
   }
-  for (const entry of entries) {
-    const row = document.createElement("div");
-    row.className = "manual-item";
-    row.dataset.noteId = entry.id;
-    const text = document.createElement("div");
-    text.textContent = entry.text;
-    row.append(text);
-    if (entry.references.length) {
-      const refs = document.createElement("div");
-      refs.className = "references";
-      for (const url of entry.references) {
-        const a = document.createElement("a");
-        a.href = url;
-        a.target = "_blank";
-        a.rel = "noreferrer";
-        a.textContent = url;
-        refs.append(a);
-      }
-      row.append(refs);
+}
+
+// "[Sweet CRM › Onboarding] text 45m", the line that would recreate a note.
+function noteLine(note) {
+  const path = Array.isArray(note.path) ? note.path : [];
+  const text = ["Note", "Manual time entry"].includes(note.text)
+    ? ""
+    : note.text;
+  return `${path.length ? `[${path.join(" › ")}] ` : ""}${text}${note.minutes ? ` ${formatDuration(note.minutes)}` : ""}`;
+}
+
+function ensureQuickAdd() {
+  if (quickAdd) return quickAdd;
+  quickAdd = createQuickAdd({
+    host: $("note-quick-add"),
+    label: "Note for this day",
+    placeholder: "[Sweet CRM › Onboarding] customer call 45m",
+    requireDuration: false,
+    getNodes: () => state.spaceNodes,
+    submit: async (line, editing) => {
+      await api("/api/v2/manual-entries", {
+        method: "POST",
+        body: JSON.stringify({ line, date: state.date, note: true }),
+      });
+      // Editing is delete-then-recreate: the new note is saved first.
+      if (editing)
+        await api(`/api/v2/manual-entries/${encodeURIComponent(editing)}`, {
+          method: "DELETE",
+        }).catch((error) => {
+          if (error.status !== 404) throw error;
+        });
+      void loadSpaceNodes();
+      await loadDay();
+      notice(
+        editing
+          ? "Note updated."
+          : "Note added. It is also on your time report.",
+      );
+    },
+  });
+  void loadSpaceNodes();
+  return quickAdd;
+}
+
+function noteRow(kind, note) {
+  const row = el("div", "manual-item note-row");
+  row.dataset.noteId = note.id;
+  row.dataset.kind = kind;
+  const hours = el(
+    "span",
+    `note-hours${note.minutes ? "" : " none"}`,
+    note.minutes ? formatDuration(note.minutes) : "note",
+  );
+  const body = el("div", "note-body");
+  const path = (note.space_path || []).map((step) => step.name).join(" › ");
+  if (path) body.append(el("span", "note-path", path));
+  body.append(el("div", "note-text", note.text));
+  if (kind === "older") {
+    body.append(el("span", "note-path", "older note"));
+    for (const url of note.references || []) {
+      const refs = el("div", "references");
+      const a = el("a", "", url);
+      a.href = url;
+      a.target = "_blank";
+      a.rel = "noreferrer";
+      refs.append(a);
+      body.append(refs);
     }
-    const actions = document.createElement("div");
-    actions.className = "dialog-actions";
+  }
+  const actions = el("div", "note-actions");
+  if (kind === "note")
     actions.append(
-      action("Delete", () => deleteManual(entry), {
+      action("Edit", () => editNote(note), {
         disabled: !state.csrf || state.saving,
       }),
     );
-    row.append(actions);
-    root.append(row);
+  actions.append(
+    action(
+      "Delete",
+      () => (kind === "note" ? deleteNote(note) : deleteManual(note)),
+      { disabled: !state.csrf || state.saving },
+    ),
+  );
+  row.append(hours, body, actions);
+  return row;
+}
+
+function renderManual(data) {
+  const root = $("manual-list");
+  root.replaceChildren();
+  const quick = ensureQuickAdd();
+  quick.setDisabled(!state.csrf || state.saving);
+  const notes = data.owner_notes || [];
+  const older = data.manual_entries || [];
+  if (!notes.length && !older.length) {
+    root.append(
+      el(
+        "p",
+        "empty",
+        "No notes for this day yet. Type one above, or press n.",
+      ),
+    );
+    return;
+  }
+  const list = el("div", "note-list");
+  for (const note of notes) list.append(noteRow("note", note));
+  for (const entry of older) list.append(noteRow("older", entry));
+  root.append(list);
+  const also = el("p", "also subtle");
+  const link = el("a", "", "time report");
+  link.href = "/time-report";
+  also.append("Also on your ", link, ".");
+  root.append(also);
+}
+
+function editNote(note) {
+  ensureQuickAdd().startEdit(noteLine(note), note.id);
+}
+
+async function deleteNote(note) {
+  state.saving = true;
+  render();
+  try {
+    await api(`/api/v2/manual-entries/${encodeURIComponent(note.id)}`, {
+      method: "DELETE",
+    });
+    await loadDay();
+    notice("Note deleted. Regenerate the draft if it included this note.");
+  } catch (error) {
+    notice(error.message, true);
+  } finally {
+    state.saving = false;
+    if (state.data) render();
   }
 }
 
@@ -724,6 +849,60 @@ function syncSupportingEditor() {
     input.disabled = locked;
 }
 
+// A collapsible group of reports for one Space page, with a link to it.
+function newGroup(key, path) {
+  const node = el("section", "evidence-group");
+  node.dataset.group = key;
+  const head = el("div", "evidence-group-head");
+  const toggle = el("button", "evidence-group-toggle");
+  toggle.type = "button";
+  toggle.setAttribute("aria-expanded", String(!collapsedGroups.has(key)));
+  const title = el(
+    "span",
+    "evidence-group-title",
+    path.length
+      ? path.map((step) => step.name).join(" › ")
+      : "Other · not placed yet",
+  );
+  const count = el("span", "subtle evidence-group-count");
+  toggle.append(el("span", "chevron"), title, count);
+  head.append(toggle);
+  if (path.length) {
+    const link = el("a", "evidence-group-link", "Open in Space ›");
+    link.href = `/space?node=${encodeURIComponent(path.at(-1).id)}`;
+    head.append(link);
+  }
+  const body = el("div", "evidence-group-body");
+  body.hidden = collapsedGroups.has(key);
+  toggle.addEventListener("click", () => {
+    const open = toggle.getAttribute("aria-expanded") !== "true";
+    toggle.setAttribute("aria-expanded", String(open));
+    body.hidden = !open;
+    if (open) collapsedGroups.delete(key);
+    else collapsedGroups.add(key);
+  });
+  node.append(head, body);
+  return { key, path, node, body, count };
+}
+
+const collapsedGroups = new Set();
+const compareGroups = (a, b) =>
+  (a.key === "other") - (b.key === "other") ||
+  a.path
+    .map((step) => step.name)
+    .join(" › ")
+    .localeCompare(b.path.map((step) => step.name).join(" › "));
+
+function updateGroupCounts() {
+  for (const group of document.querySelectorAll("#evidence .evidence-group")) {
+    const rows = group.querySelectorAll(".evidence-item");
+    const shown = [...rows].filter((row) => !row.hidden).length;
+    group.hidden = shown === 0;
+    group.querySelector(".evidence-group-count").textContent =
+      ` · ${plural(shown, "report")}`;
+  }
+}
+
 // Activity browsing and optional include/omit decisions.
 function renderEvidence(events, decisions, deferrals) {
   renderDayAvailability();
@@ -747,7 +926,7 @@ function renderEvidence(events, decisions, deferrals) {
     ),
   );
   if (!events.length) {
-    root.append(el("div", "empty", "No automated evidence for this day."));
+    root.append(el("div", "empty", "No agent reports for this day."));
     filterActivity();
     return;
   }
@@ -771,6 +950,14 @@ function renderEvidence(events, decisions, deferrals) {
     toolbar.append(status, includeAll, omitAll, applyAll);
     root.append(toolbar);
   }
+  // Reports sit under the Space page they belong to; unplaced ones come last.
+  const groups = new Map();
+  const groupFor = (event) => {
+    const path = event.space_path || [];
+    const key = path.map((step) => step.id).join("/") || "other";
+    if (!groups.has(key)) groups.set(key, newGroup(key, path));
+    return groups.get(key);
+  };
   for (const event of events) {
     const row = el("div", "evidence-item");
     row.dataset.eventId = event.id;
@@ -995,8 +1182,11 @@ function renderEvidence(events, decisions, deferrals) {
       );
       row.append(controls);
     }
-    (isLifecycleSignal(event) ? signals : root).append(row);
+    if (isLifecycleSignal(event)) signals.append(row);
+    else groupFor(event).body.append(row);
   }
+  for (const group of [...groups.values()].sort(compareGroups))
+    root.append(group.node);
   if (signalCount) root.append(signals);
   refreshEvidenceToolbar();
   filterActivity();
@@ -1033,7 +1223,19 @@ function filterActivity() {
     row.removeAttribute("aria-current");
   }
   const rows = activityRows();
+  updateGroupCounts();
   const signals = document.querySelector("#evidence .signal-group");
+  if (query)
+    for (const body of document.querySelectorAll(
+      "#evidence .evidence-group-body[hidden]",
+    ))
+      if (body.querySelector(".evidence-item:not([hidden])")) {
+        body.hidden = false;
+        body
+          .closest(".evidence-group")
+          .querySelector(".evidence-group-toggle")
+          .setAttribute("aria-expanded", "true");
+      }
   if (signals && query)
     signals.open = [...signals.querySelectorAll(".evidence-item")].some(
       (row) => !row.hidden,
@@ -1061,6 +1263,9 @@ function moveActivity(direction) {
   const row = rows[index];
   const group = row.closest("details.signal-group");
   if (group) group.open = true;
+  const space = row.closest(".evidence-group");
+  if (space && row.closest(".evidence-group-body").hidden)
+    space.querySelector(".evidence-group-toggle").click();
   row.setAttribute("aria-current", "true");
   const panel = $("evidence");
   panel.scrollTop +=
@@ -1862,6 +2067,7 @@ function renderGeneration() {
     !state.csrf ||
     state.saving ||
     Boolean(active) ||
+    isEmptyDay() ||
     state.data?.day?.review_status === "dismissed";
   $("generate").textContent = active
     ? "Preparing draft…"
@@ -2071,6 +2277,8 @@ async function refreshStatus() {
       data.current_revision?.id !== state.data.current_revision?.id ||
       JSON.stringify(data.manual_entries) !==
         JSON.stringify(state.data.manual_entries) ||
+      JSON.stringify(data.owner_notes) !==
+        JSON.stringify(state.data.owner_notes) ||
       JSON.stringify(data.automated_evidence) !==
         JSON.stringify(state.data.automated_evidence);
     let context;
@@ -2125,7 +2333,7 @@ function setDayLoadState(loading, error = "") {
   $("retry-day-load").hidden = !error;
   if (loading || error) {
     for (const button of content.querySelectorAll(
-      "#generate, #add-note, #dismiss",
+      "#generate, #note-quick-add input, #note-quick-add button, #dismiss",
     ))
       button.disabled = true;
     if (state.data?.local_date !== state.date) {
@@ -2263,27 +2471,6 @@ async function signIn(event) {
   }
 }
 
-async function addManualNote(event) {
-  event.preventDefault();
-  const references = $("note-links")
-    .value.split("\n")
-    .map((value) => value.trim())
-    .filter(Boolean);
-  try {
-    await api(`/api/v2/daily/${state.date}/manual`, {
-      method: "POST",
-      body: JSON.stringify({ text: $("note-text").value, references }),
-    });
-    $("note-text").value = "";
-    $("note-links").value = "";
-    closeDialog($("note-dialog"));
-    await loadDay();
-    notice("Note added to this day. Generate or regenerate when ready.");
-  } catch (error) {
-    notice(error.message, true);
-  }
-}
-
 function toggleDraftEditor() {
   if (
     state.editingDraft &&
@@ -2379,14 +2566,24 @@ function bindDailyEvents() {
   const closeApply = () => closeDialog($("apply-dialog"));
   $("close-apply").addEventListener("click", closeApply);
   $("cancel-apply").addEventListener("click", closeApply);
-  $("add-note").addEventListener("click", () => openDialog($("note-dialog")));
-  $("empty-add-note").addEventListener("click", () =>
-    openDialog($("note-dialog")),
-  );
-  const closeNote = () => closeDialog($("note-dialog"));
-  $("close-note").addEventListener("click", closeNote);
-  $("cancel-note").addEventListener("click", closeNote);
-  $("note-form").addEventListener("submit", addManualNote);
+  document.addEventListener("keydown", (event) => {
+    if (
+      event.key !== "n" ||
+      event.ctrlKey ||
+      event.metaKey ||
+      event.altKey ||
+      state.view !== "daily" ||
+      $("daily-app").hidden ||
+      !state.data ||
+      /^(INPUT|TEXTAREA|SELECT)$/.test(event.target.tagName) ||
+      event.target.isContentEditable ||
+      document.querySelector("dialog[open]")
+    )
+      return;
+    event.preventDefault();
+    ensureQuickAdd().focus();
+    $("notes-card").scrollIntoView?.({ block: "nearest" });
+  });
   $("evidence").addEventListener("change", (event) => {
     if (event.target.matches("select[data-evidence-id]"))
       event.target.dataset.userChanged = "true";

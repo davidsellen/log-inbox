@@ -1097,6 +1097,8 @@ struct ManualEntryRequest {
     minutes: Option<i64>,
     path: Option<Vec<String>>,
     description: Option<String>,
+    /// The duration is optional: a line or entry without one is a note that adds no time.
+    note: Option<bool>,
 }
 
 /// Add time by hand. Stored as a normal `owner/manual` event.
@@ -1113,16 +1115,23 @@ async fn refocus_add_quick_add(
         .map_err(|_| ApiError::internal("workspace timezone is invalid"))?;
     let today = Utc::now().with_timezone(&timezone).date_naive();
     let parsed = if let Some(line) = &input.line {
-        log_inbox_core::manual_entry::parse_line(line, today, input.date)
+        log_inbox_core::manual_entry::parse_line_with(
+            line,
+            today,
+            input.date,
+            input.note != Some(true),
+        )
     } else {
         match (input.date, input.minutes) {
-            (Some(date), Some(minutes)) => log_inbox_core::manual_entry::parse_structured(
-                date,
-                minutes,
-                input.path.as_deref().unwrap_or_default(),
-                input.description.as_deref().unwrap_or_default(),
-                today,
-            ),
+            (Some(date), minutes) if minutes.is_some() || input.note == Some(true) => {
+                log_inbox_core::manual_entry::parse_structured_note(
+                    date,
+                    minutes,
+                    input.path.as_deref().unwrap_or_default(),
+                    input.description.as_deref().unwrap_or_default(),
+                    today,
+                )
+            }
             _ => Err(anyhow::anyhow!(
                 "Send a line, or a date, minutes, path and description"
             )),
@@ -2767,6 +2776,16 @@ async fn refocus_daily_day(
         .store
         .get_events_between(window.start_utc, window.end_utc, 500)
         .map_err(|error| ApiError::internal(error.to_string()))?;
+    let owner_note_events = evidence
+        .events
+        .iter()
+        .filter(|event| log_inbox_core::manual_entry::is_owner_note(event))
+        .cloned()
+        .collect::<Vec<_>>();
+    evidence
+        .events
+        .retain(|event| !log_inbox_core::manual_entry::is_owner_note(event));
+    let space_snapshot = log_inbox_core::space::snapshot(&state.store, &profile.id).ok();
     let received_events = evidence.events.clone();
     let mut effective_events = evidence.events.clone();
     state
@@ -2782,6 +2801,10 @@ async fn refocus_daily_day(
             let mut value = serde_json::to_value(received).unwrap_or(Value::Null);
             if let Some(object) = value.as_object_mut() {
                 object.insert("effective_metadata".to_owned(), json!(effective.metadata));
+                object.insert(
+                    "space_path".to_owned(),
+                    daily_space_path(space_snapshot.as_ref(), &effective.metadata),
+                );
             }
             value
         })
@@ -2790,6 +2813,28 @@ async fn refocus_daily_day(
         .store
         .manual_daily_entries(&profile.id, local_date)
         .map_err(|error| ApiError::internal(error.to_string()))?;
+    // Notes typed in with quick add carry hours and a Space path; the rest are older Daily notes.
+    let owner_note_ids = owner_note_events
+        .iter()
+        .map(|event| event.id.as_str())
+        .collect::<HashSet<_>>();
+    let owner_notes = owner_note_events
+        .iter()
+        .filter(|event| event.metadata.get("manual_entry_deleted") != Some(&json!(true)))
+        .map(|event| {
+            json!({
+                "id": event.id,
+                "text": event.message,
+                "minutes": event.metadata.get("manual_minutes").and_then(Value::as_i64),
+                "path": event.metadata.get("space_path").cloned().unwrap_or(Value::Null),
+                "space_path": daily_space_path(space_snapshot.as_ref(), &event.metadata),
+            })
+        })
+        .collect::<Vec<_>>();
+    let legacy_manual_entries = manual_entries
+        .iter()
+        .filter(|entry| !owner_note_ids.contains(entry.id.as_str()))
+        .collect::<Vec<_>>();
     let current_revision = state
         .store
         .current_proposal_revision(&profile.id, local_date)
@@ -2906,7 +2951,8 @@ async fn refocus_daily_day(
             "truncated": evidence.truncated,
             "limit": evidence.limit
         },
-        "manual_entries": manual_entries,
+        "manual_entries": legacy_manual_entries,
+        "owner_notes": owner_notes,
         "current_revision": current_revision,
         "revision_preparation_mode": current_revision.as_ref().map(|revision| revision_preparation_mode(&state, &revision.id)).transpose()?,
         "revision_reference_mode": current_context_snapshot.as_ref().and_then(|snapshot| snapshot.payload.get("reference_mode")).and_then(Value::as_str).unwrap_or("configured"),
@@ -2921,6 +2967,36 @@ async fn refocus_daily_day(
         "preview_markdown": preview_markdown,
         "apply_status": apply_status
     })))
+}
+
+/// Where Space places an event: `[{id, name}, ...]` from product down, or null.
+fn daily_space_path(
+    snapshot: Option<&log_inbox_core::space::Snapshot>,
+    meta: &serde_json::Map<String, Value>,
+) -> Value {
+    let Some(snapshot) = snapshot else {
+        return Value::Null;
+    };
+    let resolved = log_inbox_core::space::resolve(&Value::Object(meta.clone()), snapshot);
+    let mut chain = Vec::new();
+    let mut current = resolved.feature_id.or(resolved.product_id);
+    while let Some(id) = current {
+        let Some(node) = snapshot.nodes.iter().find(|node| node.id == id) else {
+            break;
+        };
+        if matches!(node.kind.as_str(), "product" | "feature") {
+            chain.push(json!({"id": node.id, "name": node.name}));
+        }
+        current = node.parent_id;
+        if chain.len() > 16 {
+            break;
+        }
+    }
+    if chain.is_empty() {
+        return Value::Null;
+    }
+    chain.reverse();
+    Value::Array(chain)
 }
 
 fn public_generation_attempt(
@@ -4290,10 +4366,12 @@ fn daily_apply_material(
             .map_err(|error| ApiError::internal(error.to_string()))?,
         None => Vec::new(),
     };
-    let live = state
+    let mut live = state
         .store
         .get_events_between(day.start_utc, day.end_utc, 500)
         .map_err(|error| ApiError::internal(error.to_string()))?;
+    live.events
+        .retain(|event| !log_inbox_core::manual_entry::is_owner_note(event));
     if live.truncated {
         return Err(ApiError::unprocessable(
             "Daily evidence exceeds the supported 500-event Apply limit.",
@@ -4555,6 +4633,9 @@ fn create_activity_record(state: &AppState, date: NaiveDate) -> Result<ProposalR
         .store
         .get_events_between(window.start_utc, window.end_utc, 500)
         .map_err(generation::database_error)?;
+    evidence
+        .events
+        .retain(|event| !log_inbox_core::manual_entry::is_owner_note(event));
     state
         .store
         .apply_event_metadata_overrides(&profile.id, &mut evidence.events)
@@ -5211,6 +5292,10 @@ async fn generate_daily_candidate_inner(
         .store
         .get_events_between(window.start_utc, window.end_utc, 500)
         .map_err(|error| ApiError::internal(error.to_string()))?;
+    // Notes typed in by the owner feed the draft as "My notes", not as evidence.
+    evidence
+        .events
+        .retain(|event| !log_inbox_core::manual_entry::is_owner_note(event));
     state
         .store
         .apply_event_metadata_overrides(&profile.id, &mut evidence.events)
@@ -6339,6 +6424,7 @@ async fn dashboard_asset(AxumPath(name): AxumPath<String>) -> Response {
     let (content_type, body) = match name.as_str() {
         "daily.js" => ("text/javascript", include_str!("../assets/daily.js")),
         "daily-recap.js" => ("text/javascript", include_str!("../assets/daily-recap.js")),
+        "quick-add.js" => ("text/javascript", include_str!("../assets/quick-add.js")),
         "time-report.js" => ("text/javascript", include_str!("../assets/time-report.js")),
         "time-report.css" => ("text/css", include_str!("../assets/time-report.css")),
         "space.html" => (
@@ -6528,6 +6614,7 @@ mod knowledge_destination_tests {
             ("daily-navigation.js", "text/javascript"),
             ("daily-helpers.js", "text/javascript"),
             ("daily-recap.js", "text/javascript"),
+            ("quick-add.js", "text/javascript"),
             ("time-report.js", "text/javascript"),
             ("time-report.css", "text/css"),
             ("space.html", "text/html; charset=utf-8"),
@@ -10492,6 +10579,73 @@ mod knowledge_destination_tests {
         .await;
         let day = response_json(day).await;
         assert!(!day.to_string().contains("manual\":true"));
+        // A note without a duration: stored, listed for the day, counts no hours.
+        let note = json_response(
+            app.clone(),
+            "POST",
+            "/api/v2/manual-entries",
+            json!({"line": "[Sweet Quick] pricing idea for sprint 5", "date": "2026-11-04", "note": true}),
+            Some(&cookie),
+            Some(&credentials.csrf_token),
+        )
+        .await;
+        assert_eq!(note.status(), StatusCode::OK);
+        let note = response_json(note).await;
+        assert!(note["entry"]["minutes"].is_null());
+        let note_id = note["event_id"].as_str().unwrap().to_owned();
+        let stored = state
+            .store
+            .get_events_by_ids(std::slice::from_ref(&note_id))
+            .unwrap();
+        assert!(stored[0].metadata.get("manual_minutes").is_none());
+        assert_eq!(stored[0].metadata["manual_date"], "2026-11-04");
+        let report = json_response(
+            app.clone(),
+            "GET",
+            "/api/v2/time-report?from=2026-11-04&to=2026-11-04",
+            json!({}),
+            Some(&cookie),
+            None,
+        )
+        .await;
+        assert!(
+            !response_json(report)
+                .await
+                .to_string()
+                .contains("pricing idea")
+        );
+        let daily = json_response(
+            app.clone(),
+            "GET",
+            "/api/v2/daily/2026-11-04",
+            json!({}),
+            Some(&cookie),
+            None,
+        )
+        .await;
+        assert_eq!(daily.status(), StatusCode::OK);
+        let daily = response_json(daily).await;
+        assert_eq!(daily["owner_notes"][0]["id"], note_id.as_str());
+        assert!(daily["owner_notes"][0]["minutes"].is_null());
+        assert_eq!(
+            daily["owner_notes"][0]["space_path"][0]["name"],
+            "Sweet Quick"
+        );
+        assert!(
+            !daily["automated_evidence"]["events"]
+                .to_string()
+                .contains("owner/manual")
+        );
+        let gone = json_response(
+            app.clone(),
+            "DELETE",
+            &format!("/api/v2/manual-entries/{note_id}"),
+            json!({}),
+            Some(&cookie),
+            Some(&credentials.csrf_token),
+        )
+        .await;
+        assert_eq!(gone.status(), StatusCode::OK);
         let agent_event = json_response(
             app.clone(),
             "DELETE",

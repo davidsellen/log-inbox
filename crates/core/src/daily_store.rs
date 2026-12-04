@@ -51,15 +51,10 @@ impl Store {
                 params![resolved.0.to_rfc3339(), resolved.1.to_rfc3339()],
                 |row| row.get(0),
             )?;
-            let mut manual_statement = transaction.prepare(
-                "SELECT id FROM manual_daily_entries WHERE workspace_id = ?1 AND local_date = ?2 AND deleted_at IS NULL ORDER BY created_at, id",
-            )?;
-            let manual_ids = manual_statement
-                .query_map(params![workspace_id, local_date.to_string()], |row| {
-                    row.get(0)
-                })?
-                .collect::<rusqlite::Result<Vec<String>>>()?;
-            drop(manual_statement);
+            let manual_ids = manual_entries_on(&transaction, workspace_id, local_date)?
+                .into_iter()
+                .map(|entry| entry.id)
+                .collect::<Vec<String>>();
             let revision = match day
                 .as_ref()
                 .and_then(|day| day.current_revision_id.as_deref())
@@ -1089,22 +1084,14 @@ impl Store {
             .context("manual entry missing after creation")
     }
 
+    /// The owner's notes for a day: older Daily notes first, then notes typed
+    /// in with quick add (`owner/manual` events), so the draft can include both.
     pub fn manual_daily_entries(
         &self,
         workspace_id: &str,
         local_date: NaiveDate,
     ) -> Result<Vec<ManualDailyEntry>> {
-        let conn = self.connect()?;
-        let mut statement = conn.prepare(
-            "SELECT id, workspace_id, local_date, text, references_json, created_at, updated_at FROM manual_daily_entries WHERE workspace_id = ?1 AND local_date = ?2 AND deleted_at IS NULL ORDER BY created_at, id",
-        )?;
-        statement
-            .query_map(
-                params![workspace_id, local_date.to_string()],
-                manual_entry_from_row,
-            )?
-            .collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(Into::into)
+        manual_entries_on(&self.connect()?, workspace_id, local_date)
     }
 
     fn manual_daily_entry(&self, id: &str) -> Result<Option<ManualDailyEntry>> {
@@ -3004,6 +2991,99 @@ fn proposal_revision_from_row(row: &Row<'_>) -> rusqlite::Result<ProposalRevisio
     })
 }
 
+fn manual_entries_on(
+    conn: &rusqlite::Connection,
+    workspace_id: &str,
+    local_date: NaiveDate,
+) -> Result<Vec<ManualDailyEntry>> {
+    let mut statement = conn.prepare(
+        "SELECT id, workspace_id, local_date, text, references_json, created_at, updated_at FROM manual_daily_entries WHERE workspace_id = ?1 AND local_date = ?2 AND deleted_at IS NULL ORDER BY created_at, id",
+    )?;
+    let mut entries = statement
+        .query_map(
+            params![workspace_id, local_date.to_string()],
+            manual_entry_from_row,
+        )?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    // Notes made before `manual_date` existed belong to the local day their
+    // timestamp falls in (the frozen day, else the workspace time zone).
+    let window = conn
+        .query_row(
+            "SELECT start_utc, end_utc FROM daily_days WHERE workspace_id = ?1 AND local_date = ?2",
+            params![workspace_id, local_date.to_string()],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+        )
+        .optional()?
+        .or_else(|| {
+            let timezone: String = conn
+                .query_row(
+                    "SELECT timezone FROM workspace_profiles WHERE id = ?1",
+                    params![workspace_id],
+                    |row| row.get(0),
+                )
+                .optional()
+                .ok()??;
+            let day = resolve_day(local_date, &timezone).ok()?;
+            Some((day.start_utc.to_rfc3339(), day.end_utc.to_rfc3339()))
+        })
+        .unwrap_or_default();
+    let mut statement = conn.prepare(
+        "SELECT id, received_at, message, metadata_json FROM log_events WHERE source = ?1 AND COALESCE(json_extract(metadata_json, '$.manual_entry_deleted'), 0) = 0 AND (json_extract(metadata_json, '$.manual_date') = ?2 OR (json_extract(metadata_json, '$.manual_date') IS NULL AND ?3 != '' AND timestamp >= ?3 AND timestamp < ?4)) ORDER BY timestamp, received_at, id",
+    )?;
+    let owner_notes = statement
+        .query_map(
+            params![
+                crate::manual_entry::MANUAL_SOURCE,
+                local_date.to_string(),
+                window.0,
+                window.1
+            ],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                ))
+            },
+        )?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for (id, received_at, message, metadata_json) in owner_notes {
+        let metadata: serde_json::Map<String, Value> =
+            serde_json::from_str(&metadata_json).unwrap_or_default();
+        let mut details = Vec::new();
+        if let Some(path) = metadata.get("space_path").and_then(Value::as_array) {
+            let names = path.iter().filter_map(Value::as_str).collect::<Vec<_>>();
+            if !names.is_empty() {
+                details.push(names.join(" › "));
+            }
+        }
+        if let Some(minutes) = metadata.get("manual_minutes").and_then(Value::as_i64) {
+            details.push(match (minutes / 60, minutes % 60) {
+                (0, m) => format!("{m}m"),
+                (h, 0) => format!("{h}h"),
+                (h, m) => format!("{h}h {m}m"),
+            });
+        }
+        let text = if details.is_empty() {
+            message
+        } else {
+            format!("{message} ({})", details.join(", "))
+        };
+        let received_at = parse_time(&received_at)?;
+        entries.push(ManualDailyEntry {
+            id,
+            workspace_id: workspace_id.to_owned(),
+            local_date,
+            text,
+            references: Vec::new(),
+            created_at: received_at,
+            updated_at: received_at,
+        });
+    }
+    Ok(entries)
+}
+
 fn manual_entry_from_row(row: &Row<'_>) -> rusqlite::Result<ManualDailyEntry> {
     let local_date: String = row.get(2)?;
     let references: String = row.get(4)?;
@@ -4327,6 +4407,102 @@ mod tests {
                 .claim_daily_schedule_run(&profile.id, date, now)
                 .expect("backoff applies")
                 .is_none()
+        );
+    }
+
+    #[test]
+    fn owner_notes_of_the_day_feed_a_manual_only_draft() {
+        use crate::manual_entry::{ParsedEntry, parse_line_with};
+        let store = Store::open(
+            std::env::temp_dir().join(format!("log-inbox-owner-notes-{}.sqlite3", Uuid::new_v4())),
+        )
+        .expect("store opens");
+        let profile = store
+            .create_pending_workspace_profile(
+                "daily-binding",
+                "Europe/Stockholm",
+                "Work Log",
+                "{date}.md",
+                None,
+                "markdown",
+            )
+            .expect("profile stores");
+        let profile = store.activate_workspace_profile(&profile.id).unwrap();
+        let date = NaiveDate::from_ymd_opt(2026, 3, 29).unwrap();
+        store
+            .ensure_daily_day(date, "Work Log/2026-03-29.md", None)
+            .unwrap();
+        let today = NaiveDate::from_ymd_opt(2026, 12, 4).unwrap();
+        let timed: ParsedEntry = parse_line_with(
+            "[Sweet CRM › Onboarding] customer call 45m",
+            today,
+            Some(date),
+            false,
+        )
+        .unwrap();
+        let note = parse_line_with("[Sweet CRM] pricing idea", today, Some(date), false).unwrap();
+        assert_eq!(note.minutes, None);
+        let other_day = parse_line_with("elsewhere", today, Some(today), false).unwrap();
+        let timed_event = store
+            .add_manual_entry(&profile.id, &profile.timezone, &timed)
+            .unwrap();
+        let note_event = store
+            .add_manual_entry(&profile.id, &profile.timezone, &note)
+            .unwrap();
+        store
+            .add_manual_entry(&profile.id, &profile.timezone, &other_day)
+            .unwrap();
+        assert!(note_event.metadata.get("manual_minutes").is_none());
+
+        let entries = store.manual_daily_entries(&profile.id, date).unwrap();
+        assert_eq!(
+            entries.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(),
+            [timed_event.id.as_str(), note_event.id.as_str()]
+        );
+        assert_eq!(
+            entries[0].text,
+            "customer call (Sweet CRM › Onboarding, 45m)"
+        );
+        // An older quick-add without `manual_date` falls back to its local day.
+        let mut legacy = parse_line_with("legacy call 30m", today, Some(date), false).unwrap();
+        legacy.minutes = Some(30);
+        let legacy_event = store
+            .add_manual_entry(&profile.id, &profile.timezone, &legacy)
+            .unwrap();
+        let conn = store.connect().unwrap();
+        conn.execute(
+            "UPDATE log_events SET metadata_json = json_remove(metadata_json, '$.manual_date') WHERE id = ?1",
+            params![legacy_event.id],
+        )
+        .unwrap();
+        drop(conn);
+        let ids = store
+            .manual_daily_entries(&profile.id, date)
+            .unwrap()
+            .into_iter()
+            .map(|e| e.id)
+            .collect::<Vec<_>>();
+        assert!(ids.contains(&legacy_event.id));
+        assert!(store.delete_manual_entry(&legacy_event.id).unwrap());
+        // A day with only owner notes can store a manual-only draft.
+        store
+            .create_proposal_revision(
+                &profile.id,
+                date,
+                None,
+                "manual",
+                &serde_json::json!({
+                    "schema_version": 1,
+                    "manual_entry_ids": [timed_event.id, note_event.id],
+                    "workstreams": []
+                }),
+            )
+            .expect("owner notes make a manual-only revision");
+        // Removing a note takes it out of the day again.
+        assert!(store.delete_manual_entry(&note_event.id).unwrap());
+        assert_eq!(
+            store.manual_daily_entries(&profile.id, date).unwrap().len(),
+            1
         );
     }
 

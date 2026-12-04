@@ -132,6 +132,11 @@ fn is_deleted_manual(event: &StoredLogEvent) -> bool {
             == Some(true)
 }
 
+/// A note typed in Daily without a duration: it counts no time.
+fn is_untimed_manual(event: &StoredLogEvent) -> bool {
+    is_manual(event) && !event.metadata.contains_key("manual_minutes")
+}
+
 fn manual_minutes(event: &StoredLogEvent) -> i64 {
     event
         .metadata
@@ -358,7 +363,7 @@ pub fn build_day(
 ) -> TimeReportDay {
     let visible = events
         .iter()
-        .filter(|event| !is_deleted_manual(event))
+        .filter(|event| !is_deleted_manual(event) && !is_untimed_manual(event))
         .collect::<Vec<_>>();
     let (manual_events, included): (Vec<&StoredLogEvent>, Vec<&StoredLogEvent>) = visible
         .iter()
@@ -986,5 +991,19 @@ mod tests {
             "{csv}"
         );
         assert!(csv.contains(",estimate,"), "{csv}");
+    }
+
+    #[test]
+    fn notes_without_minutes_add_no_hours_and_no_row() {
+        let events = vec![event(
+            "n1",
+            "2026-11-04T11:00:00Z",
+            "owner/manual",
+            "thought about pricing",
+            json!({"product": "Sweet CRM", "event_type": "manual", "manual_date": "2026-11-04"}),
+        )];
+        let day = build_day(date(), &events, None, &PeriodFilters::default(), false);
+        assert!(day.rows.is_empty());
+        assert_eq!(day.observed_minutes, 0);
     }
 }

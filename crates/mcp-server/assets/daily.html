@@ -138,6 +138,7 @@
             <button id="search-history">Search history</button>
             <button id="back-to-results" hidden>Back to results</button>
           </nav>
+          <p id="day-count" class="subtle day-count" aria-live="polite"></p>
           <details id="attention-panel" class="attention-panel" hidden>
             <summary id="attention-summary">Needs attention</summary>
             <div id="attention-list"></div>
@@ -152,13 +153,19 @@
             <section id="empty-day" class="card" hidden>
               <h2 id="empty-day-title"></h2>
               <p id="empty-day-message" class="subtle"></p>
-              <button id="empty-add-note">+ Add note</button>
             </section>
-            <section class="card" id="notes-card">
-              <div class="card-head">
-                <h2>My notes</h2>
-                <button id="add-note">+ Add note</button>
-              </div>
+            <section
+              class="card"
+              id="notes-card"
+              aria-labelledby="notes-title"
+            >
+              <h2 id="notes-title">My notes</h2>
+              <p class="subtle notes-help">
+                Press <kbd>n</kbd> to jump here. Example:
+                <code>[Sweet CRM › Onboarding] customer call 45m</code>. The
+                duration is optional; without one it is just a note.
+              </p>
+              <div id="note-quick-add"></div>
               <div id="manual-list"></div>
             </section>
             <section class="card" id="draft-card">
@@ -356,9 +363,12 @@
             </section>
             <section class="card" id="activity-card">
               <div class="card-head">
-                <h2 id="activity-title">Today's activity</h2>
+                <h2 id="activity-title">Activity</h2>
                 <span id="evidence-count" class="subtle"></span>
               </div>
+              <p class="subtle activity-help">
+                This is what your summary and Space are built from.
+              </p>
 
               <details id="activity-details">
                 <summary>Choose what to include (optional)</summary>
@@ -432,32 +442,6 @@
         </section>
       </section>
     </main>
-    <dialog id="note-dialog">
-      <form id="note-form" class="dialog-body">
-        <div class="dialog-head">
-          <h2>Add a note</h2>
-          <button type="button" id="close-note" aria-label="Close">
-            Close
-          </button>
-        </div>
-        <label class="field"
-          >What did you work on?<textarea
-            id="note-text"
-            rows="5"
-            required
-          ></textarea></label
-        ><label class="field"
-          >Links (optional, one HTTP(S) URL per line)<textarea
-            id="note-links"
-            rows="3"
-          ></textarea>
-        </label>
-        <div class="dialog-actions">
-          <button type="button" id="cancel-note">Cancel</button
-          ><button class="primary" type="submit">Add to this day</button>
-        </div>
-      </form>
-    </dialog>
     <dialog
       id="history-dialog"
       data-readonly="true"

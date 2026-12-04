@@ -25,7 +25,8 @@ const MAX_DESCRIPTION_CHARS: usize = 500;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ParsedEntry {
     pub date: NaiveDate,
-    pub minutes: i64,
+    /// `None` for a note without a duration (never counted as time).
+    pub minutes: Option<i64>,
     /// Product first, then one name per level below it. May be empty.
     pub path: Vec<String>,
     pub description: String,
@@ -181,6 +182,17 @@ fn clean_description(text: &str) -> String {
 /// Parse a quick-add line. `today` is the owner's local date. `date` (when
 /// given) wins over a day word in the line.
 pub fn parse_line(line: &str, today: NaiveDate, date: Option<NaiveDate>) -> Result<ParsedEntry> {
+    parse_line_with(line, today, date, true)
+}
+
+/// Like `parse_line`. With `require_duration` false the duration is optional
+/// and a line without one becomes a note that adds no time.
+pub fn parse_line_with(
+    line: &str,
+    today: NaiveDate,
+    date: Option<NaiveDate>,
+    require_duration: bool,
+) -> Result<ParsedEntry> {
     let mut rest = line.to_owned();
     let mut path = Vec::new();
     if let Some(open) = rest.find('[') {
@@ -199,12 +211,18 @@ pub fn parse_line(line: &str, today: NaiveDate, date: Option<NaiveDate>) -> Resu
             )?;
         }
     }
-    let minutes = parse_duration(&rest)?.context("Add a duration like 45m")?;
+    let minutes = parse_duration(&rest)?;
+    if minutes.is_none() && require_duration {
+        bail!("Add a duration like 45m");
+    }
     if let Some(found) = find_durations(&rest).first() {
         rest.replace_range(found.start..found.end, " ");
     }
     let mut date_word = None;
-    if let Some(found) = date_word_regex().find(&rest) {
+    // An explicit date wins, so a day word is then just part of the text.
+    if date.is_none()
+        && let Some(found) = date_word_regex().find(&rest)
+    {
         date_word = Some(found.as_str().to_lowercase());
         rest.replace_range(found.range(), " ");
     }
@@ -214,11 +232,16 @@ pub fn parse_line(line: &str, today: NaiveDate, date: Option<NaiveDate>) -> Resu
         (None, None) => today,
     };
     ensure!(resolved <= today, "An entry cannot be dated in the future");
+    let description = clean_description(&rest);
+    ensure!(
+        minutes.is_some() || !description.is_empty(),
+        "A note needs some text"
+    );
     Ok(ParsedEntry {
         date: resolved,
         minutes,
         path,
-        description: clean_description(&rest),
+        description,
         date_word,
     })
 }
@@ -232,10 +255,29 @@ pub fn parse_structured(
     today: NaiveDate,
 ) -> Result<ParsedEntry> {
     ensure!(minutes > 0, "A duration must be longer than zero");
-    ensure!(
-        minutes <= MAX_MINUTES,
-        "A single entry can be at most 24 hours"
-    );
+    parse_structured_note(date, Some(minutes), path, description, today)
+}
+
+/// Like `parse_structured`, but `minutes` may be absent (a note).
+pub fn parse_structured_note(
+    date: NaiveDate,
+    minutes: Option<i64>,
+    path: &[String],
+    description: &str,
+    today: NaiveDate,
+) -> Result<ParsedEntry> {
+    if let Some(minutes) = minutes {
+        ensure!(minutes > 0, "A duration must be longer than zero");
+        ensure!(
+            minutes <= MAX_MINUTES,
+            "A single entry can be at most 24 hours"
+        );
+    } else {
+        ensure!(
+            !clean_description(description).is_empty(),
+            "A note needs some text"
+        );
+    }
     ensure!(date <= today, "An entry cannot be dated in the future");
     Ok(ParsedEntry {
         date,
@@ -244,6 +286,11 @@ pub fn parse_structured(
         description: clean_description(description),
         date_word: None,
     })
+}
+
+/// An `owner/manual` event: a note or time the owner typed in.
+pub fn is_owner_note(event: &StoredLogEvent) -> bool {
+    event.source == MANUAL_SOURCE
 }
 
 impl Store {
@@ -271,10 +318,18 @@ impl Store {
             }
             metadata.insert("space_path".into(), json!(entry.path));
         }
-        metadata.insert("manual_minutes".into(), json!(entry.minutes));
+        if let Some(minutes) = entry.minutes {
+            metadata.insert("manual_minutes".into(), json!(minutes));
+        }
+        // The owner's local day, so Daily finds the note without time zones.
+        metadata.insert("manual_date".into(), json!(entry.date.to_string()));
         metadata.insert("event_type".into(), json!("manual"));
         let message = if entry.description.is_empty() {
-            "Manual time entry".to_owned()
+            if entry.minutes.is_some() {
+                "Manual time entry".to_owned()
+            } else {
+                "Note".to_owned()
+            }
         } else {
             entry.description.clone()
         };
@@ -372,7 +427,7 @@ mod tests {
             None,
         )
         .unwrap();
-        assert_eq!(e.minutes, 45);
+        assert_eq!(e.minutes, Some(45));
         assert_eq!(e.path, vec!["Sweet CRM", "Onboarding"]);
         assert_eq!(e.description, "customer call");
         assert_eq!(e.date, d(2026, 12, 3));
@@ -380,6 +435,13 @@ mod tests {
         assert_eq!(e.path, vec!["A", "B", "C"]);
         assert_eq!(e.date, today);
         assert!(parse_line("sprint 5", today, None).is_err());
+        let note = parse_line_with("[Sweet CRM] sprint 5 planning", today, None, false).unwrap();
+        let dated = parse_line_with("call yesterday", today, Some(today), false).unwrap();
+        assert_eq!(dated.description, "call yesterday");
+        assert_eq!(dated.date, today);
+        assert_eq!(note.minutes, None);
+        assert_eq!(note.description, "sprint 5 planning");
+        assert!(parse_line_with("a 45m b 1h", today, None, false).is_err());
         assert!(parse_line("a 45m b 1h", today, None).is_err());
         assert!(parse_line("45m", today, Some(d(2026, 12, 9))).is_err());
     }

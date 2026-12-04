@@ -1285,3 +1285,214 @@ dialog::backdrop {
   cursor: pointer;
   font-weight: 600;
 }
+
+/* Date count, My notes quick add, Activity groups */
+.day-count {
+  margin: 6px 0 14px;
+}
+.notes-help,
+.activity-help {
+  margin: 2px 0 10px;
+}
+kbd {
+  font: 12px ui-monospace, monospace;
+  border: 1px solid var(--line);
+  border-bottom-width: 2px;
+  border-radius: 4px;
+  padding: 0 5px;
+  background: #fff;
+}
+.qn-row {
+  display: flex;
+  gap: 8px;
+  align-items: stretch;
+  flex-wrap: wrap;
+}
+.qn-combo {
+  position: relative;
+  flex: 1 1 320px;
+  min-width: 0;
+}
+.qn-combo input {
+  width: 100%;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  padding: 9px 12px;
+  min-height: 44px;
+  background: #fff;
+  font-size: 16px;
+}
+.qn-combo input[aria-expanded="true"] {
+  border-color: var(--green);
+}
+.qn-options {
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: calc(100% + 4px);
+  z-index: 20;
+  margin: 0;
+  padding: 4px;
+  list-style: none;
+  background: #fff;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  box-shadow: 0 8px 24px #0f211922;
+  max-height: 300px;
+  overflow: auto;
+}
+.qn-options[hidden] {
+  display: none;
+}
+.qn-head {
+  padding: 6px 10px 2px;
+  font-size: 12px;
+  color: var(--muted);
+}
+.qn-options [role="option"] {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+  min-height: 44px;
+  padding: 6px 10px;
+  border-radius: 6px;
+  cursor: pointer;
+}
+.qn-options [role="option"][aria-selected="true"] {
+  background: var(--green-soft);
+  outline: 1px solid #adc7b9;
+}
+.qn-note {
+  font-size: 12px;
+  color: var(--muted);
+  white-space: nowrap;
+}
+.qn-note.faint {
+  opacity: 0.8;
+  font-style: italic;
+}
+.qn-create {
+  color: var(--green);
+  font-weight: 650;
+}
+.qn-preview {
+  margin: 10px 0 0;
+  min-height: 1.5em;
+  font-size: 14px;
+}
+.qn-warn {
+  color: var(--amber);
+  font-weight: 600;
+}
+.qn-error {
+  color: var(--red);
+  font-weight: 600;
+  margin: 6px 0 0;
+  font-size: 14px;
+}
+.qn-live {
+  min-height: 1.4em;
+  margin: 4px 0 0;
+}
+.qn-chips {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+}
+.qn-chip {
+  font: 13px ui-monospace, monospace;
+  background: #f1f4f2;
+  border-radius: 6px;
+  padding: 2px 8px;
+  min-height: 44px;
+  cursor: pointer;
+}
+.note-list {
+  margin-top: 8px;
+}
+.manual-item.note-row {
+  grid-template-columns: 64px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 4px 12px;
+}
+.note-hours {
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+.note-hours.none {
+  color: var(--muted);
+  font-weight: 400;
+}
+.note-body {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.note-path {
+  display: block;
+  font-size: 13px;
+  color: var(--muted);
+}
+.note-actions {
+  display: flex;
+  gap: 2px;
+}
+.also {
+  margin: 10px 0 0;
+  font-size: 13px;
+}
+.evidence-group {
+  margin-top: 6px;
+}
+.evidence-group-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  min-height: 40px;
+}
+.evidence-group-toggle {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  border: 0;
+  background: transparent;
+  padding: 4px 0;
+  min-height: 40px;
+  font-weight: 650;
+  text-align: left;
+  cursor: pointer;
+}
+.evidence-group-toggle .chevron::before {
+  content: "›";
+  display: inline-block;
+  width: 14px;
+  transition: transform 0.12s;
+}
+.evidence-group-toggle[aria-expanded="true"] .chevron::before {
+  transform: rotate(90deg);
+}
+.evidence-group-link {
+  font-size: 13px;
+  color: var(--muted);
+  white-space: nowrap;
+}
+.evidence-group-body {
+  padding-left: 20px;
+}
+.evidence-group-body[hidden],
+.evidence-group[hidden] {
+  display: none;
+}
+@media (max-width: 760px) {
+  .qn .primary {
+    flex: 1 1 100%;
+  }
+  .manual-item.note-row {
+    grid-template-columns: 52px minmax(0, 1fr);
+  }
+  .note-actions {
+    grid-column: 1 / -1;
+  }
+}

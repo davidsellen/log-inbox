@@ -17,6 +17,7 @@ const dailyAssets = Object.fromEntries(await Promise.all([
   "daily-navigation.js",
   "daily-helpers.js",
   "daily-recap.js",
+  "quick-add.js",
   "daily-references.js",
   "daily-kb.js",
   "daily-settings.js",
@@ -330,25 +331,31 @@ for (const [date, title] of [
 ]) {
   test(`Empty ${date} shows one date-aware state and supports adding notes`, async ({ page }, testInfo) => {
     await mockDaily(page);
-    let data = emptyDay(date);
+    const data = emptyDay(date);
+    let added = null;
     await page.route(`**/api/v2/daily/${date}`, route => route.fulfill({ json: data }));
-    await page.route(`**/api/v2/daily/${date}/manual`, route => {
-      data.manual_entries = [{ ...dailyResponse(date).manual_entries[0], text: route.request().postDataJSON().text }];
-      return route.fulfill({ json: {} });
+    await page.route("**/api/v2/manual-entries", route => {
+      added = route.request().postDataJSON();
+      data.owner_notes = [{ id: "evt_note", text: "A note for this date", minutes: null, path: null, space_path: null }];
+      return route.fulfill({ json: { event_id: "evt_note", entry: {} } });
     });
     await openDaily(page, date);
     await expect(page.locator("#empty-day-title")).toHaveText(title);
-    for (const id of ["notes-card", "draft-card", "activity-card", "intake-status", "activity-empty"])
+    await expect(page.locator("#notes-card")).toBeVisible();
+    await expect(page.locator("#activity-card")).toContainText("No agent reports for this day.");
+    await expect(page.locator("#draft-intro")).toHaveText("Nothing to summarize yet.");
+    await expect(page.locator("#generate")).toBeDisabled();
+    await expect(page.locator("#day-count")).toHaveText("No agent reports · no notes");
+    for (const id of ["intake-status", "activity-empty"])
       await expect(page.locator(`#${id}`)).toBeHidden();
     await expect(page.locator("#search-history")).toBeVisible();
     if (date === "2026-09-07") await page.screenshot({ path: testInfo.outputPath("empty-past-day.png"), fullPage: true });
-    await page.locator("#empty-add-note").click();
-    await page.locator("#note-text").fill("A note for this date");
-    await page.getByRole("button", { name: "Add to this day" }).click();
+    await page.locator("#note-quick-add input").fill("A note for this date");
+    await page.locator("#note-quick-add input").press("Enter");
     await expect(page.locator("#empty-day")).toBeHidden();
     await expect(page.locator("#manual-list")).toContainText("A note for this date");
-    await expect(page.locator("#generate")).toBeVisible();
-    await expect(page.locator("#activity-card")).toBeHidden();
+    expect(added).toMatchObject({ line: "A note for this date", date, note: true });
+    await expect(page.locator("#generate")).toBeEnabled();
   });
 }
 
@@ -631,7 +638,7 @@ test("Quiet Daily keeps one column and groups draft actions on desktop and mobil
   await openDaily(page);
   await expect(page.getByRole("tablist")).toHaveCount(0);
   await expect(page.locator("#draft-card #review-apply")).toBeVisible();
-  await expect(page.locator("#notes-card #add-note")).toBeVisible();
+  await expect(page.locator("#notes-card #note-quick-add input")).toBeVisible();
   await expect(page.locator("#file-details")).not.toHaveAttribute("open", "");
   await expect(page.locator("#context-card")).not.toHaveAttribute("open", "");
   const notes = await page.locator("#notes-card").boundingBox();
@@ -891,12 +898,12 @@ test("A failed day load blocks mutations until retry loads that day", async ({ p
   await page.locator("#previous-day").click();
   await expect(page.locator("#day-load-status")).toBeVisible();
   await expect(page.locator("#generate")).toBeDisabled();
-  await expect(page.locator("#add-note")).toBeDisabled();
+  await expect(page.locator("#note-quick-add input")).toBeDisabled();
   fail = false;
   await page.locator("#retry-day-load").click();
   await expect(page.locator("#day-title")).toContainText("September 7, 2026");
   await expect(page.locator("#generate")).toBeEnabled();
-  await expect(page.locator("#add-note")).toBeEnabled();
+  await expect(page.locator("#note-quick-add input")).toBeEnabled();
 });
 
 test("Browser Back closes Settings and returns focus without leaving Daily", async ({ page }) => {
@@ -1537,7 +1544,7 @@ test("refocused Daily deletes a manual note after confirmation", async ({ page }
   await page.locator(".manual-item").getByRole("button", { name: "Delete" }).click();
 
   await expect.poll(() => requests.some(request => request.path.endsWith("/manual/manual_1") && request.method === "DELETE")).toBe(true);
-  await expect(page.getByText("No manual notes for this day.")).toBeVisible();
+  await expect(page.getByText("No notes for this day yet.")).toBeVisible();
   await expect(page.locator("#notice")).toContainText("Manual note deleted");
 });
 
@@ -1616,7 +1623,7 @@ test("refocused Daily restores in-memory CSRF authority from its session after r
 
   await page.reload();
   await expect(page.getByRole("button", { name: "Unlock changes" })).toBeHidden();
-  await expect(page.getByRole("button", { name: "+ Add note" })).toBeEnabled();
+  await expect(page.locator("#note-quick-add input")).toBeEnabled();
   await expect(page.getByLabel("Owner secret")).toBeHidden();
 });
 
@@ -2897,8 +2904,8 @@ test("Daily draft starts calm: one action, options and activity collapsed, signa
   await expect(page.locator("#evidence-count")).toHaveText("1 work update · 2 session signals");
   await showActivity(page);
   await expect(page.locator("#evidence .signal-group")).not.toHaveAttribute("open", "");
-  await expect(page.locator("#evidence > .evidence-item")).toHaveCount(1);
-  await expect(page.locator("#evidence > .evidence-item .evidence-meta").last()).toHaveText("repo: alpha · branch: fix/export");
+  await expect(page.locator("#evidence .evidence-group .evidence-item")).toHaveCount(1);
+  await expect(page.locator("#evidence .evidence-group .evidence-item .evidence-meta").last()).toHaveText("repo: alpha · branch: fix/export");
   await page.getByLabel("Search automated activity").fill("session started");
   await expect(page.locator("#evidence .signal-group")).toHaveAttribute("open", "");
 });
@@ -2965,4 +2972,145 @@ test("Connect an agent gives ready commands per agent with the chosen address an
   const before = requests.filter(request => request.path === "/api/v2/settings/agent-connections").length;
   await page.getByRole("button", { name: "Check connection" }).click();
   await expect.poll(() => requests.filter(request => request.path === "/api/v2/settings/agent-connections").length).toBe(before + 1);
+});
+
+// ---- Daily: date count, inline note line, Activity grouped by Space ----
+
+const spaceNodes = [
+  { id: 2, parent_id: null, kind: "product", name: "Sweet CRM", origin: "written", aliases: [], last_activity: "2026-09-08" },
+  { id: 3, parent_id: 2, kind: "feature", name: "Onboarding", origin: "written", aliases: [], last_activity: "2026-09-08" },
+];
+const placed = (id, message, path) => ({ id, source: "codex/fedora", timestamp: "2026-09-08T09:00:00Z", message, metadata: {}, space_path: path });
+const crm = [{ id: 2, name: "Sweet CRM" }, { id: 3, name: "Onboarding" }];
+
+async function mockNotesDay(page, extra = {}) {
+  await mockDaily(page);
+  const data = dailyResponse();
+  data.current_revision = null;
+  data.current_snapshot_evidence = [];
+  data.manual_entries = [];
+  data.owner_notes = [];
+  Object.assign(data, extra);
+  await page.route("**/api/v2/space", route => route.fulfill({ json: { nodes: spaceNodes } }));
+  await page.route("**/api/v2/daily/2026-09-08", route => route.fulfill({ json: data }));
+  return data;
+}
+
+test("Daily date bar counts agent reports and notes", async ({ page }) => {
+  await mockNotesDay(page, {
+    automated_evidence: { events: [placed("a", "One", crm), placed("b", "Two", null), { id: "s", source: "codex/fedora", timestamp: "2026-09-08T08:00:00Z", message: "Session started", metadata: { event_type: "start" } }], returned_count: 3, truncated: false, limit: 500 },
+    owner_notes: [{ id: "n1", text: "thought", minutes: null, path: null, space_path: null }],
+    manual_entries: [{ id: "old", text: "Older words", references: [], created_at: "2026-09-08T08:00:00Z", updated_at: "2026-09-08T08:00:00Z" }],
+  });
+  await openDaily(page);
+  await expect(page.locator("#day-count")).toHaveText("2 agent reports · 2 notes");
+  await expect(page.locator("#previous-day")).toBeVisible();
+  await expect(page.locator("#today")).toBeVisible();
+});
+
+test("Daily quick add: optional duration, combobox, warning, list, edit and delete", async ({ page }) => {
+  const data = await mockNotesDay(page, {
+    manual_entries: [{ id: "old", text: "Older words", references: [], created_at: "2026-09-08T08:00:00Z", updated_at: "2026-09-08T08:00:00Z" }],
+  });
+  const posts = [];
+  const deletes = [];
+  let seq = 0;
+  await page.route("**/api/v2/manual-entries**", route => {
+    const request = route.request();
+    if (request.method() === "POST") {
+      const body = request.postDataJSON();
+      posts.push(body);
+      const id = `evt_${++seq}`;
+      const match = body.line.match(/^\[([^\]]*)\]\s*(.*?)\s*(?:(\d+)m)?$/);
+      data.owner_notes.push({ id, text: match ? match[2] : body.line, minutes: match?.[3] ? Number(match[3]) : null, path: match ? match[1].split(" › ") : null, space_path: match ? crm : null });
+      return route.fulfill({ json: { event_id: id, entry: {} } });
+    }
+    deletes.push(new URL(request.url()).pathname);
+    data.owner_notes = data.owner_notes.filter(note => !request.url().endsWith(note.id));
+    return route.fulfill({ json: { deleted: true } });
+  });
+  await openDaily(page);
+  await expect(page.locator("#notes-card")).toContainText("Press n to jump here");
+  await expect(page.locator("#manual-list .manual-item[data-kind=older]")).toContainText("older note");
+  await expect(page.locator("#manual-list .manual-item[data-kind=older] .note-hours")).toHaveText("note");
+
+  // n focuses the line, but not while typing elsewhere.
+  await page.locator("#day-title").click();
+  await page.keyboard.press("n");
+  const line = page.locator("#note-quick-add input");
+  await expect(line).toBeFocused();
+
+  // Same combobox: products suggested, Tab accepts.
+  await line.pressSequentially("[Sw");
+  await expect(page.getByRole("option", { name: /Sweet CRM/ })).toBeVisible();
+  await line.press("Tab");
+  await expect(line).toHaveValue("[Sweet CRM › ");
+  await line.pressSequentially("Onb");
+  await line.press("Tab");
+  await expect(line).toHaveValue("[Sweet CRM › Onboarding] ");
+
+  // A bare trailing number is not a duration.
+  await line.pressSequentially("customer call 45");
+  await expect(page.locator("#note-quick-add .qn-preview")).toContainText("Use 45m or 45h");
+  await line.press("Escape");
+  await line.pressSequentially("m");
+  await expect(page.locator("#note-quick-add .qn-preview")).toContainText("= 45m");
+  await line.press("Enter");
+  await expect.poll(() => posts.length).toBe(1);
+  expect(posts[0]).toEqual({ line: "[Sweet CRM › Onboarding] customer call 45m", date: "2026-09-08", note: true });
+  const timed = page.locator(".manual-item[data-kind=note]").first();
+  await expect(timed.locator(".note-hours")).toHaveText("45m");
+  await expect(timed).toContainText("Sweet CRM › Onboarding");
+  await expect(timed).toContainText("customer call");
+  await expect(page.locator("#manual-list .also")).toContainText("Also on your time report");
+  await expect(page.locator("#manual-list .also a")).toHaveAttribute("href", "/time-report");
+
+  // A note without a duration is allowed.
+  await line.fill("just a thought");
+  await expect(page.locator("#note-quick-add .qn-preview")).toContainText("Note, no hours");
+  await line.press("Enter");
+  await expect.poll(() => posts.length).toBe(2);
+  await expect(page.locator(".manual-item[data-kind=note]").nth(1).locator(".note-hours")).toHaveText("note");
+
+  // Edit is delete-then-recreate; the new note is saved first.
+  await page.locator(".manual-item[data-kind=note]").first().getByRole("button", { name: "Edit" }).click();
+  await expect(line).toHaveValue("[Sweet CRM › Onboarding] customer call 45m");
+  await line.fill("[Sweet CRM › Onboarding] customer call 60m");
+  await line.press("Enter");
+  await expect.poll(() => deletes).toEqual(["/api/v2/manual-entries/evt_1"]);
+  expect(posts[2].line).toContain("60m");
+  await expect(page.locator(".manual-item[data-kind=note] .note-hours").first()).toHaveText("note");
+
+  // Delete a note.
+  await page.locator(".manual-item[data-kind=note]").first().getByRole("button", { name: "Delete" }).click();
+  await expect.poll(() => deletes.length).toBe(2);
+});
+
+test("Daily activity is grouped by Space page, collapsible, with Other last", async ({ page }) => {
+  await mockNotesDay(page, {
+    automated_evidence: { events: [
+      placed("o1", "Unplaced session work", null),
+      placed("c1", "Reworked intro call flow", crm),
+      placed("c2", "Fixed the contact import", crm),
+      placed("l1", "Ingest API review", [{ id: 9, name: "Log Inbox" }]),
+    ], returned_count: 4, truncated: false, limit: 500 },
+  });
+  await openDaily(page);
+  await expect(page.locator("#activity-card")).toContainText("This is what your summary and Space are built from.");
+  await page.locator("#activity-details").evaluate(node => { node.open = true; });
+  const titles = page.locator("#evidence .evidence-group-title");
+  await expect(titles).toHaveText(["Log Inbox", "Sweet CRM › Onboarding", "Other · not placed yet"]);
+  await expect(page.locator("#evidence .evidence-group").nth(1)).toContainText("2 reports");
+  await expect(page.getByRole("link", { name: "Open in Space ›" })).toHaveCount(2);
+  await expect(page.getByRole("link", { name: "Open in Space ›" }).nth(1)).toHaveAttribute("href", "/space?node=3");
+  // Other has no Space link; collapse hides its reports.
+  const other = page.locator("#evidence .evidence-group").nth(2);
+  await expect(other.getByRole("link")).toHaveCount(0);
+  await expect(other.locator(".evidence-item")).toBeVisible();
+  await other.getByRole("button", { name: /Other/ }).click();
+  await expect(other.locator(".evidence-item")).toBeHidden();
+  // Search still works and opens the group holding a match.
+  await page.getByLabel("Search automated activity").fill("Unplaced");
+  await expect(other.locator(".evidence-item")).toBeVisible();
+  await expect(page.locator("#evidence .evidence-group:visible")).toHaveCount(1);
 });
