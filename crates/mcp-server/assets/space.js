@@ -563,9 +563,13 @@ function renderPage() {
   const ctxParts = !d
     ? []
     : fa
-      ? [`${ks.length} sources that agents reported on, not yet written up as pages`]
+      ? [
+          `${ks.length} sources that agents reported on, not yet written up as pages`,
+        ]
       : [
-          d.updatedAt ? `Updated ${esc(fmtDate(String(d.updatedAt).slice(0, 10)))}` : "",
+          d.updatedAt
+            ? `Updated ${esc(fmtDate(String(d.updatedAt).slice(0, 10)))}`
+            : "",
           n.agent ? "from agents" : "",
           ...d.repos.map(esc),
         ].filter(Boolean);
@@ -585,7 +589,13 @@ function renderPage() {
   const R = d.recent;
   const lf = d.linked.filter((x) => get(String(x.id)));
   const empty = !d.body && !R.length && !ks.length && !lf.length && !tot;
-  const origin = n.agent ? "From agents" : n.origin === "agent" ? "Agent reports" : n.hasBody ? "Written" : "Imported";
+  const origin = n.agent
+    ? "From agents"
+    : n.origin === "agent"
+      ? "Agent reports"
+      : n.hasBody
+        ? "Written"
+        : "Imported";
   const side = `<aside class="li-col-side" aria-label="About this page">${
     lf.length
       ? `<section class="sec sidebox"><h2>Linked from</h2>${lf.map((x) => `<a class="bl" href="#" data-go="${x.id}">${esc(x.name)}</a>`).join("")}</section>`
@@ -620,7 +630,9 @@ function agentListHtml(ks) {
       ([k, label]) =>
         `<button type="button" data-sort="${k}" aria-pressed="${agentSort === k}">${label}</button>`,
     )
-    .join("")}</span></div><div class="sec lrows" id="fa-list" role="table" aria-label="Agent sources"></div>`;
+    .join(
+      "",
+    )}</span></div><div class="sec lrows" id="fa-list" role="table" aria-label="Agent sources"></div>`;
 }
 function paintAgents(ks) {
   const box = $("#fa-list");
@@ -1483,7 +1495,9 @@ async function confirmDelete(id) {
   const kept = c.kept_pages
     ? ` ${plural(c.kept_pages, "page")} with your written text ${c.kept_pages === 1 ? "is" : "are"} kept and move${c.kept_pages === 1 ? "s" : ""} to Recently removed.`
     : "";
-  const label = c.reports ? `Delete ${plural(c.reports, "report")}` : "Delete page";
+  const label = c.reports
+    ? `Delete ${plural(c.reports, "report")}`
+    : "Delete page";
   const o = $("#dopts");
   o.innerHTML = `<p id="dconfirm" role="alert">Delete ${plural(c.reports, "agent report")} and ${plural(c.pages, "page")} for good. This can't be undone.${esc(kept)} Your own notes are kept.</p><button class="danger" data-rm="confirm-delete">${esc(label)}</button><div class="dfoot"><button data-rm="cancel">Cancel</button></div>`;
   rm = { id };
@@ -2067,7 +2081,20 @@ addEventListener("popstate", async () => {
   if (!loaded) return;
   const params = new URLSearchParams(location.search);
   const wanted = params.get("view");
-  if (ed) await leaveEditor();
+  if (ed) {
+    const e = ed;
+    clearTimeout(e.t);
+    await flush(e);
+    if (e.dirty || e.conflict) {
+      // Never drop unsaved text on Back: stay on this page and say why.
+      history.pushState({ space: true }, "", urlFor());
+      showError(
+        "Your changes to this page are not saved yet. Resolve them before leaving.",
+      );
+      return;
+    }
+    if (ed === e) ed = null;
+  }
   if (wanted === "tidy" || wanted === "removed") {
     view = wanted;
     closeRail();
