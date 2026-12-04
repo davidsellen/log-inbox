@@ -72,6 +72,7 @@ async function mockSpace(page, options = {}) {
     putFail: putStatus,
     lostResponse: false,
     copies: [],
+    removed: [],
   };
   const files = {
     "/space": ["text/html", await asset("space.html")],
@@ -153,6 +154,28 @@ async function mockSpace(page, options = {}) {
       } else if (body.action === "rename") n.name = body.name;
       else if (body.action === "merge" || body.action === "fold")
         state.nodes = state.nodes.filter((x) => x.id !== body.node_id);
+      else if (body.action === "remove") {
+        const gone = new Set([body.node_id]);
+        for (let again = true; again;) {
+          again = false;
+          for (const x of state.nodes)
+            if (gone.has(x.parent_id) && !gone.has(x.id)) {
+              gone.add(x.id);
+              again = true;
+            }
+        }
+        state.removed.unshift({
+          tidy_id,
+          node_id: n.id,
+          name: n.name,
+          kind: n.kind,
+          removed_at: "2026-12-04T10:00:00Z",
+          ignored: Boolean(body.ignore),
+          has_text: state.nodes.some((x) => gone.has(x.id) && x.has_body),
+          pages: gone.size,
+        });
+        state.nodes = state.nodes.filter((x) => !gone.has(x.id));
+      }
       state.suggestions = state.suggestions.filter(
         (s) => s.src_id !== body.node_id,
       );
@@ -162,8 +185,11 @@ async function mockSpace(page, options = {}) {
     if (m) {
       const snap = state.snapshots[Number(m[1])];
       if (snap) state.nodes = snap;
+      state.removed = state.removed.filter((r) => r.tidy_id !== Number(m[1]));
       return route.fulfill({ json: { undone: Number(m[1]) } });
     }
+    if (p === "/api/v2/space/removed")
+      return route.fulfill({ json: { removed: state.removed } });
     m = p.match(/^\/api\/v2\/space\/(\d+)\/body$/);
     if (m && method === "PUT" && body.reason) {
       state.copies.push(body);
@@ -676,6 +702,7 @@ test("Move to… from the menu works at any depth and can be undone", async ({
     "Merge into…",
     "Rename F2",
     "Fold into Sweet Forms",
+    "Remove…",
   ]);
   await menu.getByRole("menuitem", { name: "Move to…" }).click();
   await page.locator("#dq").fill("scr");
@@ -887,4 +914,122 @@ test("Locked sessions browse fine and explain that changes need unlocking", asyn
   await expect(page.locator("#sp-error")).toHaveText(
     "Unlock changes on Daily, then try again.",
   );
+});
+
+const openMenuFor = async (page, id) => {
+  await row(page, id).hover();
+  await row(page, id)
+    .getByRole("button", { name: /More actions/ })
+    .click();
+};
+const removeCall = (calls) =>
+  calls.find(
+    (c) =>
+      c.path === "/api/v2/space/tidy" &&
+      c.method === "POST" &&
+      c.body.action === "remove",
+  );
+
+test("Remove hides a page, keeps its text and the toast undoes it", async ({
+  page,
+}) => {
+  const { calls } = await open(page);
+  await openMenuFor(page, 3);
+  const item = page.locator("#menu").getByRole("menuitem", { name: "Remove…" });
+  await expect(item).toBeVisible();
+  await item.click();
+  const dlg = page.locator("#dlg");
+  await expect(dlg.locator("#dt")).toHaveText("Remove ‘E-signing’?");
+  await expect(dlg).toContainText(
+    "Its text is kept and can be brought back from Recently removed.",
+  );
+  // A written page offers no "Ignore from agents".
+  await expect(
+    dlg.getByRole("button", { name: "Ignore from agents" }),
+  ).toHaveCount(0);
+  await dlg.getByRole("button", { name: "Hide this page" }).click();
+  expect(removeCall(calls).body).toEqual({
+    action: "remove",
+    node_id: 3,
+    ignore: false,
+  });
+  await expect(row(page, 3)).toHaveCount(0);
+  await expect(page.locator("#toast")).toContainText("Removed ‘E-signing’.");
+  await expect(page.getByText("Recently removed (1)")).toBeVisible();
+  await page.locator("#toast").getByRole("button", { name: "Undo" }).click();
+  await expect(page.locator("#toast")).toContainText("Undone.");
+  await expect(row(page, 3)).toBeVisible();
+  await expect(page.locator("#treefoot")).not.toContainText("Recently removed");
+});
+
+test("Ignore from agents is offered on agent pages and sends ignore", async ({
+  page,
+}) => {
+  const { calls } = await open(page);
+  await row(page, "fa:2").click();
+  await openMenuFor(page, 6);
+  await page
+    .locator("#menu")
+    .getByRole("menuitem", { name: "Remove…" })
+    .click();
+  const dlg = page.locator("#dlg");
+  await expect(dlg).toContainText(
+    "Agents' reports about ‘authentication’ won't create pages. Their time still counts under Sweet Forms.",
+  );
+  await dlg.getByRole("button", { name: "Ignore from agents" }).click();
+  expect(removeCall(calls).body).toEqual({
+    action: "remove",
+    node_id: 6,
+    ignore: true,
+  });
+  await expect(row(page, 6)).toHaveCount(0);
+  await expect(page.locator("#toast")).toContainText(
+    "Removed ‘authentication’.",
+  );
+});
+
+test("Recently removed lists pages and Restore brings one back", async ({
+  page,
+}) => {
+  const { calls } = await open(page);
+  await openMenuFor(page, 4);
+  await page
+    .locator("#menu")
+    .getByRole("menuitem", { name: "Remove…" })
+    .click();
+  await page
+    .locator("#dlg")
+    .getByRole("button", { name: "Hide this page" })
+    .click();
+  await expect(row(page, 4)).toHaveCount(0);
+  await page.getByText("Recently removed (1)").click();
+  await expect(page.locator("#content h1")).toHaveText("Recently removed");
+  await expect(page.locator("#content")).toContainText("‘Scrive’");
+  await page.getByRole("button", { name: "Restore" }).click();
+  expect(
+    calls.some((c) => /^\/api\/v2\/space\/tidy\/\d+\/undo$/.test(c.path)),
+  ).toBe(true);
+  await expect(page.locator("#toast")).toContainText("Restored ‘Scrive’.");
+  await expect(row(page, 4)).toBeVisible();
+  await expect(page.locator("#content")).toContainText("Nothing removed.");
+});
+
+test("Delete on a tree row opens the dialog and Escape closes it", async ({
+  page,
+}) => {
+  const { calls } = await open(page);
+  await row(page, 4).focus();
+  await page.keyboard.press("Delete");
+  await expect(page.locator("#dt")).toHaveText("Remove ‘Scrive’?");
+  await expect(
+    page.getByRole("button", { name: "Hide this page" }),
+  ).toBeFocused();
+  await page.keyboard.press("Escape");
+  await expect(page.locator("#dlg")).toBeHidden();
+  expect(removeCall(calls)).toBeUndefined();
+  await row(page, 4).focus();
+  await page.keyboard.press("Delete");
+  await page.keyboard.press("Enter");
+  await expect(row(page, 4)).toHaveCount(0);
+  expect(removeCall(calls).body.node_id).toBe(4);
 });

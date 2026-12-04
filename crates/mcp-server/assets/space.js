@@ -26,7 +26,9 @@ let open = new Set();
 let sel = null;
 let foc = null;
 let q = "";
-let view = "page"; // page | tidy
+let view = "page"; // page | tidy | removed
+let gone = []; // pages hidden and not yet restored
+let rm = null; // the remove dialog in progress
 let older = new Set();
 let fresh = new Set();
 let drawer = false;
@@ -400,6 +402,10 @@ function renderTree(focus) {
     parts.push("No notes folder connected.");
   if (importInfo.vault_connected)
     parts.push('<a href="#" data-act="import">Bring in notes</a>');
+  if (gone.length)
+    parts.push(
+      `<a href="#" data-act="gone" class="quiet">Recently removed (${gone.length})</a>`,
+    );
   $("#treefoot").innerHTML = parts.length
     ? `<div class="treefoot">${parts.join(" ")}</div>`
     : "";
@@ -470,6 +476,19 @@ function renderPage() {
             }</span><span class="b"><button class="primary" data-act="tidy" data-id="${t.src}:${t.dst}">${t.kind === "merge" ? "Merge" : "Move"}</button><button data-act="no" data-id="${t.src}:${t.dst}">Not the same</button></span></div>`;
           }).join("")
         : '<p class="empty">Everything is tidy.</p>'
+    }</div></div>`;
+    return;
+  }
+  if (view === "removed") {
+    c.innerHTML = `<div class="pg">${browseBtn}<h1>Recently removed</h1><p class="meta">Nothing here is deleted. Restore a page to bring it back.</p><div class="sec" style="margin-top:18px">${
+      gone.length
+        ? gone
+            .map(
+              (r) =>
+                `<div class="trow"><span>‘${esc(r.name)}’${r.pages > 1 ? ` and ${r.pages - 1} inside` : ""}${r.has_text ? '<span class="meta"> · text kept</span>' : ""}</span><span class="b"><button data-act="restore" data-id="${r.tidy_id}">Restore</button></span></div>`,
+            )
+            .join("")
+        : '<p class="empty">Nothing removed.</p>'
     }</div></div>`;
     return;
   }
@@ -1255,7 +1274,7 @@ function openMenu(id, at) {
   foc = id;
   renderTree();
   const m = $("#menu");
-  m.innerHTML = `<button role="menuitem" data-m="new">New page inside</button>${grp ? "" : '<button role="menuitem" data-m="move">Move to…</button><button role="menuitem" data-m="merge">Merge into…</button>'}<button role="menuitem" data-m="rename">Rename <kbd>F2</kbd></button>${canFold ? `<button role="menuitem" data-m="fold">Fold into ${esc(par.name)}</button>` : ""}`;
+  m.innerHTML = `<button role="menuitem" data-m="new">New page inside</button>${grp ? "" : '<button role="menuitem" data-m="move">Move to…</button><button role="menuitem" data-m="merge">Merge into…</button>'}<button role="menuitem" data-m="rename">Rename <kbd>F2</kbd></button>${canFold ? `<button role="menuitem" data-m="fold">Fold into ${esc(par.name)}</button>` : ""}${grp ? "" : '<hr role="separator"><button role="menuitem" data-m="remove" class="mute">Remove…</button>'}`;
   m.hidden = false;
   const r = (
     document.getElementById(`t-${id}`)?.querySelector(".more") || at
@@ -1283,6 +1302,7 @@ $("#menu").addEventListener("click", (e) => {
   else if (k === "move" || k === "merge") pick(id, k);
   else if (k === "rename") startRename(id);
   else if (k === "fold") void mergeInto(id, n.p, "Folded");
+  else if (k === "remove") openRemove(id);
 });
 $("#menu").addEventListener("keydown", (e) => {
   const bs = $$("button", $("#menu"));
@@ -1304,6 +1324,63 @@ $("#menu").addEventListener("keydown", (e) => {
     closeMenu(true);
   }
 });
+
+// ---- Remove ----
+
+function openRemove(id) {
+  const n = get(id);
+  if (!n || n.kind === "group" || n.type === "fa") return;
+  const par = n.p ? get(n.p) : null;
+  const where = par ? par.name : "Other";
+  const text = [n, ...desc(id)].some((x) => x.hasBody);
+  rm = { id };
+  pk = null;
+  $("#dt").textContent = `Remove ‘${n.name}’?`;
+  $("#dh").textContent = text
+    ? "Its text is kept and can be brought back from Recently removed."
+    : "Nothing is deleted. You can bring it back from Recently removed.";
+  $("#dq").hidden = true;
+  $("#dl").hidden = true;
+  const o = $("#dopts");
+  o.hidden = false;
+  o.innerHTML = `<button class="primary" data-rm="hide">Hide this page</button><p>It and everything inside it leave the tree. Their time still counts under ${esc(where)}.</p>${
+    n.origin === "agent"
+      ? `<button data-rm="ignore">Ignore from agents</button><p>Agents' reports about ‘${esc(n.name)}’ won't create pages. Their time still counts under ${esc(where)}.</p>`
+      : ""
+  }<div class="dfoot"><button data-rm="cancel">Cancel</button></div>`;
+  $("#dlg").hidden = false;
+  $("button", o).focus();
+}
+
+async function takeAway(id, ignore) {
+  const n = get(id);
+  if (!n) return;
+  if (ed) await leaveEditor();
+  const inside = sel === id || desc(id).some((x) => x.id === sel);
+  const r = await runTidy({ action: "remove", node_id: n.raw, ignore });
+  if (!r.ok) return;
+  if (inside) sel = n.p;
+  if (inside || foc === id) foc = n.p || undefined;
+  detail = null;
+  await reload();
+  renderAll(true);
+  toast(`Removed ‘${n.name}’.`, r.tidyId);
+}
+
+async function restorePage(tidyId) {
+  showError("");
+  const r = gone.find((x) => String(x.tidy_id) === String(tidyId));
+  try {
+    await api(`/api/v2/space/tidy/${tidyId}/undo`, {
+      method: "POST",
+      body: "{}",
+    });
+    await reload();
+    toast(r ? `Restored ‘${r.name}’.` : "Restored.");
+  } catch (error) {
+    fail(error);
+  }
+}
 
 // ---- Destination picker ----
 
@@ -1346,10 +1423,22 @@ function pickList() {
 function closePick() {
   $("#dlg").hidden = true;
   pk = null;
+  rm = null;
+  $("#dopts").hidden = true;
+  $("#dq").hidden = false;
+  $("#dl").hidden = false;
   renderTree(true);
 }
 $("#dq").oninput = () => pk && pickList();
 $("#dlg").addEventListener("click", (e) => {
+  const o = e.target.closest("#dopts button");
+  if (o && rm) {
+    const { id } = rm;
+    const k = o.dataset.rm;
+    closePick();
+    if (k !== "cancel") void takeAway(id, k === "ignore");
+    return;
+  }
   const b = e.target.closest("#dl button");
   if (b) {
     const p = pk;
@@ -1360,6 +1449,18 @@ $("#dlg").addEventListener("click", (e) => {
   } else if (e.target.id === "dlg") closePick();
 });
 $("#dlg").addEventListener("keydown", (e) => {
+  if (rm) {
+    const os = $$("#dopts button");
+    const j = os.indexOf(document.activeElement);
+    if (e.key === "Escape") closePick();
+    else if (e.key === "ArrowDown") os[(j + 1) % os.length].focus();
+    else if (e.key === "ArrowUp") os[(j + os.length - 1) % os.length].focus();
+    else if (e.key === "Tab")
+      os[(j + (e.shiftKey ? os.length - 1 : 1)) % os.length].focus();
+    else return;
+    e.preventDefault();
+    return;
+  }
   const bs = $$("#dl button");
   const i = bs.indexOf(document.activeElement);
   if (e.key === "Escape") closePick();
@@ -1473,6 +1574,10 @@ $("#tree").addEventListener("keydown", (e) => {
       break;
     case "F2":
       startRename(r.id);
+      break;
+    case "Delete":
+      if (r.n && !r.fa && !r.more) openRemove(r.id);
+      else h = 0;
       break;
     case "ContextMenu":
       if (r.n && !r.fa)
@@ -1628,6 +1733,13 @@ document.addEventListener("click", (e) => {
     const t = sugg.find((x) => `${x.src}:${x.dst}` === id);
     if (t) void dismiss(t);
   } else if (k === "movepick") pick(id, "move");
+  else if (k === "gone") {
+    e.preventDefault();
+    view = "removed";
+    drawer = false;
+    renderAll();
+    $("#content").scrollTop = 0;
+  } else if (k === "restore") void restorePage(id);
 });
 
 // Re-render the editor shell (view switch) without losing the text.
@@ -1737,11 +1849,13 @@ function loadOpen() {
 
 async function reload(selectId) {
   $("#sp-offline").hidden = true;
-  const [space, tidy] = await Promise.all([
+  const [space, tidy, hidden] = await Promise.all([
     api("/api/v2/space"),
     api("/api/v2/space/suggestions").catch(() => ({ suggestions: [] })),
+    api("/api/v2/space/removed").catch(() => ({ removed: [] })),
   ]);
   N = adapt(space.nodes);
+  gone = hidden.removed || [];
   fresh = new Set((space.fresh || []).map(String));
   importInfo = space.import || importInfo;
   sugg = (tidy.suggestions || []).map((s) => ({

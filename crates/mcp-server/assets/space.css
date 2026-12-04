@@ -1168,3 +1168,30 @@ body {
 .prose.loading {
   color: var(--faint);
 }
+
+#menu hr {
+  border: 0;
+  border-top: 1px solid var(--line);
+  margin: 4px 6px;
+}
+#menu button.mute {
+  color: var(--muted);
+}
+#dopts button {
+  display: block;
+  width: 100%;
+  text-align: left;
+  min-height: 34px;
+  margin-top: 8px;
+}
+#dopts p {
+  margin: 4px 2px 0;
+}
+#dopts .dfoot {
+  display: flex;
+  justify-content: flex-end;
+  margin-top: 10px;
+}
+#dopts .dfoot button {
+  width: auto;
+}

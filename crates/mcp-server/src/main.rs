@@ -442,6 +442,7 @@ fn build_router(state: AppState) -> Router {
             "/api/v2/space/tidy",
             get(refocus_space_tidy_list).post(refocus_space_tidy),
         )
+        .route("/api/v2/space/removed", get(refocus_space_removed))
         .route(
             "/api/v2/space/tidy/{id}/undo",
             post(refocus_space_tidy_undo),
@@ -1335,6 +1336,35 @@ struct SpaceTidyRequest {
     /// learn_path
     repo: Option<String>,
     path_prefix: Option<String>,
+    /// remove: the owner called it agent noise
+    #[serde(default)]
+    ignore: bool,
+}
+
+async fn refocus_space_removed(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    authorize_refocus(&state, &headers, "logs:read", false)?;
+    let profile = active_refocus_workspace(&state)?;
+    let store = state.store.clone();
+    let removed = tokio::task::spawn_blocking(move || {
+        log_inbox_core::space::list_removed(&store, &profile.id)
+    })
+    .await
+    .map_err(|error| ApiError::internal(error.to_string()))?
+    .map_err(|error| ApiError::internal(error.to_string()))?;
+    let removed = removed
+        .into_iter()
+        .map(|page| {
+            json!({
+                "tidy_id": page.tidy_id, "node_id": page.node_id, "name": page.name,
+                "kind": page.kind, "removed_at": page.removed_at, "ignored": page.ignored,
+                "has_text": page.has_text, "pages": page.pages,
+            })
+        })
+        .collect::<Vec<_>>();
+    Ok(Json(json!({"removed": removed})))
 }
 
 async fn refocus_space_tidy(
@@ -1364,6 +1394,7 @@ async fn refocus_space_tidy(
             ),
             "move" => space::move_node(&store, &profile.id, input.node_id, input.parent_id),
             "fold" => space::fold(&store, &profile.id, input.node_id),
+            "remove" => space::remove_node(&store, &profile.id, input.node_id, input.ignore),
             "learn_path" => space::learn_path(
                 &store,
                 &profile.id,
@@ -9913,6 +9944,37 @@ mod knowledge_destination_tests {
         )
         .await;
         assert_eq!(nothing.0, StatusCode::CONFLICT);
+
+        // Remove hides a page; it is listed as removed and restores via undo.
+        let removed = send(
+            "POST",
+            "/api/v2/space/tidy".into(),
+            json!({"action": "remove", "node_id": top.1["id"], "ignore": true}),
+            Some(csrf.clone()),
+        )
+        .await;
+        assert_eq!(removed.0, StatusCode::OK);
+        let tree = get("/api/v2/space".into()).await.1;
+        assert!(
+            !tree["nodes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|n| n["id"] == top.1["id"])
+        );
+        let list = get("/api/v2/space/removed".into()).await.1;
+        assert_eq!(list["removed"][0]["node_id"], top.1["id"]);
+        assert_eq!(list["removed"][0]["ignored"], true);
+        let back = send(
+            "POST",
+            format!("/api/v2/space/tidy/{}/undo", list["removed"][0]["tidy_id"]),
+            json!({}),
+            Some(csrf.clone()),
+        )
+        .await;
+        assert_eq!(back.0, StatusCode::OK);
+        let list = get("/api/v2/space/removed".into()).await.1;
+        assert_eq!(list["removed"], json!([]));
 
         // Suggestions: the agent page twin of a curated page, until dismissed.
         let curated = send(

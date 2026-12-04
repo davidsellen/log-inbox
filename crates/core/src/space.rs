@@ -411,6 +411,7 @@ pub fn ensure_nodes(store: &Store, workspace: &str, event_meta: &Value) -> Resul
     let snap = load_snapshot(&tx, workspace)?;
 
     let (id_product, id_feature) = identity(event_meta);
+    let ignored = load_ignored(&tx, workspace)?;
     let mut product_id = None;
     if let Some(name) = id_product {
         let raw = normalize(&name);
@@ -420,6 +421,11 @@ pub fn ensure_nodes(store: &Store, workspace: &str, event_meta: &Value) -> Resul
             .map(|n| n.id);
         product_id = match existing {
             Some(id) => Some(id),
+            // A removed product stays removed, and so does what is under it.
+            None if ignored.contains(&(None, raw.clone())) => {
+                tx.commit()?;
+                return Ok(created);
+            }
             None => {
                 let id = insert_node(&tx, workspace, None, "product", &name)?;
                 created.push(id);
@@ -447,12 +453,30 @@ pub fn ensure_nodes(store: &Store, workspace: &str, event_meta: &Value) -> Resul
                     .find(|n| n.kind != "group" && in_scope(n))
                     .map(|n| n.id)
             });
-        if existing.is_none() {
+        let removed = ignored.iter().any(|(parent, norm)| {
+            *norm == raw
+                && match (parent, product_id) {
+                    (None, None) => true,
+                    (Some(par), Some(p)) => *par == p || snap.descends(*par, p),
+                    _ => false,
+                }
+        });
+        if existing.is_none() && !removed {
             created.push(insert_node(&tx, workspace, product_id, "feature", &name)?);
         }
     }
     tx.commit()?;
     Ok(created)
+}
+
+/// Names agents may report without creating a page, as (parent, normalized name).
+fn load_ignored(conn: &Connection, workspace: &str) -> Result<Vec<(Option<i64>, String)>> {
+    let mut stmt =
+        conn.prepare("SELECT parent_id,raw_value_norm FROM space_ignored WHERE workspace_id=?1")?;
+    let rows = stmt
+        .query_map(params![workspace], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
 }
 
 fn log_tidy(
@@ -886,6 +910,167 @@ pub fn create_note(
     Ok((id, candidate, tidy))
 }
 
+/// Live descendants of `root` (not `root` itself), at any depth.
+fn live_descendants(conn: &Connection, root: i64) -> Result<Vec<i64>> {
+    let mut out = Vec::new();
+    let mut queue = vec![root];
+    while let Some(cur) = queue.pop() {
+        for (child, _) in live_children(conn, cur)? {
+            if out.contains(&child) {
+                continue;
+            }
+            out.push(child);
+            queue.push(child);
+        }
+    }
+    out.sort_unstable();
+    Ok(out)
+}
+
+fn any_text(conn: &Connection, ids: &[i64]) -> Result<bool> {
+    for id in ids {
+        if !body_of(conn, *id)?.trim().is_empty() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Remove noise: archive the page and everything under it, and remember its
+/// name so agents reporting it again do not bring it back. The text stays in
+/// the database. Their time still counts under the page above (or Other).
+/// `ignore` only records that the owner meant agent noise. Returns the tidy id.
+pub fn remove_node(store: &Store, workspace: &str, node_id: i64, ignore: bool) -> Result<i64> {
+    let mut conn = store.connect()?;
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let (name, parent, kind) = node_row(&tx, workspace, node_id)?;
+    ensure_live(&tx, node_id)?;
+    if kind == "group" {
+        return conflict("A folder of notes cannot be removed.");
+    }
+    let mut archived = vec![node_id];
+    archived.extend(live_descendants(&tx, node_id)?);
+    let has_text = any_text(&tx, &archived)?;
+    let ts = now();
+    for id in &archived {
+        tx.execute(
+            "UPDATE space_nodes SET archived_at=?1 WHERE id=?2",
+            params![ts, id],
+        )?;
+    }
+    let norm = normalize(&name);
+    let existing: Option<i64> = tx
+        .query_row(
+            "SELECT id FROM space_ignored WHERE workspace_id=?1
+               AND COALESCE(parent_id,0)=COALESCE(?2,0) AND raw_value_norm=?3",
+            params![workspace, parent, norm],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let ignored_id = match existing {
+        Some(_) => None, // already ignored: undo must not delete the older row
+        None => {
+            tx.execute(
+                "INSERT INTO space_ignored(workspace_id,parent_id,raw_value_norm,created_at)
+                 VALUES(?1,?2,?3,?4)",
+                params![workspace, parent, norm, ts],
+            )?;
+            Some(tx.last_insert_rowid())
+        }
+    };
+    let id = log_tidy(
+        &tx,
+        workspace,
+        "remove",
+        Some(node_id),
+        &json!({
+            "archived_ids": archived, "ignored_ids": ignored_id.into_iter().collect::<Vec<_>>(),
+            "parent_id": parent, "ignore": ignore, "has_text": has_text,
+        }),
+    )?;
+    tx.commit()?;
+    Ok(id)
+}
+
+fn undo_remove(conn: &Connection, workspace: &str, node_id: i64, p: &Value) -> Result<()> {
+    let (name, parent, _) = node_row(conn, workspace, node_id)?;
+    if let Some(parent) = parent {
+        let archived: bool = conn.query_row(
+            "SELECT archived_at IS NOT NULL FROM space_nodes WHERE id=?1",
+            params![parent],
+            |r| r.get(0),
+        )?;
+        if archived {
+            return conflict("Bring back the page above it first.");
+        }
+    }
+    ensure_name_free(conn, workspace, parent, &name, node_id)?;
+    for id in ids(p, "archived_ids") {
+        conn.execute(
+            "UPDATE space_nodes SET archived_at=NULL WHERE id=?1",
+            params![id],
+        )?;
+    }
+    for id in ids(p, "ignored_ids") {
+        conn.execute("DELETE FROM space_ignored WHERE id=?1", params![id])?;
+    }
+    Ok(())
+}
+
+/// A removed page that can be brought back.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemovedPage {
+    pub tidy_id: i64,
+    pub node_id: i64,
+    pub name: String,
+    pub kind: String,
+    pub removed_at: String,
+    pub ignored: bool,
+    pub has_text: bool,
+    pub pages: usize,
+}
+
+/// Pages removed and not yet restored, newest first. A page whose parent is
+/// itself removed waits until the parent is back.
+pub fn list_removed(store: &Store, workspace: &str) -> Result<Vec<RemovedPage>> {
+    let conn = store.connect()?;
+    let mut stmt = conn.prepare(
+        "SELECT t.id,t.node_id,t.payload_json,t.created_at,n.name,n.kind
+         FROM space_tidy_log t JOIN space_nodes n ON n.id=t.node_id
+         WHERE t.workspace_id=?1 AND t.action='remove' AND t.undone_at IS NULL
+           AND n.archived_at IS NOT NULL
+           AND (n.parent_id IS NULL OR EXISTS(
+                 SELECT 1 FROM space_nodes q WHERE q.id=n.parent_id AND q.archived_at IS NULL))
+         ORDER BY t.id DESC",
+    )?;
+    let rows = stmt
+        .query_map(params![workspace], |r| {
+            let payload: Value =
+                serde_json::from_str(&r.get::<_, String>(2)?).unwrap_or(Value::Null);
+            Ok(RemovedPage {
+                tidy_id: r.get(0)?,
+                node_id: r.get(1)?,
+                removed_at: r.get(3)?,
+                name: r.get(4)?,
+                kind: r.get(5)?,
+                ignored: payload["ignore"].as_bool().unwrap_or(false),
+                has_text: payload["has_text"].as_bool().unwrap_or(false),
+                pages: ids(&payload, "archived_ids").len().max(1),
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
+/// Whether the page or anything under it has written text, for the dialog.
+pub fn subtree_has_text(store: &Store, workspace: &str, node_id: i64) -> Result<bool> {
+    let conn = store.connect()?;
+    node_row(&conn, workspace, node_id)?;
+    let mut all = vec![node_id];
+    all.extend(live_descendants(&conn, node_id)?);
+    any_text(&conn, &all)
+}
+
 /// Learn that changes under `path_prefix` in `repo` belong to `node_id`.
 pub fn learn_path(
     store: &Store,
@@ -926,6 +1111,7 @@ fn touched_nodes(subject: Option<i64>, p: &Value, out: &mut Vec<i64>) {
     out.extend(ids(p, "created_ids"));
     out.extend(ids(p, "linked_ids"));
     out.extend(ids(p, "reparented_ids"));
+    out.extend(ids(p, "archived_ids"));
     if let Some(nested) = p["nested"].as_array() {
         for n in nested {
             touched_nodes(None, n, out);
@@ -1121,6 +1307,7 @@ pub fn undo(store: &Store, tidy_id: i64) -> Result<()> {
                 params![p["old_origin"].as_str().unwrap_or("agent"), id],
             )?;
         }
+        "remove" => undo_remove(&tx, &workspace, node_id.context("node_id")?, &p)?,
         "learn_path" => {
             tx.execute(
                 "UPDATE space_path_rules SET removed_at=?1 WHERE id=?2",
@@ -1220,6 +1407,7 @@ pub fn list_tidy(
                 None => format!("Moved {name} to the top level"),
             },
             "create" => format!("Created page {name}"),
+            "remove" => format!("Removed {name}"),
             "convert" => format!("{name} became a written page"),
             "import" => format!(
                 "Imported {} notes from your notes folder",
@@ -3836,5 +4024,133 @@ mod tests {
         assert_eq!(body(&store, &ws, n), "theirs");
         assert_eq!(stamp(&store, &ws, n), a.updated_at);
         assert_eq!(reasons(&store, &ws, n)[0], "unsaved copy");
+    }
+
+    #[test]
+    fn remove_hides_the_subtree_and_keeps_text() {
+        let (store, ws) = setup();
+        ensure_nodes(&store, &ws, &json!({"product":"P","feature":"Noise"})).unwrap();
+        let snap = snapshot(&store, &ws).unwrap();
+        let (p, noise) = (find(&snap, "P"), find(&snap, "Noise"));
+        let (deep, _, _) = create_note(&store, &ws, Some(noise), "Deep").unwrap();
+        save_body(&store, &ws, deep, "Precious", &stamp(&store, &ws, deep)).unwrap();
+        assert!(subtree_has_text(&store, &ws, noise).unwrap());
+        remove_node(&store, &ws, noise, false).unwrap();
+        let snap = snapshot(&store, &ws).unwrap();
+        assert!(snap.node(noise).is_none() && snap.node(deep).is_none());
+        assert!(snap.node(p).is_some());
+        assert_eq!(body(&store, &ws, deep), "Precious");
+        let removed = list_removed(&store, &ws).unwrap();
+        assert_eq!(removed.len(), 1);
+        assert_eq!((removed[0].node_id, removed[0].pages), (noise, 2));
+        assert!(removed[0].has_text);
+    }
+
+    #[test]
+    fn removed_names_are_not_recreated_and_hours_go_to_the_parent() {
+        let (store, ws) = setup();
+        ensure_nodes(&store, &ws, &json!({"product":"P","feature":"Noise"})).unwrap();
+        ensure_nodes(&store, &ws, &json!({"product":"Junk"})).unwrap();
+        let snap = snapshot(&store, &ws).unwrap();
+        let (p, noise, junk) = (find(&snap, "P"), find(&snap, "Noise"), find(&snap, "Junk"));
+        remove_node(&store, &ws, noise, true).unwrap();
+        remove_node(&store, &ws, junk, false).unwrap();
+        let again = json!({"product":"p","feature":"NOISE"});
+        assert!(ensure_nodes(&store, &ws, &again).unwrap().is_empty());
+        let under_junk = json!({"product":"Junk","feature":"X"});
+        assert!(ensure_nodes(&store, &ws, &under_junk).unwrap().is_empty());
+        let snap = snapshot(&store, &ws).unwrap();
+        assert_eq!(snap.nodes.len(), 1);
+        let r = resolve(&json!({"product":"P","feature":"Noise"}), &snap);
+        assert_eq!((r.product_id, r.feature_id), (Some(p), None));
+        let r = resolve(&json!({"product":"Junk"}), &snap);
+        assert_eq!((r.product_id, r.via), (None, Via::Other));
+        assert!(remove_node(&store, &ws, noise, false).is_err());
+    }
+
+    #[test]
+    fn undo_and_restore_bring_a_removed_page_back() {
+        let (store, ws) = setup();
+        ensure_nodes(&store, &ws, &json!({"product":"P","feature":"Noise"})).unwrap();
+        ensure_nodes(&store, &ws, &json!({"product":"P","feature":"Other"})).unwrap();
+        let snap = snapshot(&store, &ws).unwrap();
+        let (noise, other) = (find(&snap, "Noise"), find(&snap, "Other"));
+        let first = remove_node(&store, &ws, noise, false).unwrap();
+        remove_node(&store, &ws, other, false).unwrap();
+        // Not the newest change, but nothing newer touched it.
+        undo(&store, first).unwrap();
+        assert!(snapshot(&store, &ws).unwrap().node(noise).is_some());
+        let left = list_removed(&store, &ws).unwrap();
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].node_id, other);
+        assert!(undo(&store, first).is_err());
+        // Restored: the name is no longer ignored, so it is a normal page again.
+        let again = remove_node(&store, &ws, noise, true).unwrap();
+        undo(&store, again).unwrap();
+        let snap = snapshot(&store, &ws).unwrap();
+        let r = resolve(&json!({"product":"P","feature":"Noise"}), &snap);
+        assert_eq!(r.feature_id, Some(noise));
+        let n: i64 = store
+            .connect()
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM space_ignored WHERE raw_value_norm='noise'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(n, 0);
+    }
+
+    #[test]
+    fn restore_keeps_text_and_clears_ignored_names() {
+        let (store, ws) = setup();
+        ensure_nodes(&store, &ws, &json!({"product":"P"})).unwrap();
+        let (n, _, _) = create_note(&store, &ws, None, "Doc").unwrap();
+        save_body(&store, &ws, n, "Words", &stamp(&store, &ws, n)).unwrap();
+        let t = remove_node(&store, &ws, n, false).unwrap();
+        undo(&store, t).unwrap();
+        assert_eq!(body(&store, &ws, n), "Words");
+        // An ignored name stops being ignored once its removal is undone.
+        let p = find(&snapshot(&store, &ws).unwrap(), "P");
+        let t = remove_node(&store, &ws, p, true).unwrap();
+        assert!(
+            ensure_nodes(&store, &ws, &json!({"product":"P"}))
+                .unwrap()
+                .is_empty()
+        );
+        undo(&store, t).unwrap();
+        assert!(
+            ensure_nodes(&store, &ws, &json!({"product":"P"}))
+                .unwrap()
+                .is_empty()
+        );
+        remove_node(&store, &ws, p, true).unwrap();
+        let removed = list_removed(&store, &ws).unwrap();
+        undo(&store, removed[0].tidy_id).unwrap();
+        ensure_nodes(&store, &ws, &json!({"product":"P2"})).unwrap();
+        assert!(
+            snapshot(&store, &ws)
+                .unwrap()
+                .nodes
+                .iter()
+                .any(|x| x.name == "P2")
+        );
+    }
+
+    #[test]
+    fn groups_cannot_be_removed() {
+        let (store, ws) = setup();
+        let (n, _, _) = create_note(&store, &ws, None, "Folder").unwrap();
+        store
+            .connect()
+            .unwrap()
+            .execute(
+                "UPDATE space_nodes SET kind='group' WHERE id=?1",
+                params![n],
+            )
+            .unwrap();
+        let err = remove_node(&store, &ws, n, false).unwrap_err();
+        assert!(conflict_message(&err).is_some());
     }
 }
