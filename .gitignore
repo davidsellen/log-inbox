@@ -19,3 +19,4 @@ test-results/
 *.db-wal
 *.sqlite
 *.sqlite3
+__pycache__/
