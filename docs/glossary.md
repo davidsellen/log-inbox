@@ -1,7 +1,7 @@
 # Log Inbox glossary
 
 Plain-language terms as the UI shows them. Terms marked "(coming)" are planned, not built yet.
-Pages: Daily (`/`), Space (`/space`), Time report (`/time-report`), Settings (`/?view=settings`).
+Pages: Daily (`/`), Space (`/space`), Time report (`/time-report`), Settings (`/settings`). How they fit together, and the keys, are in the navigation standard (`docs/navigation.md`).
 
 ## Agents and events
 
@@ -11,7 +11,7 @@ Where you see it: Daily > Today's activity; Time report (the hours are worked ou
 
 **Agent report**
 An event sent by a coding agent (Claude Code, Codex and so on) about work it did. It carries details such as product, repository and work item.
-Where you see it: Daily > Today's activity; Space > Recent work; Settings > General > Connect an agent.
+Where you see it: Daily > Today's activity; Space > Recent work; Settings > Agents > Connect an agent.
 
 **Your entry (owner/manual)**
 Something you typed yourself instead of an agent. It is stored as an event too, and marked as yours.
@@ -19,7 +19,7 @@ Where you see it: Daily > My notes; Time report > Quick add and rows tagged "add
 
 **Source**
 The tool or agent that sent an event, such as a connected agent type. Settings shows when each last reported.
-Where you see it: Settings > General > Connected activity sources; Daily > Today's activity (search matches source).
+Where you see it: Settings > Agents > Connected activity sources; Daily > Today's activity (search matches source).
 
 **Session**
 One run of an agent. Start and stop signals from a session are folded into a single group, and the Time report counts time between events of the same session.
@@ -69,7 +69,7 @@ Where you see it: Space > page menu (Move to..., Merge into..., Rename, Remove..
 
 **"to tidy" suggestions**
 Suggested merges and moves, for example an agent page with the same name as a written page. Nothing changes until you choose; "Not the same" dismisses one.
-Where you see it: Space > "N to tidy" link, the To tidy list, and a note on the page.
+Where you see it: Space > "Tidy" row with a count badge, the To tidy list, and a note on the page.
 
 **Remove (Hide this page, Ignore from agents)**
 Remove... takes noise out of the tree. Hide this page hides it and everything inside, keeping text and time. Ignore from agents (agent pages only) also stops later agent reports from bringing it back. Time still counts under the page above, or Other.
@@ -77,7 +77,7 @@ Where you see it: Space > page menu > Remove... dialog.
 
 **Recently removed**
 The list of hidden pages, each with Restore.
-Where you see it: Space > Recently removed.
+Where you see it: Space > rail footer > Recently removed.
 
 **Start over (coming)**
 Planned way to reset Space and rebuild it. Not in the app yet.
@@ -91,7 +91,7 @@ Where you see it: Space > page editor > History > Earlier versions > Restore.
 
 **Daily**
 The page for one day: your notes, a draft summary and the day's activity. It is the home page.
-Where you see it: Daily page (header "Daily"), with Today, Previous/Next and Search history.
+Where you see it: Daily page (header "Daily"), with the month calendar and Recent days in the rail, and Today, Previous/Next and Search history.
 
 **My notes**
 Notes you add to a day with "Add a note". They are saved at once and never rewritten by the model.
@@ -115,11 +115,11 @@ Where you see it: nowhere yet (Daily > Daily draft, once built).
 
 **Apply (only with a notes folder)**
 Writes the draft into your daily Markdown note, inside a managed block only. It starts with Review & save, shows the exact change, and only Confirm Apply writes. Needs a notes folder.
-Where you see it: Daily > Review & save > Apply to Markdown dialog; Settings > Markdown destination.
+Where you see it: Daily > Review & save > Apply to Markdown dialog; Settings > Markdown sync.
 
 **Context used / Reference notes (legacy, now part of Space)**
 Older Daily feature that linked names to notes and showed which notes a draft used. Space now holds this knowledge. The old screens (Reference notes, Context used) still exist in Daily/Settings.
-Where you see it: Daily > Context used; Settings > General > Reference notes.
+Where you see it: Daily > Context used; Space > rail footer > "Reference notes (older)".
 
 ## Time report
 
@@ -163,12 +163,30 @@ Where you see it: Time report > day totals and the Total row.
 
 **Notes folder (vault)**
 The folder of Markdown notes you connect. Daily writes to it, and Space reads from it. Space says "No notes folder connected" if none is set.
-Where you see it: Space > footer; Settings > Markdown destination.
+Where you see it: Space > rail footer; Settings > Markdown sync.
 
 **Import**
 Reads Markdown notes from the notes folder into Space as imported pages (by default the "03 Products" and "02 Engineering" folders). Pages you edited in Log Inbox are left as they are.
-Where you see it: Space > "Bring in notes".
+Where you see it: Space > rail footer > "Import pages".
 
 **Export (coming)**
 Planned way to send pages back to the notes folder. Not built. The Time report has Copy and Download CSV, which are different.
 Where you see it: nowhere yet.
+
+## Navigation
+
+**Rail**
+The panel on the left of every page. On Daily it holds the month calendar and Recent days; on Space the page tree; on Time report the last weeks and the Show filter; on Settings the sections; on the Glossary an A-Z index. Below 960 px it becomes a drawer opened with the menu button.
+Where you see it: the left of every page.
+
+**Keys**
+Four shortcuts that work on every page unless you are typing or a dialog is open: `n` jumps to the note line (it opens Daily first when you are elsewhere), `/` goes to the page search or filter, `[` and `]` step to the previous or next day (Daily) or week (Time report).
+Where you see it: footer > Keys.
+
+**Markdown sync**
+Optional. Log Inbox keeps everything itself; turn sync on only if you also want your Daily records written to a Markdown folder (for example an Obsidian vault). When it is on, Settings shows the folder and the daily file template.
+Where you see it: Settings > Markdown sync.
+
+**Last agent report**
+How long ago the newest agent report arrived, shown with a green dot in the footer of every page.
+Where you see it: footer.

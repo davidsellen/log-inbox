@@ -16,7 +16,7 @@ Daily review is the product. Knowledge context is optional. Log Inbox is not a v
 
 The authenticated Daily workflow, stable workspace profile, immutable revisions, recent-day catch-up, scheduled candidate preparation, retention, optional bounded Knowledge context, exact managed-block preview, journaled Apply/recovery, and reviewed legacy-data cutover are implemented. The [roadmap](docs/roadmap.md) separates delivered behavior from the remaining pilot evidence and explicitly gated integration work.
 
-Accepted plans and implementation results can also be submitted directly for owner-reviewed Product KB capture, independently of Daily generation. In **Settings → Reference notes**, capture a submission, accept its exact revision, then preview and confirm a separate canonical-note update. See [accepted-work KB capture](docs/specs/knowledge-capture.md).
+Accepted plans and implementation results can also be submitted directly for owner-reviewed Product KB capture, independently of Daily generation. In **Space → Reference notes (older)**, capture a submission, accept its exact revision, then preview and confirm a separate canonical-note update. See [accepted-work KB capture](docs/specs/knowledge-capture.md).
 
 Ordinary completion reports also appear under **Activity suggestions** without
 a special producer payload. Confirm their product and modules when capturing them,
@@ -24,7 +24,7 @@ then use the same review and canonical-update flow. Suggestions are reported
 activity, not independently verified knowledge. Canonical updates require an
 existing eligible Reference note; this flow does not create new pages.
 
-The optional **Dashboard** shows preparation status, recent days to review, and bounded model timing/outcome samples. Open it from the header or `/?view=dashboard`; Daily remains the main review workflow. [Dashboard behavior](docs/specs/dashboard.md#compact-dashboard) explains inactive schedule records and comparison limits.
+The **Overview** in Settings (formerly the Dashboard) shows preparation status, recent days to review, and bounded model timing/outcome samples. Open it from Settings or `/settings?section=overview`; Daily remains the main review workflow. [Dashboard behavior](docs/specs/dashboard.md#compact-dashboard) explains inactive schedule records and comparison limits.
 
 The browser never mounts or browses a local folder. The service receives one existing Markdown workspace as a host mount; Settings only defines the daily-note convention inside it. Log Inbox writes nothing until **Confirm Apply**, and then changes only its owned managed block.
 
@@ -124,7 +124,7 @@ After it completes, restart with ordinary `docker compose up --build`; the migra
 
 ## Generation models
 
-Source-based preparation is the default and uses no model. Select **Semantic** beside the preparation controls to request model grouping and selection. Use **Settings → Generation** to save tested local or cloud models and choose a default for that option. Daily can select another model for one attempt. Existing environment configuration remains available; external generation requires explicit activity-data consent, and reference-note excerpts stay local. See [Choosing generation models](docs/generation-models.md) for connection setup, optional encrypted API-key storage, and recovery.
+Source-based preparation is the default and uses no model. Select **Semantic** beside the preparation controls to request model grouping and selection. Use **Settings → Daily draft** to save tested local or cloud models and choose a default for that option. Daily can select another model for one attempt. Existing environment configuration remains available; external generation requires explicit activity-data consent, and reference-note excerpts stay local. See [Choosing generation models](docs/generation-models.md) for connection setup, optional encrypted API-key storage, and recovery.
 
 ## Configuration
 
@@ -142,6 +142,8 @@ The collector and dashboard bind to loopback by default. Put them behind an auth
 
 ## Specs
 
+- [Navigation standard](docs/navigation.md): header, rail, keys, URLs and notices
+- [Glossary](docs/glossary.md)
 - [Roadmap and delivery milestones](docs/roadmap.md)
 - [Product brief](docs/specs/product-brief.md)
 - [Architecture](docs/specs/architecture.md)
