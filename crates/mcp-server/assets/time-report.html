@@ -6,121 +6,45 @@
     <title>Log Inbox · Time report</title>
     <link rel="stylesheet" href="/assets/daily.css" />
     <link rel="stylesheet" href="/assets/time-report.css" />
+    <link rel="stylesheet" href="/assets/shell.css" />
   </head>
-  <body>
-    <header>
-      <div class="bar">
-        <a class="brand" href="/">Log Inbox</a>
-        <nav class="actions" aria-label="Pages">
-          <a class="header-link" href="/">Daily</a>
-          <a class="header-link" href="/time-report" aria-current="page"
-            >Time report</a
-          >
-          <a class="header-link" href="/space">Space</a>
-          <a class="header-link" href="/?view=settings">Settings</a>
-        </nav>
-      </div>
-    </header>
-    <main class="shell tr-shell">
-      <div>
-        <h1>Time report</h1>
-        <p class="subtle tr-intro">
-          What was worked on, grouped like your Space. Agents estimate the
-          hours; change any number you like. Hours are estimated from when your
-          agents reported progress, so they are a lower bound: meetings and work
-          without agent updates are not counted.
-        </p>
-      </div>
-      <div id="tr-signin" class="notice" hidden>
-        You're signed out. <a href="/">Sign in on Daily</a>, then come back to
-        this page.
-      </div>
-      <div id="tr-offline" class="notice error" hidden>
-        Log Inbox could not be reached.
-        <button id="tr-retry" type="button">Try again</button>
-      </div>
-      <section id="qa-card" class="card" aria-labelledby="qa-title" hidden>
-        <h2 id="qa-title">Quick add</h2>
-        <p class="subtle qa-help">
-          Missing something? Type <code>[</code> to pick a product, then a
-          duration, like <code>45m</code>. A day word is optional. It is stored
-          as an event and counted in the report.
-        </p>
-        <div class="qa">
-          <div class="qa-combo">
-            <input
-              id="qa-input"
-              type="text"
-              role="combobox"
-              aria-expanded="false"
-              aria-controls="qa-options"
-              aria-autocomplete="list"
-              aria-haspopup="listbox"
-              aria-describedby="qa-preview"
-              aria-label="Manual entry"
-              autocomplete="off"
-              spellcheck="false"
-              placeholder="[Sweet CRM › Onboarding] customer call 45m yesterday"
-            />
-            <ul
-              id="qa-options"
-              class="qa-options"
-              role="listbox"
-              aria-label="Suggestions"
-              hidden
-            ></ul>
+  <body data-page="time" data-rail="Weeks and Spaces">
+    <div data-shell-content>
+      <main class="tr-shell">
+        <div class="li-ph">
+          <div class="grow">
+            <h1>Time report</h1>
+            <p id="tr-ctx" class="li-ctx">
+              Hours estimated from agent reports ·
+              <a href="/glossary#estimate">how?</a>
+            </p>
           </div>
-          <button id="qa-add" class="primary" type="button">Add</button>
+          <span class="li-pa" id="tr-export" hidden>
+            <button
+              id="tr-export-open"
+              class="li-btn"
+              type="button"
+              aria-haspopup="menu"
+              aria-expanded="false"
+            >
+              Export
+            </button>
+            <span class="li-menu2" id="tr-export-menu" role="menu" hidden>
+              <button id="tr-copy" type="button" role="menuitem">Copy</button>
+              <button id="tr-csv" type="button" role="menuitem">
+                Download CSV
+              </button>
+            </span>
+          </span>
         </div>
-        <div id="qa-preview" class="qa-preview" aria-live="polite"></div>
-        <p id="qa-error" class="qa-error" role="alert" hidden></p>
-        <p id="qa-live" class="subtle qa-live" role="status"></p>
-        <p id="qa-locked" class="subtle" hidden>
-          Editing is locked. <a href="/">Unlock changes on Daily</a> to add
-          time.
-        </p>
-        <h3 class="qa-added-title">Added by you</h3>
-        <div id="qa-added"></div>
-      </section>
-      <form id="tr-controls" class="card tr-controls" novalidate>
-        <div class="tr-presets" role="group" aria-label="Period">
-          <button type="button" data-preset="this-week" aria-pressed="false">
-            This week
-          </button>
-          <button type="button" data-preset="last-week" aria-pressed="false">
-            Last week
-          </button>
-          <button type="button" data-preset="this-month" aria-pressed="false">
-            This month
-          </button>
-          <button type="button" data-preset="last-month" aria-pressed="false">
-            Last month
-          </button>
-        </div>
-        <label class="field"
-          >From <input id="tr-from" type="date" required
-        /></label>
-        <label class="field"
-          >To <input id="tr-to" type="date" required
-        /></label>
-        <label class="tr-check"
-          ><input id="tr-weekdays" type="checkbox" checked /> Weekdays
-          only</label
-        >
-        <label class="field tr-wide"
-          >Leave out projects
-          <input
-            id="tr-exclude"
-            type="text"
-            placeholder="for example log-inbox, personal"
-            autocomplete="off"
-        /></label>
-        <button id="tr-load" type="submit" class="primary">Show report</button>
-        <p id="tr-form-error" class="tr-form-error" role="alert" hidden></p>
-      </form>
-      <div id="tr-bar" class="tr-bar" hidden>
-        <div class="tr-bar-left">
-          <span class="seg" role="group" aria-label="View">
+        <div id="tr-bar" class="li-sub" hidden>
+          <span class="li-step" role="group" aria-label="Week">
+            <button id="tr-week-prev" type="button" aria-label="Previous week" title="[">←</button
+            ><span id="tr-range" class="tr-range"></span
+            ><button id="tr-week-next" type="button" aria-label="Next week" title="]">→</button>
+          </span>
+          <button id="tr-this-week" class="li-ghost" type="button">This week</button>
+          <span class="li-seg" role="group" aria-label="View">
             <button id="tr-mode-days" type="button" aria-pressed="true">
               Days
             </button>
@@ -128,50 +52,108 @@
               Week
             </button>
           </span>
-          <span id="tr-week-nav" class="tr-week-nav" hidden>
-            <button id="tr-week-prev" type="button" aria-label="Previous week">
-              ‹
-            </button>
-            <button id="tr-week-next" type="button" aria-label="Next week">
-              ›
-            </button>
-          </span>
-          <span id="tr-range" class="tr-range"></span>
         </div>
-        <div class="tr-export">
-          <button id="tr-copy" type="button">Copy</button>
-          <button id="tr-csv" type="button">Download CSV</button>
-        </div>
-      </div>
-      <p id="tr-stale" class="notice" hidden>
-        The period or filters changed. Choose <strong>Show report</strong> to
-        update before copying or downloading.
-      </p>
-      <div id="tr-status" role="status" class="subtle"></div>
-      <div id="tr-locked" class="notice" hidden>
-        Editing is locked. <a href="/">Unlock changes on Daily</a>, then reload
-        this page.
-      </div>
-      <section id="tr-body" class="card"></section>
-      <p class="tr-gloss">
-        <a href="/glossary" id="tr-gloss">What do these words mean?</a>
-      </p>
-      <div id="gl" hidden>
-        <div
-          class="box"
-          role="dialog"
-          aria-modal="true"
-          aria-labelledby="gl-title"
-        >
-          <h2 id="gl-title">What do these words mean?</h2>
-          <dl id="gl-list"></dl>
-          <div class="foot">
-            <a href="/glossary">Full glossary</a>
-            <button class="primary" id="gl-close" type="button">Close</button>
+        <section id="qa-card" class="card" aria-labelledby="qa-title" hidden>
+          <h2 id="qa-title">Quick add</h2>
+          <p class="subtle qa-help">
+            Missing something? Type <code>[</code> to pick a product, then a
+            duration, like <code>45m</code>. A day word is optional. It is stored
+            as an event and counted in the report.
+          </p>
+          <div class="qa">
+            <div class="qa-combo">
+              <input
+                id="qa-input"
+                type="text"
+                role="combobox"
+                aria-expanded="false"
+                aria-controls="qa-options"
+                aria-autocomplete="list"
+                aria-haspopup="listbox"
+                aria-describedby="qa-preview"
+                aria-label="Manual entry"
+                autocomplete="off"
+                spellcheck="false"
+                placeholder="[Sweet CRM › Onboarding] customer call 45m yesterday"
+              />
+              <ul
+                id="qa-options"
+                class="qa-options"
+                role="listbox"
+                aria-label="Suggestions"
+                hidden
+              ></ul>
+            </div>
+            <button id="qa-add" class="primary" type="button">Add</button>
           </div>
-        </div>
+          <div id="qa-preview" class="qa-preview" aria-live="polite"></div>
+          <p id="qa-error" class="qa-error" role="alert" hidden></p>
+          <p id="qa-live" class="subtle qa-live" role="status"></p>
+          <p id="qa-locked" class="subtle" hidden>
+            Changes are locked. Unlock above to add time.
+          </p>
+          <h3 class="qa-added-title">Added by you</h3>
+          <div id="qa-added"></div>
+        </section>
+        <details id="tr-custom" class="tr-custom">
+          <summary>Custom period and filters</summary>
+          <form id="tr-controls" class="card tr-controls" novalidate>
+            <div class="tr-presets" role="group" aria-label="Period">
+              <button type="button" data-preset="this-week" aria-pressed="false">
+                This week
+              </button>
+              <button type="button" data-preset="last-week" aria-pressed="false">
+                Last week
+              </button>
+              <button type="button" data-preset="this-month" aria-pressed="false">
+                This month
+              </button>
+              <button type="button" data-preset="last-month" aria-pressed="false">
+                Last month
+              </button>
+            </div>
+            <label class="field"
+              >From <input id="tr-from" type="date" required
+            /></label>
+            <label class="field"
+              >To <input id="tr-to" type="date" required
+            /></label>
+            <label class="tr-check"
+              ><input id="tr-weekdays" type="checkbox" checked /> Weekdays
+              only</label
+            >
+            <label class="field tr-wide"
+              >Leave out projects
+              <input
+                id="tr-exclude"
+                type="text"
+                placeholder="for example log-inbox, personal"
+                autocomplete="off"
+            /></label>
+            <button id="tr-load" type="submit" class="primary">Show report</button>
+            <p id="tr-form-error" class="tr-form-error" role="alert" hidden></p>
+          </form>
+        </details>
+        <p id="tr-stale" class="notice" hidden>
+          The period or filters changed. Choose <strong>Show report</strong> to
+          update before copying or downloading.
+        </p>
+        <div id="tr-status" role="status" class="subtle"></div>
+        <section id="tr-body" class="card"></section>
+      </main>
+    </div>
+    <div data-shell-rail>
+      <div class="rl">Weeks</div>
+      <div id="tr-weeks" role="list"></div>
+      <div class="rl">Show</div>
+      <div id="tr-show" role="radiogroup" aria-label="Show"></div>
+      <div class="rf">
+        <a class="it q" href="/glossary#estimate"
+          ><i class="ic">?</i>How is this estimated?</a
+        >
       </div>
-    </main>
+    </div>
+    <script type="module" src="/assets/shell.js"></script>
     <script type="module" src="/assets/time-report.js"></script>
   </body>
 </html>

@@ -1,8 +1,14 @@
 // Time report: rows of day × project with estimated hours the owner can adjust.
 // Overrides are saved per row; the evidence itself is never changed.
 
+import { showNotice, hideNotice, setLocked, registerKeys } from "./shell.js";
+
 const $ = (id) => document.getElementById(id);
 const state = {
+  space: "all",
+  custom: false,
+  fullReport: null,
+  products: [],
   csrf: null,
   report: null,
   loadedQuery: null,
@@ -549,7 +555,9 @@ function renderDays() {
     rewriteDay.addEventListener("click", () =>
       rewrite(day.date, [], rewriteDay),
     );
-    headRow.append(head, rewriteDay);
+    const seeDay = el("a", "tr-see", "See the day");
+    seeDay.href = `/?date=${day.date}`;
+    headRow.append(head, seeDay, rewriteDay);
     section.append(headRow);
     if (open) {
       const body = el("div", "dbody");
@@ -811,10 +819,10 @@ const workRowsOf = (report) => report.days.flatMap(workRows);
 function render() {
   const report = state.report;
   const rows = workRowsOf(report);
-  $("tr-locked").hidden = Boolean(state.csrf) || !rows.length;
+  setLocked(!state.csrf && rows.length > 0, { onSignedIn: () => location.reload() });
   $("tr-bar").hidden = false;
-  $("tr-controls").hidden = state.mode !== "days";
-  $("tr-week-nav").hidden = state.mode !== "week";
+  $("tr-export").hidden = false;
+  $("tr-custom").hidden = state.mode !== "days";
   $("tr-mode-days").setAttribute("aria-pressed", String(state.mode === "days"));
   $("tr-mode-week").setAttribute("aria-pressed", String(state.mode === "week"));
   state.dirty = false;
@@ -829,18 +837,29 @@ function render() {
 function renderRange() {
   if (!state.report) return;
   const rows = workRowsOf(state.report);
-  const range =
-    state.mode === "week"
-      ? `${shortDay(iso(state.weekStart))} – ${shortDay(iso(addDays(state.weekStart, 6)))}`
-      : `${state.report.from} – ${state.report.to}`;
-  const range_el = $("tr-range");
-  range_el.replaceChildren(`${range} · `, el("b", "", fh(sumRows(rows))));
+  const range = state.custom
+    ? `${state.report.from} – ${state.report.to}`
+    : `${shortDay(iso(state.weekStart))} – ${shortDay(iso(addDays(state.weekStart, 6)))}`;
+  $("tr-range").textContent = state.custom
+    ? "Custom period"
+    : `Week ${isoWeek(state.weekStart).week}`;
+  const how = el("a", "", "how?");
+  how.href = "/glossary#estimate";
+  $("tr-ctx").replaceChildren(
+    `${range} · `,
+    el("b", "", fh(sumRows(rows))),
+    ", estimated from agent reports · ",
+    how,
+  );
   $("tr-copy").textContent =
     `Copy ${rows.length} row${rows.length === 1 ? "" : "s"}`;
 }
 
 function activeQuery() {
-  if (state.mode === "days") return controlsQuery();
+  if (state.mode === "days") {
+    if (!state.custom) syncControlsToWeek();
+    return controlsQuery();
+  }
   return new URLSearchParams({
     from: iso(state.weekStart),
     to: iso(addDays(state.weekStart, 6)),
@@ -870,9 +889,11 @@ async function load(event) {
   const query = activeQuery();
   say("Loading…");
   try {
-    state.report = await api(`/api/v2/time-report?${query}`);
+    state.fullReport = await api(`/api/v2/time-report?${query}`);
+    state.report = filterReport(state.fullReport);
     state.loadedQuery = query;
     render();
+    void loadWeekHours();
   } catch (error) {
     if (error.status === 401) return signedOut();
     say(`The report could not load: ${error.message}`, true);
@@ -884,19 +905,14 @@ async function setMode(mode, afterLoad) {
   state.mode = mode;
   state.collapsed = new Set();
   state.opened = null;
-  if (mode === "week") {
-    const anchor = $("tr-to").value ? parseDate($("tr-to").value) : new Date();
-    state.weekStart = state.weekStart || mondayOf(anchor);
-  }
+  writeUrl(false);
   await load();
   afterLoad?.();
 }
 
 // Open one day of the week grid in Days view.
 async function goToDay(date) {
-  const start = iso(state.weekStart);
-  $("tr-from").value = start;
-  $("tr-to").value = iso(addDays(state.weekStart, 6));
+  state.custom = false;
   $("tr-weekdays").checked = false;
   setPreset(null);
   await setMode("days", () => {
@@ -910,12 +926,12 @@ async function goToDay(date) {
 
 function signedOut() {
   $("qa-card").hidden = true;
-  $("tr-signin").hidden = false;
-  $("tr-controls").hidden = true;
+  $("tr-custom").hidden = true;
   $("tr-bar").hidden = true;
-  $("tr-locked").hidden = true;
+  $("tr-export").hidden = true;
   $("tr-body").replaceChildren();
   $("tr-status").textContent = "";
+  showNotice("signedout", { onSignedIn: () => boot() });
 }
 
 async function copyTable() {
@@ -946,64 +962,6 @@ async function copyTable() {
 
 function downloadCsv() {
   window.location.assign(`/api/v2/time-report?${state.loadedQuery}&format=csv`);
-}
-
-// ---- Glossary overlay ----
-
-const GLOSSARY = [
-  [
-    "Event",
-    'One thing an agent reported, like "fixed the unread count". Everything else is built from events.',
-  ],
-  [
-    "Space",
-    "Your knowledge base: pages for products and features, built from events and your own writing.",
-  ],
-  ["Product", "The top level of Space, such as Sweet Next."],
-  ["Feature", "A part inside a product, such as Chat."],
-  [
-    "From agents",
-    "Pages and entries that Claude Code or Codex created. Your own text is never overwritten.",
-  ],
-  [
-    "My notes",
-    "Lines you add yourself. A duration is optional; without one it is just a note.",
-  ],
-  ["Today's activity", "What agents sent that day, grouped by Space page."],
-  [
-    "Daily draft",
-    "A short readable summary of the day, built from activity and My notes.",
-  ],
-  [
-    "Time report",
-    "Hours per day or week, grouped like Space. Notes without hours are not counted.",
-  ],
-  [
-    "Estimate / edited / added by you",
-    "Estimate: guessed by agents. Edited: you changed the number. Added by you: you wrote it.",
-  ],
-  [
-    "Other",
-    "Entries that are not placed in Space yet. They still count in your hours.",
-  ],
-];
-let glossaryReturn = null;
-
-function openGlossary() {
-  glossaryReturn = document.activeElement;
-  $("gl-list").replaceChildren(
-    ...GLOSSARY.flatMap(([term, text]) => [
-      el("dt", "", term),
-      el("dd", "", text),
-    ]),
-  );
-  $("gl").hidden = false;
-  $("gl-close").focus();
-}
-
-function closeGlossary() {
-  $("gl").hidden = true;
-  glossaryReturn?.focus?.();
 }
 
 // ---- Quick add: a line such as "[Sweet CRM › Onboarding] customer call 45m" ----
@@ -1584,17 +1542,203 @@ function initQuickAdd() {
   });
 }
 
-async function boot() {
-  const [from, to] = preset("this-month");
-  $("tr-from").value = iso(from);
-  $("tr-to").value = iso(to);
-  setPreset("this-month");
+// ---- Weeks, URL and the Show filter ----
+
+const slug = (text) =>
+  String(text)
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-|-$/g, "");
+
+// ISO 8601 week of a local date: { year, week }.
+function isoWeek(date) {
+  const thursday = addDays(mondayOf(date), 3);
+  const jan1 = new Date(thursday.getFullYear(), 0, 1);
+  const week = 1 + Math.floor((thursday - jan1) / (7 * 86400000));
+  return { year: thursday.getFullYear(), week };
+}
+const weekKey = (date) => {
+  const { year, week } = isoWeek(date);
+  return `${year}-W${String(week).padStart(2, "0")}`;
+};
+function mondayOfWeekKey(key) {
+  const match = /^(\d{4})-W(\d{2})$/.exec(key || "");
+  if (!match) return null;
+  const jan4 = new Date(Number(match[1]), 0, 4, 12);
+  return addDays(mondayOf(jan4), (Number(match[2]) - 1) * 7);
+}
+
+function syncControlsToWeek() {
+  $("tr-from").value = iso(state.weekStart);
+  $("tr-to").value = iso(addDays(state.weekStart, 6));
+}
+
+function urlFor() {
+  const params = new URLSearchParams();
+  if (state.custom) {
+    params.set("from", $("tr-from").value);
+    params.set("to", $("tr-to").value);
+  } else params.set("week", weekKey(state.weekStart));
+  params.set("view", state.mode);
+  if (state.space !== "all") params.set("space", state.space);
+  return `/time-report?${params}`;
+}
+
+// Places (week, period) push; toggles (view, Show) replace.
+function writeUrl(push) {
+  const url = urlFor();
+  if (url === `${location.pathname}${location.search}`) return;
+  history[push ? "pushState" : "replaceState"]({ timeReport: true }, "", url);
+}
+
+function readUrl() {
+  const params = new URLSearchParams(location.search);
+  const monday = mondayOfWeekKey(params.get("week"));
+  const from = params.get("from");
+  const to = params.get("to");
+  const dateOk = (value) => /^\d{4}-\d{2}-\d{2}$/.test(value || "");
+  state.mode = params.get("view") === "week" ? "week" : "days";
+  state.space = slug(params.get("space") || "") || "all";
+  state.custom = false;
+  if (dateOk(from) && dateOk(to) && from <= to && state.mode === "days") {
+    state.custom = true;
+    state.weekStart = mondayOf(parseDate(from));
+    $("tr-from").value = from;
+    $("tr-to").value = to;
+    setPreset(null);
+  } else {
+    state.weekStart = monday || mondayOf(new Date());
+    syncControlsToWeek();
+    setPreset(null);
+  }
+}
+
+const matchesSpace = (row) =>
+  state.space === "all" || spaceOf(row).some((name) => slug(name) === state.space);
+
+function filterReport(report) {
+  if (state.space === "all") return report;
+  return {
+    ...report,
+    days: report.days.map((day) => ({
+      ...day,
+      rows: day.rows.filter(matchesSpace),
+    })),
+  };
+}
+
+function paintRail() {
+  const weeks = $("tr-weeks");
+  const thisMonday = mondayOf(new Date());
+  const items = [];
+  for (let index = 0; index < 6; index++) {
+    const monday = addDays(thisMonday, -7 * index);
+    const key = weekKey(monday);
+    const link = el("a", "it");
+    link.href = `/time-report?week=${key}&view=${state.mode}`;
+    link.dataset.week = key;
+    link.setAttribute("role", "listitem");
+    if (!state.custom && key === weekKey(state.weekStart))
+      link.classList.add("sel");
+    link.append(`Week ${isoWeek(monday).week}`);
+    const hours = state.weekHours?.get(key);
+    link.append(el("span", "n", hours == null ? "" : `${fn(hours)}h`));
+    items.push(link);
+  }
+  weeks.replaceChildren(...items);
+  const show = $("tr-show");
+  const options = [["all", "All"], ...state.products.map((name) => [slug(name), name])];
+  show.replaceChildren(
+    ...options.map(([key, name]) => {
+      const item = el("button", `it${key === state.space ? " sel" : ""}`);
+      item.type = "button";
+      item.setAttribute("role", "radio");
+      item.setAttribute("aria-checked", String(key === state.space));
+      item.dataset.space = key;
+      item.append(el("span", "radio"), name);
+      return item;
+    }),
+  );
+}
+
+// Hours per rail week: two bounded requests cover the last six weeks.
+async function loadWeekHours() {
+  if (state.weekHoursLoaded || !state.csrf) return;
+  state.weekHoursLoaded = true;
+  state.weekHours = new Map();
+  const thisMonday = mondayOf(new Date());
+  for (const group of [0, 1]) {
+    const newest = addDays(thisMonday, -21 * group);
+    const oldest = addDays(newest, -14);
+    const query = new URLSearchParams({
+      from: iso(oldest),
+      to: iso(addDays(newest, 6)),
+      weekdays_only: "false",
+      exclude_projects: "",
+    });
+    try {
+      const report = await api(`/api/v2/time-report?${query}`);
+      for (const day of report.days) {
+        const key = weekKey(parseDate(day.date));
+        state.weekHours.set(
+          key,
+          (state.weekHours.get(key) || 0) + hoursOf(sumRows(workRows(day))),
+        );
+      }
+      for (let index = 0; index < 3; index++)
+        state.weekHours.set(
+          weekKey(addDays(oldest, 7 * index)),
+          state.weekHours.get(weekKey(addDays(oldest, 7 * index))) || 0,
+        );
+    } catch {
+      // the rail simply leaves the hours out
+    }
+    paintRail();
+  }
+}
+
+async function loadProducts() {
+  try {
+    const nodes = (await api("/api/v2/space")).nodes || [];
+    state.products = nodes
+      .filter((node) => node.kind === "product")
+      .map((node) => node.name)
+      .sort((a, b) => a.localeCompare(b));
+  } catch {
+    state.products = [];
+  }
+  paintRail();
+}
+
+// Moving to another week is a new place: push it, then load.
+async function goToWeek(monday, push = true) {
+  state.weekStart = monday;
+  state.custom = false;
+  syncControlsToWeek();
+  setPreset(null);
+  state.opened = null;
+  if (push) writeUrl(true);
+  await load();
+  paintRail();
+}
+
+async function applyUrl() {
+  readUrl();
+  state.opened = null;
+  state.collapsed = new Set();
+  await load();
+  paintRail();
+}
+
+function bindEvents() {
   for (const item of document.querySelectorAll("[data-preset]"))
     item.addEventListener("click", () => {
       const [start, end] = preset(item.dataset.preset);
       $("tr-from").value = iso(start);
       $("tr-to").value = iso(end);
       setPreset(item.dataset.preset);
+      state.custom = true;
+      writeUrl(true);
       void load();
     });
   for (const id of ["tr-from", "tr-to"])
@@ -1604,23 +1748,54 @@ async function boot() {
     });
   $("tr-weekdays").addEventListener("change", markStale);
   $("tr-exclude").addEventListener("input", markStale);
-  $("tr-controls").addEventListener("submit", load);
+  $("tr-controls").addEventListener("submit", (event) => {
+    state.custom = true;
+    writeUrl(true);
+    void load(event);
+  });
   $("tr-copy").addEventListener("click", copyTable);
   $("tr-csv").addEventListener("click", downloadCsv);
-  $("tr-retry").addEventListener("click", () => {
-    $("tr-offline").hidden = true;
-    void boot();
+  $("tr-export-open").addEventListener("click", () => {
+    const menu = $("tr-export-menu");
+    menu.hidden = !menu.hidden;
+    $("tr-export-open").setAttribute("aria-expanded", String(!menu.hidden));
+  });
+  document.addEventListener("click", (event) => {
+    if (!event.target.closest("#tr-export")) {
+      $("tr-export-menu").hidden = true;
+      $("tr-export-open").setAttribute("aria-expanded", "false");
+    }
   });
   $("tr-mode-days").addEventListener("click", () => void setMode("days"));
   $("tr-mode-week").addEventListener("click", () => void setMode("week"));
-  for (const [id, step] of [
-    ["tr-week-prev", -7],
-    ["tr-week-next", 7],
-  ])
-    $(id).addEventListener("click", () => {
-      state.weekStart = addDays(state.weekStart, step);
-      void load();
-    });
+  const step = (count) => void goToWeek(addDays(state.weekStart, 7 * count));
+  $("tr-week-prev").addEventListener("click", () => step(-1));
+  $("tr-week-next").addEventListener("click", () => step(1));
+  $("tr-this-week").addEventListener("click", () =>
+    void goToWeek(mondayOf(new Date())),
+  );
+  registerKeys({
+    step,
+    search: () => $("tr-show").querySelector("[aria-checked=true]")?.focus(),
+  });
+  addEventListener("popstate", () => void applyUrl());
+  $("tr-weeks").addEventListener("click", (event) => {
+    const link = event.target.closest("[data-week]");
+    if (!link || event.ctrlKey || event.metaKey || event.shiftKey) return;
+    event.preventDefault();
+    void goToWeek(mondayOfWeekKey(link.dataset.week));
+  });
+  $("tr-show").addEventListener("click", (event) => {
+    const option = event.target.closest("[data-space]");
+    if (!option) return;
+    state.space = option.dataset.space;
+    writeUrl(false);
+    if (state.fullReport) {
+      state.report = filterReport(state.fullReport);
+      render();
+    }
+    paintRail();
+  });
   $("tr-body").addEventListener("click", (event) => {
     const day = event.target.closest("[data-day]");
     if (day) {
@@ -1644,41 +1819,33 @@ async function boot() {
     const go = event.target.closest("[data-go]");
     if (go) void goToDay(go.dataset.go);
   });
-  $("tr-gloss").addEventListener("click", (event) => {
-    if (event.ctrlKey || event.metaKey || event.shiftKey) return;
-    event.preventDefault();
-    openGlossary();
-  });
-  $("gl-close").addEventListener("click", closeGlossary);
-  $("gl").addEventListener("keydown", (event) => {
-    if (event.key === "Escape") closeGlossary();
-    if (event.key === "Tab") {
-      const focusable = [...$("gl").querySelectorAll("a[href], button")];
-      const index = focusable.indexOf(document.activeElement);
-      const next =
-        focusable[
-          (index + (event.shiftKey ? -1 : 1) + focusable.length) %
-            focusable.length
-        ];
-      event.preventDefault();
-      next.focus();
-    }
-  });
-  $("gl").addEventListener("mousedown", (event) => {
-    if (event.target.id === "gl") closeGlossary();
-  });
+}
+
+let bound = false;
+
+async function boot() {
+  hideNotice("offline");
+  hideNotice("signedout");
+  readUrl();
+  if (!bound) {
+    bound = true;
+    bindEvents();
+  }
+  paintRail();
   try {
     const session = await api("/api/v2/auth/session");
     state.csrf = session.csrf_token || null;
   } catch (error) {
     if (error.status === 401) return signedOut();
-    $("tr-offline").hidden = false;
-    $("tr-controls").hidden = true;
+    showNotice("offline", { onRetry: () => void boot() });
+    $("tr-custom").hidden = true;
     return;
   }
-  $("tr-controls").hidden = false;
+  $("tr-custom").hidden = state.mode !== "days";
   initQuickAdd();
+  void loadProducts();
   await load();
+  paintRail();
 }
 
 void boot();
