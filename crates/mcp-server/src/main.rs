@@ -1106,8 +1106,8 @@ async fn refocus_space(
     let profile = active_refocus_workspace(&state)?;
     let store = state.store.clone();
     let body = tokio::task::spawn_blocking(move || -> anyhow::Result<Value> {
-        // First visit with an empty tree: learn from the last 90 days of events.
-        if let Err(error) = log_inbox_core::space::backfill_if_empty(&store, &profile.id, 90) {
+        // One-time (per version) learn from the last 90 days of events.
+        if let Err(error) = log_inbox_core::space::backfill_if_needed(&store, &profile.id, 90) {
             tracing::warn!(%error, "space backfill failed");
         }
         let snapshot = log_inbox_core::space::snapshot(&store, &profile.id)?;

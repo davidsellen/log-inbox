@@ -13,7 +13,32 @@ const state = {
   undo: null, // { tidyId, text }
   tidyOpen: false,
   tidy: [],
+  expanded: new Set(),
+  expandedKnown: false, // false until stored or defaulted on first load
+  filter: "",
+  focusId: null, // roving tabindex target
 };
+
+const EXPANDED_KEY = "space.expanded";
+function loadExpanded() {
+  try {
+    const raw = localStorage.getItem(EXPANDED_KEY);
+    if (raw == null) return;
+    const list = JSON.parse(raw);
+    if (!Array.isArray(list)) return;
+    state.expanded = new Set(list.filter((id) => Number.isInteger(id)));
+    state.expandedKnown = true;
+  } catch {
+    // storage unavailable or corrupt: fall back to the default
+  }
+}
+function saveExpanded() {
+  try {
+    localStorage.setItem(EXPANDED_KEY, JSON.stringify([...state.expanded]));
+  } catch {
+    // remembering is a nicety; ignore
+  }
+}
 
 function el(tag, className = "", text = "") {
   const node = document.createElement(tag);
@@ -252,22 +277,101 @@ function menuFor(node) {
 
 // ---- Tree ----
 
-function treeList(parentId) {
-  const items = children(parentId);
+const nameMatches = (node) =>
+  node.name.toLowerCase().includes(state.filter.trim().toLowerCase());
+
+// With a filter: matches plus the ancestors that lead to them.
+function filterShown() {
+  const shown = new Set();
+  for (const node of state.nodes) {
+    if (!nameMatches(node)) continue;
+    for (let at = node; at; at = nodeById(at.parent_id)) shown.add(at.id);
+  }
+  return shown;
+}
+
+const filtering = () => state.filter.trim() !== "";
+const hasNewBelow = (id) =>
+  children(id).some((kid) => kid.is_new || hasNewBelow(kid.id));
+const isOpen = (node, shown) =>
+  filtering()
+    ? children(node.id).some((kid) => shown.has(kid.id))
+    : state.expanded.has(node.id);
+
+function revealNode(id) {
+  let changed = false;
+  for (
+    let at = nodeById(nodeById(id)?.parent_id);
+    at;
+    at = nodeById(at.parent_id)
+  )
+    if (!state.expanded.has(at.id)) {
+      state.expanded.add(at.id);
+      changed = true;
+    }
+  if (changed) saveExpanded();
+}
+
+function setOpen(id, open) {
+  if (open) state.expanded.add(id);
+  else state.expanded.delete(id);
+  saveExpanded();
+}
+
+function treeList(parentId, shown, level = 1) {
+  const items = children(parentId).filter(
+    (node) => !shown || shown.has(node.id),
+  );
   if (!items.length) return null;
   const list = el("ul");
+  list.setAttribute("role", parentId == null ? "tree" : "group");
+  if (parentId == null) list.setAttribute("aria-label", "Products");
   for (const node of items) {
     const item = el("li");
+    const kids = children(node.id);
+    const open = kids.length > 0 && isOpen(node, shown);
+    item.setAttribute("role", "treeitem");
+    item.setAttribute("aria-level", String(level));
+    item.setAttribute("aria-selected", String(state.selected === node.id));
+    item.setAttribute("aria-labelledby", `sp-n-${node.id}`);
+    if (kids.length) item.setAttribute("aria-expanded", String(open));
     const row = el("div", "sp-row");
+    if (kids.length) {
+      const chevron = button(open ? "▾" : "▸", "sp-chevron", () => {
+        setOpen(node.id, !state.expanded.has(node.id));
+        state.focusId = node.id;
+        renderTree();
+        document.querySelector(`[data-key="chevron:${node.id}"]`)?.focus();
+      });
+      chevron.dataset.key = `chevron:${node.id}`;
+      chevron.tabIndex = -1;
+      chevron.disabled = filtering();
+      chevron.setAttribute(
+        "aria-label",
+        `${open ? "Hide" : "Show"} features of ${node.name}`,
+      );
+      chevron.setAttribute("aria-expanded", String(open));
+      row.append(chevron);
+    } else if (level === 1) {
+      row.append(el("span", "sp-chevron-gap"));
+    }
     const select = button("", "sp-select", () => selectNode(node.id));
     select.dataset.key = `select:${node.id}`;
+    select.dataset.id = String(node.id);
+    select.tabIndex = -1;
     if (state.selected === node.id) select.setAttribute("aria-current", "true");
     const name = el("span", "sp-name");
+    name.id = `sp-n-${node.id}`;
     const title = el("span");
-    if (node.is_new) {
+    const showDot =
+      node.is_new || (kids.length > 0 && !open && hasNewBelow(node.id));
+    if (showDot) {
       const dot = el("span", "sp-dot");
       dot.title = "New in the last 7 days";
-      title.append(dot, el("span", "sp-sr", "New"));
+      title.append(
+        dot,
+        el("span", "sp-sr", node.is_new ? "New" : "Contains a new feature"),
+      );
     }
     title.append(node.name);
     name.append(
@@ -280,10 +384,17 @@ function treeList(parentId) {
           : "No recent activity",
       ),
     );
-    select.append(
-      name,
-      el("span", "sp-hours", hoursText(node.minutes_this_week)),
-    );
+    const meta = el("span", "sp-meta");
+    meta.append(el("span", "sp-hours", hoursText(node.minutes_this_week)));
+    if (kids.length && !open)
+      meta.append(
+        el(
+          "span",
+          "sp-count",
+          `${kids.length} ${kids.length === 1 ? "feature" : "features"}`,
+        ),
+      );
+    select.append(name, meta);
     const more = button("⋯", "sp-more", () => {
       state.menu =
         state.menu?.id === node.id ? null : { id: node.id, sub: null };
@@ -323,7 +434,7 @@ function treeList(parentId) {
       item.append(note);
     }
     if (state.menu?.id === node.id) item.append(menuFor(node));
-    const sub = treeList(node.id);
+    const sub = open ? treeList(node.id, shown, level + 1) : null;
     if (sub) item.append(sub);
     list.append(item);
   }
@@ -346,25 +457,97 @@ async function dismissHint(variantId, targetId) {
 
 function selectNode(id) {
   state.selected = id;
+  state.focusId = id;
+  revealNode(id);
   renderTree();
+  document
+    .querySelector(`[data-key="select:${id}"]`)
+    ?.focus({ preventScroll: true });
   void loadDetail(true);
+}
+
+function visibleRows() {
+  return [...document.querySelectorAll("#sp-tree .sp-select")];
+}
+
+function setRoving(row) {
+  for (const other of visibleRows()) other.tabIndex = other === row ? 0 : -1;
+}
+
+function focusRow(row) {
+  if (!row) return;
+  state.focusId = Number(row.dataset.id);
+  setRoving(row);
+  row.focus();
 }
 
 function renderTree() {
   const focused = document.activeElement?.dataset?.key;
-  const roots = treeList(null);
+  const shown = filtering() ? filterShown() : null;
+  const roots = treeList(null, shown);
   $("sp-tree").replaceChildren(
     ...(roots
       ? [roots]
       : [
           el(
             "p",
-            "subtle",
-            "Nothing here yet. Products appear when agents report them.",
+            "subtle sp-empty",
+            filtering()
+              ? "No matches"
+              : "Nothing here yet. Products appear when agents report them.",
           ),
         ]),
   );
+  const rows = visibleRows();
+  setRoving(
+    rows.find((row) => Number(row.dataset.id) === state.focusId) ||
+      rows.find((row) => Number(row.dataset.id) === state.selected) ||
+      rows[0],
+  );
+  const expandable = state.nodes.filter((node) => children(node.id).length);
+  const toggle = $("sp-expand-all");
+  const anyOpen = expandable.some((node) => state.expanded.has(node.id));
+  toggle.textContent = anyOpen ? "Collapse all" : "Expand all";
+  toggle.hidden = !expandable.length || filtering();
   if (focused) document.querySelector(`[data-key="${focused}"]`)?.focus();
+}
+
+function onTreeKey(event) {
+  const row = event.target.closest?.(".sp-select");
+  if (!row || event.altKey || event.ctrlKey || event.metaKey) return;
+  const rows = visibleRows();
+  const at = rows.indexOf(row);
+  const node = nodeById(Number(row.dataset.id));
+  const shown = filtering() ? filterShown() : null;
+  const kids = children(node.id).filter((kid) => !shown || shown.has(kid.id));
+  const open = children(node.id).length > 0 && isOpen(node, shown);
+  let handled = true;
+  if (event.key === "ArrowDown")
+    focusRow(rows[Math.min(at + 1, rows.length - 1)]);
+  else if (event.key === "ArrowUp") focusRow(rows[Math.max(at - 1, 0)]);
+  else if (event.key === "Home") focusRow(rows[0]);
+  else if (event.key === "End") focusRow(rows[rows.length - 1]);
+  else if (event.key === "ArrowRight") {
+    if (!children(node.id).length) return;
+    if (!open && !filtering()) {
+      setOpen(node.id, true);
+      state.focusId = node.id;
+      renderTree();
+      document.querySelector(`[data-key="select:${node.id}"]`)?.focus();
+    } else if (kids.length) {
+      focusRow(document.querySelector(`[data-key="select:${kids[0].id}"]`));
+    }
+  } else if (event.key === "ArrowLeft") {
+    if (open && !filtering()) {
+      setOpen(node.id, false);
+      state.focusId = node.id;
+      renderTree();
+      document.querySelector(`[data-key="select:${node.id}"]`)?.focus();
+    } else if (node.parent_id != null) {
+      focusRow(document.querySelector(`[data-key="select:${node.parent_id}"]`));
+    }
+  } else handled = false; // Enter and Space press the button natively
+  if (handled) event.preventDefault();
 }
 
 // ---- Node page ----
@@ -559,6 +742,17 @@ async function reload() {
   state.tidy = tidyList.tidy;
   if (state.selected == null || !nodeById(state.selected))
     state.selected = children(null)[0]?.id ?? null;
+  if (!state.expandedKnown) {
+    const latest = children(null)
+      .filter((node) => children(node.id).length)
+      .sort((a, b) =>
+        (b.last_activity || "").localeCompare(a.last_activity || ""),
+      )[0];
+    if (latest) state.expanded.add(latest.id);
+    state.expandedKnown = true;
+    saveExpanded();
+  }
+  revealNode(state.selected);
   $("sp-layout").hidden = false;
   $("sp-status").textContent = "";
   renderUndo();
@@ -576,6 +770,20 @@ document.addEventListener("keydown", (event) => {
 });
 
 async function boot() {
+  loadExpanded();
+  $("sp-tree").addEventListener("keydown", onTreeKey);
+  $("sp-filter").addEventListener("input", (event) => {
+    state.filter = event.target.value;
+    renderTree();
+  });
+  $("sp-expand-all").addEventListener("click", () => {
+    const parents = state.nodes.filter((node) => children(node.id).length);
+    const anyOpen = parents.some((node) => state.expanded.has(node.id));
+    state.expanded = new Set(anyOpen ? [] : parents.map((node) => node.id));
+    revealNode(state.selected);
+    saveExpanded();
+    renderTree();
+  });
   $("sp-retry").addEventListener("click", () => {
     $("sp-offline").hidden = true;
     void boot();

@@ -1248,6 +1248,18 @@ impl Store {
             transaction.execute("INSERT INTO schema_migrations(version,name,applied_at) VALUES(31,'space nodes, aliases, path rules and tidy log',?1)", params![Utc::now().to_rfc3339()])?;
             transaction.commit()?;
         }
+        if current < 32 {
+            let transaction = conn.transaction()?;
+            transaction.execute_batch(
+                "CREATE TABLE IF NOT EXISTS space_backfill_state (
+                    workspace_id TEXT PRIMARY KEY REFERENCES workspace_profiles(id) ON DELETE CASCADE,
+                    done_at TEXT NOT NULL,
+                    version INTEGER NOT NULL
+                );",
+            )?;
+            transaction.execute("INSERT INTO schema_migrations(version,name,applied_at) VALUES(32,'space backfill state',?1)", params![Utc::now().to_rfc3339()])?;
+            transaction.commit()?;
+        }
         ensure_foreign_key_integrity(&conn)?;
         Ok(())
     }
@@ -1788,10 +1800,9 @@ impl Store {
     }
 
     fn grow_space(&self, event: &StoredLogEvent) -> Result<()> {
-        let touches_space = ["product", "feature", "module"]
-            .iter()
-            .any(|key| event.metadata.get(*key).is_some_and(|v| v.is_string()));
-        if !touches_space {
+        let (product, feature) =
+            crate::space::identity(&serde_json::Value::Object(event.metadata.clone()));
+        if product.is_none() && feature.is_none() {
             return Ok(());
         }
         if let Some(profile) = self.active_workspace_profile()? {
@@ -2809,10 +2820,10 @@ mod tests {
     #[test]
     fn applies_versioned_schema_migrations_idempotently() {
         let store = temp_store();
-        assert_eq!(store.schema_version().expect("version reads"), 31);
+        assert_eq!(store.schema_version().expect("version reads"), 32);
 
         store.initialize().expect("reinitialization succeeds");
-        assert_eq!(store.schema_version().expect("version remains"), 31);
+        assert_eq!(store.schema_version().expect("version remains"), 32);
     }
 
     #[test]
@@ -2880,7 +2891,7 @@ mod tests {
         let verification = store
             .create_verified_backup(&backup_path)
             .expect("backup succeeds");
-        assert_eq!(verification.schema_version, 31);
+        assert_eq!(verification.schema_version, 32);
         assert_eq!(verification.event_count, 1);
         assert_eq!(verification.integrity_check, "ok");
         assert!(store.create_verified_backup(&backup_path).is_err());

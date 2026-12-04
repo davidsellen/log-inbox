@@ -76,19 +76,45 @@ fn meta_str(meta: &Value, key: &str) -> Option<String> {
     (!n.is_empty()).then_some(n)
 }
 
-fn raw_display(meta: &Value, key: &str) -> Option<String> {
-    let v = meta.get(key)?.as_str()?;
-    let d = v.split_whitespace().collect::<Vec<_>>().join(" ");
-    (!d.is_empty()).then_some(d)
+const MAX_NAME_LEN: usize = 60;
+
+/// A trimmed, whitespace-collapsed string value, or None when empty or too long.
+fn clean_value(v: Option<&Value>) -> Option<String> {
+    let d = v?
+        .as_str()?
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    (!d.is_empty() && d.chars().count() <= MAX_NAME_LEN).then_some(d)
 }
 
-/// `feature`, falling back to the legacy `module` field.
-fn feature_key(meta: &Value) -> &'static str {
-    if meta_str(meta, "feature").is_some() {
-        "feature"
-    } else {
-        "module"
-    }
+/// The product and feature display names an event stands for. Shared by
+/// `ensure_nodes` and `resolve` so the two always agree.
+///
+/// Product: first of `product`, `project`, `repo`. Feature: `feature`, else
+/// `module`, else the first `modules` element that is not just the product,
+/// project or repo name.
+pub fn identity(meta: &Value) -> (Option<String>, Option<String>) {
+    let get = |k: &str| clean_value(meta.get(k));
+    let product = get("product")
+        .or_else(|| get("project"))
+        .or_else(|| get("repo"));
+    let taken: Vec<String> = [product.clone(), get("project"), get("repo")]
+        .into_iter()
+        .flatten()
+        .map(|v| squash(&normalize(&v)))
+        .collect();
+    let usable = |v: &String| !taken.contains(&squash(&normalize(v)));
+    let feature = get("feature")
+        .or_else(|| get("module").filter(usable))
+        .or_else(|| {
+            meta.get("modules")?
+                .as_array()?
+                .iter()
+                .filter_map(|m| clean_value(Some(m)))
+                .find(usable)
+        });
+    (product, feature)
 }
 
 fn norm_path(p: &str) -> String {
@@ -144,7 +170,8 @@ pub fn resolve(event_meta: &Value, snapshot: &Snapshot) -> Resolved {
         }
     };
 
-    if let Some(raw) = meta_str(event_meta, "product") {
+    let (id_product, id_feature) = identity(event_meta);
+    if let Some(raw) = id_product.as_deref().map(normalize) {
         if let Some(n) = snapshot.by_name("product", Some(None), &raw) {
             product_id = Some(n.id);
             bump(Via::Exact, &mut via);
@@ -154,8 +181,7 @@ pub fn resolve(event_meta: &Value, snapshot: &Snapshot) -> Resolved {
         }
     }
 
-    let fkey = feature_key(event_meta);
-    if let Some(raw) = meta_str(event_meta, fkey) {
+    if let Some(raw) = id_feature.as_deref().map(normalize) {
         let scope = product_id.map(Some);
         if let Some(n) = snapshot.by_name("feature", scope, &raw) {
             feature_id = Some(n.id);
@@ -334,8 +360,10 @@ pub fn ensure_nodes(store: &Store, workspace: &str, event_meta: &Value) -> Resul
     let mut created = Vec::new();
     let snap = load_snapshot(&tx, workspace)?;
 
+    let (id_product, id_feature) = identity(event_meta);
     let mut product_id = None;
-    if let Some(raw) = meta_str(event_meta, "product") {
+    if let Some(name) = id_product {
+        let raw = normalize(&name);
         let existing = snap
             .by_name("product", Some(None), &raw)
             .or_else(|| snap.by_alias("product", "product", &raw))
@@ -343,15 +371,14 @@ pub fn ensure_nodes(store: &Store, workspace: &str, event_meta: &Value) -> Resul
         product_id = match existing {
             Some(id) => Some(id),
             None => {
-                let name = raw_display(event_meta, "product").unwrap_or(raw);
                 let id = insert_node(&tx, workspace, None, "product", &name)?;
                 created.push(id);
                 Some(id)
             }
         };
     }
-    let fkey = feature_key(event_meta);
-    if let Some(raw) = meta_str(event_meta, fkey) {
+    if let Some(name) = id_feature {
+        let raw = normalize(&name);
         let existing = snap
             .by_name("feature", Some(product_id), &raw)
             .map(|n| n.id)
@@ -364,7 +391,6 @@ pub fn ensure_nodes(store: &Store, workspace: &str, event_meta: &Value) -> Resul
                     .map(|n| n.id)
             });
         if existing.is_none() {
-            let name = raw_display(event_meta, fkey).unwrap_or(raw);
             created.push(insert_node(&tx, workspace, product_id, "feature", &name)?);
         }
     }
@@ -892,40 +918,61 @@ pub fn list_tidy(
     Ok(out)
 }
 
-/// First-run backfill: when the workspace has no nodes at all, create them
-/// from the events of the last `days` days. Idempotent and safe to repeat.
-pub fn backfill_if_empty(store: &Store, workspace: &str, days: i64) -> Result<usize> {
+/// Bump to make the backfill run once more on existing databases.
+pub const BACKFILL_VERSION: i64 = 2;
+const BACKFILL_PAGE: i64 = 500;
+
+/// One-time (per version) backfill: create nodes from every event of the last
+/// `days` days. Idempotent; a marker row records the version that completed.
+pub fn backfill_if_needed(store: &Store, workspace: &str, days: i64) -> Result<usize> {
+    backfill_versioned(store, workspace, days, BACKFILL_VERSION)
+}
+
+fn backfill_versioned(store: &Store, workspace: &str, days: i64, version: i64) -> Result<usize> {
     let conn = store.connect()?;
-    let existing: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM space_nodes WHERE workspace_id=?1",
-        params![workspace],
-        |r| r.get(0),
-    )?;
-    if existing > 0 {
+    let done: Option<i64> = conn
+        .query_row(
+            "SELECT version FROM space_backfill_state WHERE workspace_id=?1",
+            params![workspace],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if done.is_some_and(|v| v >= version) {
         return Ok(0);
     }
     let since = (Utc::now() - Duration::days(days)).to_rfc3339();
-    let mut stmt = conn.prepare(
-        "SELECT metadata_json FROM log_events WHERE timestamp >= ?1 ORDER BY timestamp ASC",
-    )?;
-    let metas = stmt
-        .query_map(params![since], |r| r.get::<_, String>(0))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    drop(stmt);
-    drop(conn);
     let mut created = 0;
-    for raw in metas {
-        let Ok(meta) = serde_json::from_str::<Value>(&raw) else {
-            continue;
-        };
-        if ["product", "feature", "module"]
-            .iter()
-            .all(|k| meta_str(&meta, k).is_none())
-        {
-            continue;
+    let mut offset = 0i64;
+    loop {
+        let mut stmt = conn.prepare(
+            "SELECT metadata_json FROM log_events WHERE timestamp >= ?1
+             ORDER BY timestamp ASC, id ASC LIMIT ?2 OFFSET ?3",
+        )?;
+        let metas = stmt
+            .query_map(params![since, BACKFILL_PAGE, offset], |r| {
+                r.get::<_, String>(0)
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        drop(stmt);
+        for raw in &metas {
+            let Ok(meta) = serde_json::from_str::<Value>(raw) else {
+                continue;
+            };
+            if identity(&meta) == (None, None) {
+                continue;
+            }
+            created += ensure_nodes(store, workspace, &meta)?.len();
         }
-        created += ensure_nodes(store, workspace, &meta)?.len();
+        if (metas.len() as i64) < BACKFILL_PAGE {
+            break;
+        }
+        offset += BACKFILL_PAGE;
     }
+    conn.execute(
+        "INSERT INTO space_backfill_state(workspace_id, done_at, version) VALUES(?1,?2,?3)
+         ON CONFLICT(workspace_id) DO UPDATE SET done_at=excluded.done_at, version=excluded.version",
+        params![workspace, now(), version],
+    )?;
     Ok(created)
 }
 
@@ -1393,16 +1440,129 @@ mod tests {
             })
             .unwrap();
         assert_eq!(snapshot(&store, &ws).unwrap().nodes.len(), 2);
-        // Not empty: nothing to backfill.
-        assert_eq!(backfill_if_empty(&store, &ws, 90).unwrap(), 0);
         store
             .connect()
             .unwrap()
             .execute("DELETE FROM space_nodes", [])
             .unwrap();
-        assert_eq!(backfill_if_empty(&store, &ws, 90).unwrap(), 2);
-        assert_eq!(backfill_if_empty(&store, &ws, 90).unwrap(), 0);
+        assert_eq!(backfill_if_needed(&store, &ws, 90).unwrap(), 2);
+        assert_eq!(backfill_if_needed(&store, &ws, 90).unwrap(), 0);
         assert_eq!(snapshot(&store, &ws).unwrap().nodes.len(), 2);
+    }
+
+    fn ev(store: &Store, meta: Value) {
+        store
+            .insert_event(crate::models::LogEventInput {
+                source: "codex/test".into(),
+                level: None,
+                timestamp: None,
+                message: "Did a thing".into(),
+                metadata: meta.as_object().cloned(),
+                fingerprint: None,
+            })
+            .unwrap();
+    }
+
+    fn tree(store: &Store, ws: &str) -> Vec<String> {
+        let snap = snapshot(store, ws).unwrap();
+        let mut v: Vec<String> = snap
+            .nodes
+            .iter()
+            .map(|n| match n.parent_id.and_then(|p| snap.node(p)) {
+                Some(p) => format!("{} > {}", p.name, n.name),
+                None => n.name.clone(),
+            })
+            .collect();
+        v.sort();
+        v
+    }
+
+    #[test]
+    fn repo_and_modules_make_product_and_feature() {
+        let (store, ws) = setup();
+        let meta = json!({"repo":"SweetNext","modules":["usermanagement","identity"]});
+        assert_eq!(
+            identity(&meta),
+            (Some("SweetNext".into()), Some("usermanagement".into()))
+        );
+        ensure_nodes(&store, &ws, &meta).unwrap();
+        assert_eq!(
+            tree(&store, &ws),
+            ["SweetNext", "SweetNext > usermanagement"]
+        );
+        let snap = snapshot(&store, &ws).unwrap();
+        let r = resolve(&meta, &snap);
+        assert_eq!(r.product_id, Some(find(&snap, "SweetNext")));
+        assert_eq!(r.feature_id, Some(find(&snap, "usermanagement")));
+    }
+
+    #[test]
+    fn explicit_product_wins_over_repo() {
+        let (store, ws) = setup();
+        ensure_nodes(
+            &store,
+            &ws,
+            &json!({"repo":"SweetOne","product":"Sweet Forms"}),
+        )
+        .unwrap();
+        assert_eq!(tree(&store, &ws), ["Sweet Forms"]);
+    }
+
+    #[test]
+    fn project_is_a_fallback_before_repo() {
+        let (store, ws) = setup();
+        ensure_nodes(
+            &store,
+            &ws,
+            &json!({"repo":"web-app","project":"SweetNext"}),
+        )
+        .unwrap();
+        assert_eq!(tree(&store, &ws), ["SweetNext"]);
+    }
+
+    #[test]
+    fn modules_equal_to_repo_or_too_long_are_skipped() {
+        let meta = json!({"repo":"log-inbox","modules":["Log Inbox","log_inbox","mcp"]});
+        assert_eq!(identity(&meta).1.as_deref(), Some("mcp"));
+        let long = "x".repeat(61);
+        let meta = json!({"repo":"r","modules":[long, "ok"], "product": " P  Q "});
+        assert_eq!(identity(&meta), (Some("P Q".into()), Some("ok".into())));
+    }
+
+    #[test]
+    fn backfill_pages_past_500_events() {
+        let (store, ws) = setup();
+        for i in 0..620 {
+            ev(&store, json!({"repo": format!("repo{i}")}));
+        }
+        store
+            .connect()
+            .unwrap()
+            .execute("DELETE FROM space_nodes", [])
+            .unwrap();
+        assert_eq!(backfill_if_needed(&store, &ws, 90).unwrap(), 620);
+        assert_eq!(snapshot(&store, &ws).unwrap().nodes.len(), 620);
+    }
+
+    #[test]
+    fn backfill_reruns_once_per_version() {
+        let (store, ws) = setup();
+        ev(&store, json!({"repo":"SweetNext"}));
+        let wipe = || {
+            store
+                .connect()
+                .unwrap()
+                .execute("DELETE FROM space_nodes", [])
+                .unwrap();
+        };
+        wipe();
+        assert_eq!(backfill_versioned(&store, &ws, 90, 1).unwrap(), 1);
+        wipe();
+        assert_eq!(backfill_versioned(&store, &ws, 90, 1).unwrap(), 0);
+        assert_eq!(backfill_versioned(&store, &ws, 90, 2).unwrap(), 1);
+        wipe();
+        assert_eq!(backfill_versioned(&store, &ws, 90, 2).unwrap(), 0);
+        assert!(snapshot(&store, &ws).unwrap().nodes.is_empty());
     }
 
     #[test]

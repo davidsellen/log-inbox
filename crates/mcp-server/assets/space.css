@@ -287,3 +287,59 @@
   font-weight: 600;
   padding: 0.4rem 0.7rem;
 }
+
+.sp-tools {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  padding: 4px 4px 8px;
+}
+.sp-filter {
+  flex: 1;
+  min-width: 0;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  padding: 9px;
+  min-height: 44px;
+  font: inherit;
+  background: #fff;
+}
+.sp-tools button {
+  flex: none;
+}
+.sp-chevron {
+  width: 44px;
+  padding: 0;
+  flex: none;
+  border-color: transparent;
+  background: transparent;
+  color: var(--muted);
+}
+.sp-chevron:hover:not(:disabled) {
+  background: var(--sp-hover);
+}
+.sp-chevron-gap {
+  width: 44px;
+  flex: none;
+}
+.sp-meta {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  flex: none;
+}
+.sp-count {
+  font-size: 12px;
+  font-weight: 400;
+  color: var(--muted);
+  white-space: nowrap;
+}
+.sp-empty {
+  padding: 8px;
+  margin: 0;
+}
+.sp-select:focus-visible,
+.sp-chevron:focus-visible {
+  outline: 2px solid var(--green);
+  outline-offset: 1px;
+}

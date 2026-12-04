@@ -15,6 +15,7 @@
           <a class="header-link" href="/">Daily</a>
           <a class="header-link" href="/time-report">Time report</a>
           <a class="header-link" href="/space" aria-current="page">Space</a>
+          <a class="header-link" href="/?view=settings">Settings</a>
         </nav>
       </div>
     </header>
@@ -48,6 +49,19 @@
       <div id="sp-layout" class="sp-layout" hidden>
         <div class="card sp-tree">
           <h2 class="sp-h">Products</h2>
+          <div class="sp-tools">
+            <input
+              id="sp-filter"
+              type="search"
+              class="sp-filter"
+              placeholder="Filter"
+              aria-label="Filter"
+              autocomplete="off"
+            />
+            <button id="sp-expand-all" type="button" class="link-button">
+              Collapse all
+            </button>
+          </div>
           <div id="sp-tree"></div>
           <p class="subtle sp-legend">
             <span class="sp-dot" aria-hidden="true"></span>New in the last 7
