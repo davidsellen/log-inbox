@@ -4,7 +4,6 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>Log Inbox · Space</title>
-    <link rel="stylesheet" href="/assets/daily.css" />
     <link rel="stylesheet" href="/assets/space.css" />
   </head>
   <body>
@@ -19,15 +18,7 @@
         </nav>
       </div>
     </header>
-    <main class="shell sp-shell">
-      <div>
-        <h1>Space</h1>
-        <p class="subtle sp-intro">
-          Everything agents have reported, grown from what they send. Hours come
-          from event timestamps. Tidy names here; your activity is never
-          changed, and every tidy-up can be undone.
-        </p>
-      </div>
+    <div class="notices">
       <div id="sp-signin" class="notice" hidden>
         You're signed out. <a href="/">Sign in on Daily</a>, then come back to
         this page.
@@ -37,50 +28,65 @@
         <button id="sp-retry" type="button">Try again</button>
       </div>
       <div id="sp-locked" class="notice" hidden>
-        Tidying is locked. <a href="/">Unlock changes on Daily</a>, then reload
+        Changes are locked. <a href="/">Unlock changes on Daily</a>, then reload
         this page.
       </div>
-      <div id="sp-undo" class="notice info sp-undo" role="status" hidden>
-        <p id="sp-undo-text"></p>
-        <button id="sp-undo-button" type="button">Undo</button>
-      </div>
       <p id="sp-error" class="sp-error" role="alert" hidden></p>
-      <div id="sp-status" role="status" class="subtle"></div>
-      <div id="sp-layout" class="sp-layout" hidden>
-        <div class="card sp-tree">
-          <h2 class="sp-h">Products</h2>
-          <div class="sp-tools">
-            <input
-              id="sp-filter"
-              type="search"
-              class="sp-filter"
-              placeholder="Filter"
-              aria-label="Filter"
-              autocomplete="off"
-            />
-            <button id="sp-expand-all" type="button" class="link-button">
-              Collapse all
-            </button>
+    </div>
+    <div id="frame">
+      <div id="sp-status" class="sp-status" role="status">Loading…</div>
+      <div class="layout" id="layout" hidden>
+        <aside class="tree" id="treeCol" aria-label="Space navigation">
+          <div class="thead">
+            <div class="sw">
+              <input
+                id="q"
+                type="search"
+                placeholder="Filter"
+                aria-label="Filter notes and agent modules"
+                autocomplete="off"
+              /><kbd>/</kbd>
+            </div>
+            <a href="#" id="tidyLink" hidden></a>
           </div>
-          <div id="sp-tree"></div>
-          <p class="subtle sp-legend">
-            <span class="sp-dot" aria-hidden="true"></span>New in the last 7
-            days
-          </p>
           <button
-            id="sp-tidy-toggle"
-            type="button"
-            class="link-button"
-            aria-expanded="false"
-            aria-controls="sp-tidy"
+            class="newpg"
+            data-act="newhere"
+            title="Create a page inside the selected item"
           >
-            Recent tidy-ups
+            + New page
           </button>
-          <ul id="sp-tidy" class="sp-tidy" hidden></ul>
-        </div>
-        <div id="sp-node" class="card sp-node"></div>
+          <ul id="tree" role="tree" aria-label="Space"></ul>
+          <div id="treefoot"></div>
+        </aside>
+        <div
+          class="rz"
+          id="rz"
+          role="separator"
+          aria-orientation="vertical"
+          aria-label="Resize tree"
+          aria-valuemin="220"
+          aria-valuemax="480"
+          tabindex="0"
+        ></div>
+        <div class="scrim" id="scrim"></div>
+        <main class="content" id="content"></main>
       </div>
-    </main>
+      <div id="menu" role="menu" hidden></div>
+      <div id="dlg" hidden>
+        <div class="box" role="dialog" aria-modal="true" aria-labelledby="dt">
+          <h2 id="dt"></h2>
+          <p id="dh"></p>
+          <input
+            id="dq"
+            placeholder="Search"
+            aria-label="Search destinations"
+          />
+          <ul id="dl"></ul>
+        </div>
+      </div>
+      <div id="toast" role="status" hidden></div>
+    </div>
     <script type="module" src="/assets/space.js"></script>
   </body>
 </html>

@@ -1321,6 +1321,44 @@ impl Store {
             conn.pragma_update(None, "foreign_keys", "ON")?;
             result?;
         }
+        if current < 34 {
+            let transaction = conn.transaction()?;
+            transaction.execute_batch(
+                "ALTER TABLE space_nodes ADD COLUMN origin TEXT NOT NULL DEFAULT 'agent'
+                    CHECK(origin IN ('agent','written','imported'));
+                ALTER TABLE space_nodes ADD COLUMN body_updated_at TEXT;
+                UPDATE space_nodes SET origin='imported'
+                    WHERE source_note_path IS NOT NULL OR kind='group';
+                UPDATE space_nodes SET origin='written'
+                    WHERE origin='agent' AND id IN (
+                        SELECT node_id FROM space_tidy_log
+                        WHERE action IN ('rename','move') AND undone_at IS NULL AND node_id IS NOT NULL);
+                CREATE TABLE IF NOT EXISTS space_node_revisions (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    node_id INTEGER NOT NULL REFERENCES space_nodes(id),
+                    body_md TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    reason TEXT NOT NULL DEFAULT 'edit'
+                );
+                CREATE INDEX IF NOT EXISTS idx_space_node_revisions_node
+                    ON space_node_revisions(node_id, id);
+                CREATE TABLE space_tidy_log_new (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    workspace_id TEXT NOT NULL REFERENCES workspace_profiles(id) ON DELETE CASCADE,
+                    action TEXT NOT NULL CHECK(action IN ('rename','merge','move','learn_path','import','create','convert')),
+                    node_id INTEGER,
+                    payload_json TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    undone_at TEXT
+                );
+                INSERT INTO space_tidy_log_new(id,workspace_id,action,node_id,payload_json,created_at,undone_at)
+                    SELECT id,workspace_id,action,node_id,payload_json,created_at,undone_at FROM space_tidy_log;
+                DROP TABLE space_tidy_log;
+                ALTER TABLE space_tidy_log_new RENAME TO space_tidy_log;",
+            )?;
+            transaction.execute("INSERT INTO schema_migrations(version,name,applied_at) VALUES(34,'space origin, revisions and page actions',?1)", params![Utc::now().to_rfc3339()])?;
+            transaction.commit()?;
+        }
         ensure_foreign_key_integrity(&conn)?;
         Ok(())
     }
@@ -2881,10 +2919,10 @@ mod tests {
     #[test]
     fn applies_versioned_schema_migrations_idempotently() {
         let store = temp_store();
-        assert_eq!(store.schema_version().expect("version reads"), 33);
+        assert_eq!(store.schema_version().expect("version reads"), 34);
 
         store.initialize().expect("reinitialization succeeds");
-        assert_eq!(store.schema_version().expect("version remains"), 33);
+        assert_eq!(store.schema_version().expect("version remains"), 34);
     }
 
     #[test]
@@ -2952,7 +2990,7 @@ mod tests {
         let verification = store
             .create_verified_backup(&backup_path)
             .expect("backup succeeds");
-        assert_eq!(verification.schema_version, 33);
+        assert_eq!(verification.schema_version, 34);
         assert_eq!(verification.event_count, 1);
         assert_eq!(verification.integrity_check, "ok");
         assert!(store.create_verified_backup(&backup_path).is_err());

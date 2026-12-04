@@ -30,6 +30,16 @@ pub struct Node {
     pub name_norm: String,
     pub created_at: String,
     pub is_new: bool,
+    /// `agent`, `written` or `imported`.
+    pub origin: String,
+    pub has_body: bool,
+}
+
+impl Node {
+    /// Written by the owner or brought in from notes (not just grown from events).
+    pub fn is_curated(&self) -> bool {
+        self.origin != "agent"
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -309,7 +319,9 @@ pub fn snapshot(store: &Store, workspace: &str) -> Result<Snapshot> {
 
 fn load_snapshot(conn: &Connection, workspace: &str) -> Result<Snapshot> {
     let mut nodes_stmt = conn.prepare(
-        "SELECT id,parent_id,kind,name,name_norm,created_at FROM space_nodes
+        "SELECT id,parent_id,kind,name,name_norm,created_at,origin,
+                COALESCE(LENGTH(TRIM(body_md)),0)>0
+         FROM space_nodes
          WHERE workspace_id=?1 AND archived_at IS NULL ORDER BY id",
     )?;
     let nodes = nodes_stmt
@@ -322,6 +334,8 @@ fn load_snapshot(conn: &Connection, workspace: &str) -> Result<Snapshot> {
                 name: r.get(3)?,
                 name_norm: r.get(4)?,
                 is_new: is_new(&created_at),
+                origin: r.get(6)?,
+                has_body: r.get(7)?,
                 created_at,
             })
         })?
@@ -429,7 +443,8 @@ pub fn ensure_nodes(store: &Store, workspace: &str, event_meta: &Value) -> Resul
                     .iter()
                     .filter(|a| a.raw_field == "feature" && a.raw_value_norm == raw)
                     .filter_map(|a| snap.node(a.node_id))
-                    .find(|n| n.kind == "feature" && in_scope(n))
+                    // A folded feature leaves its alias on the parent (any kind).
+                    .find(|n| n.kind != "group" && in_scope(n))
                     .map(|n| n.id)
             });
         if existing.is_none() {
@@ -536,7 +551,22 @@ pub fn rename(store: &Store, workspace: &str, node_id: i64, new_name: &str) -> R
         "UPDATE space_nodes SET name=?1,name_norm=?2 WHERE id=?3",
         params![display, normalize(&display), node_id],
     )?;
-    let alias_id = if normalize(&old) == normalize(&display) {
+    let old_origin: String = tx.query_row(
+        "SELECT origin FROM space_nodes WHERE id=?1",
+        params![node_id],
+        |r| r.get(0),
+    )?;
+    tx.execute(
+        "UPDATE space_nodes SET origin='written' WHERE id=?1 AND origin='agent'",
+        params![node_id],
+    )?;
+    // A page still called "Untitled" was never known by that name.
+    let placeholder = {
+        let n = normalize(&old);
+        let rest = n.strip_prefix("untitled").map(str::trim);
+        rest.is_some_and(|r| r.is_empty() || r.chars().all(|c| c.is_ascii_digit()))
+    };
+    let alias_id = if placeholder || normalize(&old) == normalize(&display) {
         None
     } else {
         tx.execute(
@@ -551,7 +581,7 @@ pub fn rename(store: &Store, workspace: &str, node_id: i64, new_name: &str) -> R
         workspace,
         "rename",
         Some(node_id),
-        &json!({"old_name": old, "new_name": display, "alias_id": alias_id}),
+        &json!({"old_name": old, "new_name": display, "alias_id": alias_id, "old_origin": old_origin}),
     )?;
     tx.commit()?;
     Ok(id)
@@ -578,11 +608,17 @@ fn node_ids(conn: &Connection, sql: &str, id: i64) -> Result<Vec<i64>> {
 /// Merge `source` into `target` inside an open transaction. Same-named
 /// children are merged into the target's child, recursively. Returns the
 /// payload needed to undo it, nested merges included.
-fn merge_in_tx(conn: &Connection, workspace: &str, source: i64, target: i64) -> Result<Value> {
+fn merge_in_tx(
+    conn: &Connection,
+    workspace: &str,
+    source: i64,
+    target: i64,
+    same_kind: bool,
+) -> Result<Value> {
     let (src_name, src_parent, src_kind) = node_row(conn, workspace, source)?;
     let (_, _, tgt_kind) = node_row(conn, workspace, target)?;
     anyhow::ensure!(
-        src_kind == tgt_kind,
+        !same_kind || src_kind == tgt_kind,
         "can only merge nodes of the same kind"
     );
 
@@ -590,7 +626,7 @@ fn merge_in_tx(conn: &Connection, workspace: &str, source: i64, target: i64) -> 
     let mut nested = Vec::new();
     for (child, norm) in live_children(conn, source)? {
         if let Some((twin, _)) = target_children.iter().find(|(_, n)| *n == norm) {
-            nested.push(merge_in_tx(conn, workspace, child, *twin)?);
+            nested.push(merge_in_tx(conn, workspace, child, *twin, true)?);
         }
     }
     let children = node_ids(
@@ -645,13 +681,47 @@ pub fn merge(store: &Store, workspace: &str, source: i64, target: i64) -> Result
     anyhow::ensure!(source != target, "cannot merge a node into itself");
     let mut conn = store.connect()?;
     let tx = conn.transaction()?;
-    let payload = merge_in_tx(&tx, workspace, source, target)?;
+    let payload = merge_in_tx(&tx, workspace, source, target, true)?;
     let id = log_tidy(&tx, workspace, "merge", Some(source), &payload)?;
     tx.commit()?;
     Ok(id)
 }
 
-/// Move a node under a new parent (or to the top level with `None`).
+/// True when `ancestor` is `id` or sits above it.
+fn is_ancestor(conn: &Connection, workspace: &str, ancestor: i64, id: i64) -> Result<bool> {
+    let mut cur = Some(id);
+    for _ in 0..256 {
+        match cur {
+            Some(c) if c == ancestor => return Ok(true),
+            Some(c) => cur = node_row(conn, workspace, c)?.1,
+            None => return Ok(false),
+        }
+    }
+    Ok(true)
+}
+
+/// Fold a node into its parent: the parent keeps the node's history, hours,
+/// children and name (as an alias). Undone like a merge.
+pub fn fold(store: &Store, workspace: &str, node_id: i64) -> Result<i64> {
+    let mut conn = store.connect()?;
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let (_, parent, kind) = node_row(&tx, workspace, node_id)?;
+    let Some(parent) = parent else {
+        return conflict("This page has nothing above it to fold into.");
+    };
+    let (_, _, parent_kind) = node_row(&tx, workspace, parent)?;
+    if kind == "product" || kind == "group" || parent_kind == "group" {
+        return conflict("This page cannot be folded into the item above it.");
+    }
+    let mut payload = merge_in_tx(&tx, workspace, node_id, parent, false)?;
+    payload["fold"] = json!(true);
+    let id = log_tidy(&tx, workspace, "merge", Some(node_id), &payload)?;
+    tx.commit()?;
+    Ok(id)
+}
+
+/// Move a node under a new parent at any depth (or to the top level with
+/// `None`). A node that grew from agent activity becomes a written page.
 pub fn move_node(
     store: &Store,
     workspace: &str,
@@ -659,19 +729,24 @@ pub fn move_node(
     new_parent: Option<i64>,
 ) -> Result<i64> {
     let mut conn = store.connect()?;
-    let tx = conn.transaction()?;
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let (name, old_parent, kind) = node_row(&tx, workspace, node_id)?;
+    anyhow::ensure!(kind != "group", "groups stay where they are");
     if let Some(p) = new_parent {
-        anyhow::ensure!(p != node_id, "cannot move a node under itself");
-        let (_, _, pkind) = node_row(&tx, workspace, p)?;
-        anyhow::ensure!(
-            pkind == "product" && kind == "feature",
-            "only features can be moved, and only under a product"
-        );
+        node_row(&tx, workspace, p)?;
+        if is_ancestor(&tx, workspace, node_id, p)? {
+            return conflict("A page cannot be moved inside itself.");
+        }
     }
     ensure_name_free(&tx, workspace, new_parent, &name, node_id)?;
+    let old_origin: String = tx.query_row(
+        "SELECT origin FROM space_nodes WHERE id=?1",
+        params![node_id],
+        |r| r.get(0),
+    )?;
     tx.execute(
-        "UPDATE space_nodes SET parent_id=?1 WHERE id=?2",
+        "UPDATE space_nodes SET parent_id=?1,origin=CASE WHEN origin='agent' THEN 'written' ELSE origin END
+         WHERE id=?2",
         params![new_parent, node_id],
     )?;
     let id = log_tidy(
@@ -679,10 +754,70 @@ pub fn move_node(
         workspace,
         "move",
         Some(node_id),
-        &json!({"old_parent_id": old_parent, "new_parent_id": new_parent}),
+        &json!({"old_parent_id": old_parent, "new_parent_id": new_parent, "old_origin": old_origin}),
     )?;
     tx.commit()?;
     Ok(id)
+}
+
+const MAX_PAGE_NAME_LEN: usize = 60;
+
+/// Create an empty written page named `name` ("Untitled" when blank) under
+/// `parent`. A taken name gets " 2", " 3", ... Returns `(node id, name, tidy id)`.
+pub fn create_note(
+    store: &Store,
+    workspace: &str,
+    parent: Option<i64>,
+    name: &str,
+) -> Result<(i64, String, i64)> {
+    let mut conn = store.connect()?;
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    if let Some(p) = parent {
+        node_row(&tx, workspace, p)?;
+    }
+    let base: String = name
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(MAX_PAGE_NAME_LEN)
+        .collect();
+    let base = if base.is_empty() {
+        "Untitled".to_owned()
+    } else {
+        base
+    };
+    let mut candidate = base.clone();
+    let mut n = 1;
+    loop {
+        let taken: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM space_nodes
+               WHERE workspace_id=?1 AND COALESCE(parent_id,0)=COALESCE(?2,0)
+                 AND name_norm=?3 AND archived_at IS NULL)",
+            params![workspace, parent, normalize(&candidate)],
+            |r| r.get(0),
+        )?;
+        if !taken {
+            break;
+        }
+        n += 1;
+        candidate = format!("{base} {n}");
+    }
+    tx.execute(
+        "INSERT INTO space_nodes(workspace_id,parent_id,kind,name,name_norm,created_at,origin)
+         VALUES(?1,?2,'feature',?3,?4,?5,'written')",
+        params![workspace, parent, candidate, normalize(&candidate), now()],
+    )?;
+    let id = tx.last_insert_rowid();
+    let tidy = log_tidy(
+        &tx,
+        workspace,
+        "create",
+        Some(id),
+        &json!({"created_ids": [id], "parent_id": parent}),
+    )?;
+    tx.commit()?;
+    Ok((id, candidate, tidy))
 }
 
 /// Learn that changes under `path_prefix` in `repo` belong to `node_id`.
@@ -829,6 +964,12 @@ pub fn undo(store: &Store, tidy_id: i64) -> Result<()> {
                 "UPDATE space_nodes SET name=?1,name_norm=?2 WHERE id=?3",
                 params![old, normalize(old), id],
             )?;
+            if let Some(origin) = p["old_origin"].as_str() {
+                tx.execute(
+                    "UPDATE space_nodes SET origin=?1 WHERE id=?2",
+                    params![origin, id],
+                )?;
+            }
             if let Some(alias) = p["alias_id"].as_i64() {
                 tx.execute(
                     "UPDATE space_aliases SET removed_at=?1 WHERE id=?2",
@@ -846,6 +987,29 @@ pub fn undo(store: &Store, tidy_id: i64) -> Result<()> {
             tx.execute(
                 "UPDATE space_nodes SET parent_id=?1 WHERE id=?2",
                 params![old_parent, id],
+            )?;
+            if let Some(origin) = p["old_origin"].as_str() {
+                tx.execute(
+                    "UPDATE space_nodes SET origin=?1 WHERE id=?2",
+                    params![origin, id],
+                )?;
+            }
+        }
+        "create" => {
+            let id = node_id.context("node_id")?;
+            if !live_children(&tx, id)?.is_empty() {
+                return conflict("Move the pages inside it out first.");
+            }
+            tx.execute(
+                "UPDATE space_nodes SET archived_at=?1 WHERE id=?2",
+                params![ts, id],
+            )?;
+        }
+        "convert" => {
+            let id = node_id.context("node_id")?;
+            tx.execute(
+                "UPDATE space_nodes SET origin=?1 WHERE id=?2",
+                params![p["old_origin"].as_str().unwrap_or("agent"), id],
             )?;
         }
         "learn_path" => {
@@ -932,6 +1096,10 @@ pub fn list_tidy(
                 p["old_name"].as_str().unwrap_or_default(),
                 p["new_name"].as_str().unwrap_or_default()
             ),
+            "merge" if p["fold"].as_bool() == Some(true) => format!(
+                "Folded \"{name}\" into {}",
+                any_node_name(&conn, p["target_id"].as_i64())
+            ),
             "merge" => format!(
                 "Merged \"{name}\" into {}",
                 any_node_name(&conn, p["target_id"].as_i64())
@@ -942,6 +1110,8 @@ pub fn list_tidy(
                 }
                 None => format!("Moved {name} to the top level"),
             },
+            "create" => format!("Created page {name}"),
+            "convert" => format!("{name} became a written page"),
             "import" => format!(
                 "Imported {} notes from your notes folder",
                 p["notes"].as_u64().unwrap_or(0)
@@ -1085,6 +1255,8 @@ pub fn variant_hints(snapshot: &Snapshot) -> Vec<(i64, i64)> {
 pub struct NodeStats {
     pub last_activity: Option<DateTime<Utc>>,
     pub outcomes: Vec<(DateTime<Utc>, String)>,
+    /// Outcomes with the repo that reported them.
+    pub recent: Vec<(DateTime<Utc>, String, Option<String>)>,
     pub repos: std::collections::BTreeSet<String>,
     pub spans: Vec<crate::time_report::Span>,
     pub day_spans: std::collections::BTreeMap<chrono::NaiveDate, Vec<crate::time_report::Span>>,
@@ -1096,9 +1268,11 @@ pub struct Activity {
 }
 
 /// Days of events read to find last activity, outcomes and repos.
-pub const ACTIVITY_DAYS: i64 = 30;
+pub const ACTIVITY_DAYS: i64 = 90;
 /// Days that count towards "this week" minutes and the recent-days list.
 pub const WEEK_DAYS: i64 = 7;
+/// Entries in a page's Recent work list.
+pub const RECENT_LIMIT: usize = 5;
 
 /// Resolve recent events against the snapshot. Minutes use the time report's
 /// rule: gaps up to its idle limit between consecutive events of a session,
@@ -1149,6 +1323,9 @@ pub fn activity(
                     &text(e, "outcome").unwrap_or_else(|| e.message.clone()),
                 );
                 if !sentence.is_empty() {
+                    stats
+                        .recent
+                        .push((e.timestamp, sentence.clone(), text(e, "repo")));
                     stats.outcomes.push((e.timestamp, sentence));
                 }
             }
@@ -1190,6 +1367,8 @@ pub struct Rollup {
     pub minutes: i64,
     pub last_activity: Option<DateTime<Utc>>,
     pub outcomes: Vec<String>,
+    /// The latest few outcomes with their time and repo, newest first.
+    pub recent: Vec<(DateTime<Utc>, String, String)>,
     pub repos: Vec<String>,
     pub days: Vec<(chrono::NaiveDate, i64)>,
 }
@@ -1200,6 +1379,7 @@ impl Activity {
         let mut spans = Vec::new();
         let mut day_spans: std::collections::BTreeMap<_, Vec<_>> = Default::default();
         let mut outcomes: Vec<(DateTime<Utc>, String)> = Vec::new();
+        let mut recent: Vec<(DateTime<Utc>, String, Option<String>)> = Vec::new();
         let mut repos = std::collections::BTreeSet::new();
         let mut last = None;
         for id in ids {
@@ -1211,11 +1391,20 @@ impl Activity {
                 day_spans.entry(*d).or_default().extend(v.iter().copied());
             }
             outcomes.extend(s.outcomes.iter().cloned());
+            recent.extend(s.recent.iter().cloned());
             repos.extend(s.repos.iter().cloned());
             last = last.max(s.last_activity);
         }
         outcomes.sort_by_key(|a| std::cmp::Reverse(a.0));
         let mut seen = std::collections::BTreeSet::new();
+        recent.sort_by_key(|a| std::cmp::Reverse(a.0));
+        let mut seen_recent = std::collections::BTreeSet::new();
+        let recent = recent
+            .into_iter()
+            .filter(|(_, t, _)| seen_recent.insert(t.to_lowercase()))
+            .take(RECENT_LIMIT)
+            .map(|(d, t, r)| (d, t, r.unwrap_or_default()))
+            .collect();
         let outcomes = outcomes
             .into_iter()
             .filter(|(_, t)| seen.insert(t.to_lowercase()))
@@ -1232,6 +1421,7 @@ impl Activity {
             minutes: crate::time_report::merge_minutes(spans),
             last_activity: last,
             outcomes,
+            recent,
             repos: repos.into_iter().collect(),
             days,
         }
@@ -1255,6 +1445,386 @@ pub fn subtree(snapshot: &Snapshot, id: i64) -> Vec<i64> {
         );
     }
     ids
+}
+
+// ---------------------------------------------------------------------------
+// Page bodies, history, tidy suggestions and links
+// ---------------------------------------------------------------------------
+
+/// Largest body the owner can save for one page.
+pub const BODY_CAP: usize = 200 * 1024;
+/// Saves closer together than this share one history entry.
+pub const REVISION_COALESCE_SECS: i64 = 120;
+/// Entries a page keeps in its history.
+pub const REVISION_KEEP: i64 = 30;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BodySaved {
+    pub updated_at: String,
+    pub changed: bool,
+    /// The page grew from agents and is now written.
+    pub converted: bool,
+    pub tidy_id: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Revision {
+    pub id: i64,
+    pub created_at: String,
+    pub reason: String,
+    pub chars: usize,
+    pub preview: String,
+}
+
+/// The stamp a client sends back as `base_updated_at`.
+pub fn body_stamp(conn: &Connection, id: i64) -> Result<String> {
+    Ok(conn.query_row(
+        "SELECT COALESCE(body_updated_at,created_at) FROM space_nodes WHERE id=?1",
+        params![id],
+        |r| r.get(0),
+    )?)
+}
+
+pub fn node_stamp(store: &Store, workspace: &str, id: i64) -> Result<String> {
+    let conn = store.connect()?;
+    node_row(&conn, workspace, id)?;
+    body_stamp(&conn, id)
+}
+
+fn convert_if_agent(
+    conn: &Connection,
+    workspace: &str,
+    id: i64,
+    body: &str,
+) -> Result<Option<i64>> {
+    if body.trim().is_empty() {
+        return Ok(None);
+    }
+    let origin: String = conn.query_row(
+        "SELECT origin FROM space_nodes WHERE id=?1",
+        params![id],
+        |r| r.get(0),
+    )?;
+    if origin != "agent" {
+        return Ok(None);
+    }
+    conn.execute(
+        "UPDATE space_nodes SET origin='written' WHERE id=?1",
+        params![id],
+    )?;
+    Ok(Some(log_tidy(
+        conn,
+        workspace,
+        "convert",
+        Some(id),
+        &json!({"old_origin": "agent"}),
+    )?))
+}
+
+fn add_revision(conn: &Connection, node: i64, body: &str, reason: &str) -> Result<()> {
+    conn.execute(
+        "INSERT INTO space_node_revisions(node_id,body_md,created_at,reason) VALUES(?1,?2,?3,?4)",
+        params![node, body, now(), reason],
+    )?;
+    conn.execute(
+        "DELETE FROM space_node_revisions WHERE node_id=?1 AND id NOT IN
+           (SELECT id FROM space_node_revisions WHERE node_id=?1 ORDER BY id DESC LIMIT ?2)",
+        params![node, REVISION_KEEP],
+    )?;
+    Ok(())
+}
+
+/// Save a page body. Fails with a conflict when `base_updated_at` is not the
+/// current stamp (the page changed elsewhere). The body being replaced goes
+/// to history, except when the latest history entry is under two minutes old,
+/// so autosave does not flood it. A non-empty body turns an agent page into a
+/// written one.
+pub fn save_body(
+    store: &Store,
+    workspace: &str,
+    id: i64,
+    body: &str,
+    base_updated_at: &str,
+) -> Result<BodySaved> {
+    anyhow::ensure!(
+        body.len() <= BODY_CAP,
+        "That page is too long. The limit is 200 KB."
+    );
+    let mut conn = store.connect()?;
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let (_, _, kind) = node_row(&tx, workspace, id)?;
+    anyhow::ensure!(kind != "group", "A group has no page to write.");
+    let current_stamp = body_stamp(&tx, id)?;
+    if current_stamp != base_updated_at {
+        return conflict("This page changed somewhere else. Reload to see it.");
+    }
+    let previous: String = tx.query_row(
+        "SELECT COALESCE(body_md,'') FROM space_nodes WHERE id=?1",
+        params![id],
+        |r| r.get(0),
+    )?;
+    if previous == body {
+        return Ok(BodySaved {
+            updated_at: current_stamp,
+            changed: false,
+            converted: false,
+            tidy_id: None,
+        });
+    }
+    if !previous.trim().is_empty() {
+        let latest: Option<String> = tx
+            .query_row(
+                "SELECT created_at FROM space_node_revisions WHERE node_id=?1 ORDER BY id DESC LIMIT 1",
+                params![id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let recent = latest
+            .and_then(|t| DateTime::parse_from_rfc3339(&t).ok())
+            .is_some_and(|t| {
+                Utc::now() - t.with_timezone(&Utc) < Duration::seconds(REVISION_COALESCE_SECS)
+            });
+        if !recent {
+            add_revision(&tx, id, &previous, "edit")?;
+        }
+    }
+    let stamp = now();
+    tx.execute(
+        "UPDATE space_nodes SET body_md=?1,body_updated_at=?2 WHERE id=?3",
+        params![body, stamp, id],
+    )?;
+    let tidy_id = convert_if_agent(&tx, workspace, id, body)?;
+    tx.commit()?;
+    Ok(BodySaved {
+        updated_at: stamp,
+        changed: true,
+        converted: tidy_id.is_some(),
+        tidy_id,
+    })
+}
+
+/// The latest `limit` history entries of a page, newest first.
+pub fn history(store: &Store, workspace: &str, id: i64, limit: usize) -> Result<Vec<Revision>> {
+    let conn = store.connect()?;
+    node_row(&conn, workspace, id)?;
+    let mut stmt = conn.prepare(
+        "SELECT id,created_at,reason,body_md FROM space_node_revisions
+         WHERE node_id=?1 ORDER BY id DESC LIMIT ?2",
+    )?;
+    let rows = stmt
+        .query_map(params![id, limit as i64], |r| {
+            let body: String = r.get(3)?;
+            Ok(Revision {
+                id: r.get(0)?,
+                created_at: r.get(1)?,
+                reason: r.get(2)?,
+                chars: body.chars().count(),
+                preview: body
+                    .lines()
+                    .find(|l| !l.trim().is_empty())
+                    .unwrap_or_default()
+                    .chars()
+                    .take(70)
+                    .collect(),
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
+/// Put an earlier version back. The body it replaces is kept in history first.
+/// Returns the restored body with the save result.
+pub fn restore_revision(
+    store: &Store,
+    workspace: &str,
+    id: i64,
+    revision: i64,
+) -> Result<(String, BodySaved)> {
+    let mut conn = store.connect()?;
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    node_row(&tx, workspace, id)?;
+    let restored: String = tx
+        .query_row(
+            "SELECT body_md FROM space_node_revisions WHERE id=?1 AND node_id=?2",
+            params![revision, id],
+            |r| r.get(0),
+        )
+        .optional()?
+        .context("that earlier version was not found")?;
+    let current: String = tx.query_row(
+        "SELECT COALESCE(body_md,'') FROM space_nodes WHERE id=?1",
+        params![id],
+        |r| r.get(0),
+    )?;
+    if !current.trim().is_empty() && current != restored {
+        add_revision(&tx, id, &current, "before restore")?;
+    }
+    let stamp = now();
+    tx.execute(
+        "UPDATE space_nodes SET body_md=?1,body_updated_at=?2 WHERE id=?3",
+        params![restored, stamp, id],
+    )?;
+    let tidy_id = convert_if_agent(&tx, workspace, id, &restored)?;
+    tx.commit()?;
+    Ok((
+        restored,
+        BodySaved {
+            updated_at: stamp,
+            changed: true,
+            converted: tidy_id.is_some(),
+            tidy_id,
+        },
+    ))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Suggestion {
+    /// `merge` or `move`.
+    pub kind: &'static str,
+    pub src: i64,
+    pub dst: i64,
+}
+
+/// The "to tidy" list: the variant hints as merges, plus agent pages whose
+/// name matches a curated page elsewhere. The same name merges into it; a
+/// longer name that starts with it belongs under it. Dismissed pairs and
+/// pairs that would make no sense (a page and its own parent) are left out.
+pub fn suggestions(snapshot: &Snapshot) -> Vec<Suggestion> {
+    let mut out: Vec<Suggestion> = variant_hints(snapshot)
+        .into_iter()
+        .map(|(src, dst)| Suggestion {
+            kind: "merge",
+            src,
+            dst,
+        })
+        .collect();
+    for agent in snapshot
+        .nodes
+        .iter()
+        .filter(|n| n.origin == "agent" && n.kind == "feature" && n.parent_id.is_some())
+    {
+        if out.iter().any(|s| s.src == agent.id) {
+            continue;
+        }
+        let sq = squash(&agent.name_norm);
+        let mut best: Option<(u8, usize, &Node)> = None;
+        for cur in snapshot.nodes.iter().filter(|n| {
+            n.is_curated()
+                && n.kind != "group"
+                && n.id != agent.id
+                && !snapshot
+                    .dismissed
+                    .contains(&(agent.id.min(n.id), agent.id.max(n.id)))
+        }) {
+            let cs = squash(&cur.name_norm);
+            if cs.is_empty() || snapshot.descends(cur.id, agent.id) {
+                continue;
+            }
+            let rank = if cs == sq && cur.kind == agent.kind && cur.parent_id != agent.parent_id {
+                2
+            } else if cs.chars().count() >= 4
+                && sq.len() > cs.len()
+                && sq.starts_with(&cs)
+                && agent.parent_id != Some(cur.id)
+            {
+                1
+            } else {
+                continue;
+            };
+            if best.is_none_or(|(r, l, _)| (rank, cs.len()) > (r, l)) {
+                best = Some((rank, cs.len(), cur));
+            }
+        }
+        if let Some((rank, _, cur)) = best {
+            out.push(Suggestion {
+                kind: if rank == 2 { "merge" } else { "move" },
+                src: agent.id,
+                dst: cur.id,
+            });
+        }
+    }
+    out
+}
+
+/// Products that gained a new agent page in the last days.
+pub fn fresh_products(snapshot: &Snapshot) -> Vec<i64> {
+    let mut ids: Vec<i64> = snapshot
+        .nodes
+        .iter()
+        .filter(|n| n.origin == "agent" && n.is_new)
+        .filter_map(|n| snapshot.product_of(n.id))
+        .collect();
+    ids.sort_unstable();
+    ids.dedup();
+    ids
+}
+
+/// Normalized aliases of every node, for resolving `[[wikilinks]]`.
+pub fn alias_map(snapshot: &Snapshot) -> std::collections::BTreeMap<i64, Vec<String>> {
+    let mut map: std::collections::BTreeMap<i64, Vec<String>> = Default::default();
+    for a in &snapshot.aliases {
+        let list = map.entry(a.node_id).or_default();
+        if !list.contains(&a.raw_value_norm) {
+            list.push(a.raw_value_norm.clone());
+        }
+    }
+    map
+}
+
+/// The target a `[[wikilink]]` points at: text before `|` or `#`.
+pub fn wikilink_targets(body: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut rest = body;
+    while let Some(start) = rest.find("[[") {
+        rest = &rest[start + 2..];
+        let Some(end) = rest.find("]]") else { break };
+        let inner = &rest[..end];
+        if !inner.contains('\n') {
+            let target = inner.split(['|', '#']).next().unwrap_or_default();
+            let norm = normalize(target);
+            if !norm.is_empty() {
+                out.push(norm);
+            }
+        }
+        rest = &rest[end + 2..];
+    }
+    out
+}
+
+/// Pages whose body links to `id` by its name or one of its aliases.
+pub fn linked_from(
+    store: &Store,
+    workspace: &str,
+    snapshot: &Snapshot,
+    id: i64,
+) -> Result<Vec<i64>> {
+    let Some(node) = snapshot.node(id) else {
+        return Ok(Vec::new());
+    };
+    let mut names = vec![node.name_norm.clone()];
+    names.extend(
+        snapshot
+            .aliases
+            .iter()
+            .filter(|a| a.node_id == id)
+            .map(|a| a.raw_value_norm.clone()),
+    );
+    let conn = store.connect()?;
+    let mut stmt = conn.prepare(
+        "SELECT id,body_md FROM space_nodes
+         WHERE workspace_id=?1 AND archived_at IS NULL AND id!=?2 AND body_md LIKE '%[[%'
+         ORDER BY id",
+    )?;
+    let rows = stmt
+        .query_map(params![workspace, id], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows
+        .into_iter()
+        .filter(|(_, body)| wikilink_targets(body).iter().any(|t| names.contains(t)))
+        .map(|(id, _)| id)
+        .collect())
 }
 
 // ---------------------------------------------------------------------------
@@ -1499,7 +2069,8 @@ fn import_node(
     if let Some(id) = found {
         log.summary.nodes_reused += 1;
         let linked = tx.execute(
-            "UPDATE space_nodes SET source_note_path=?1 WHERE id=?2 AND source_note_path IS NULL",
+            "UPDATE space_nodes SET source_note_path=?1,origin='imported'
+             WHERE id=?2 AND source_note_path IS NULL",
             params![source_path, id],
         )?;
         if linked > 0 {
@@ -1508,8 +2079,8 @@ fn import_node(
         return Ok(id);
     }
     tx.execute(
-        "INSERT INTO space_nodes(workspace_id,parent_id,kind,name,name_norm,created_at,source_note_path)
-         VALUES(?1,?2,?3,?4,?5,?6,?7)",
+        "INSERT INTO space_nodes(workspace_id,parent_id,kind,name,name_norm,created_at,source_note_path,origin)
+         VALUES(?1,?2,?3,?4,?5,?6,?7,'imported')",
         params![workspace, parent, kind, name, normalize(name), now(), source_path],
     )?;
     let id = tx.last_insert_rowid();
@@ -1536,11 +2107,11 @@ fn apply_note(
     if old.as_deref() != Some(note.digest.as_str()) {
         let tags = serde_json::to_string(&note.tags)?;
         tx.execute(
-            "UPDATE space_nodes SET body_md=?1,source_digest=?2,tags_json=?3,
+            "UPDATE space_nodes SET body_md=?1,source_digest=?2,tags_json=?3,body_updated_at=?6,
                source_note_path=CASE WHEN source_note_path IS NULL OR source_note_path LIKE '%/'
                  THEN ?4 ELSE source_note_path END
              WHERE id=?5",
-            params![note.body, note.digest, tags, note.path, node],
+            params![note.body, note.digest, tags, note.path, node, now()],
         )?;
         log.summary.bodies_updated += 1;
     }
@@ -1805,8 +2376,8 @@ fn undo_import(conn: &Connection, workspace: &str, p: &Value, ts: &str) -> Resul
     }
     for id in ids(p, "linked_ids") {
         conn.execute(
-            "UPDATE space_nodes SET source_note_path=NULL,source_digest=NULL,body_md=NULL,tags_json=NULL
-             WHERE id=?1",
+            "UPDATE space_nodes SET source_note_path=NULL,source_digest=NULL,body_md=NULL,tags_json=NULL,
+               origin='agent' WHERE id=?1",
             params![id],
         )?;
     }
@@ -2471,5 +3042,343 @@ mod tests {
         let (yaml, body) = split_front_matter("---\naliases: [A]\n---\nHi");
         assert_eq!((yaml, body), (Some("aliases: [A]\n"), "Hi"));
         assert_eq!(split_front_matter("no meta").0, None);
+    }
+
+    fn node_origin(store: &Store, id: i64) -> String {
+        store
+            .connect()
+            .unwrap()
+            .query_row("SELECT origin FROM space_nodes WHERE id=?1", [id], |r| {
+                r.get(0)
+            })
+            .unwrap()
+    }
+
+    fn stamp(store: &Store, ws: &str, id: i64) -> String {
+        node_stamp(store, ws, id).unwrap()
+    }
+
+    #[test]
+    fn origin_follows_how_a_page_came_to_be() {
+        let (store, ws) = setup();
+        ensure_nodes(&store, &ws, &json!({"product":"P","feature":"Agent page"})).unwrap();
+        ensure_nodes(&store, &ws, &json!({"product":"P","feature":"Other"})).unwrap();
+        let snap = snapshot(&store, &ws).unwrap();
+        let (p, a, o) = (
+            find(&snap, "P"),
+            find(&snap, "Agent page"),
+            find(&snap, "Other"),
+        );
+        assert_eq!(node_origin(&store, a), "agent");
+
+        // Moving an agent page makes it written; undo gives it back.
+        let t = move_node(&store, &ws, a, None).unwrap();
+        assert_eq!(node_origin(&store, a), "written");
+        undo(&store, t).unwrap();
+        assert_eq!(node_origin(&store, a), "agent");
+
+        // An empty save keeps it an agent page, a real one converts it, undoably.
+        let saved = save_body(&store, &ws, a, "   ", &stamp(&store, &ws, a)).unwrap();
+        assert!(!saved.converted);
+        assert_eq!(node_origin(&store, a), "agent");
+        let saved = save_body(&store, &ws, a, "Hello", &stamp(&store, &ws, a)).unwrap();
+        assert!(saved.converted);
+        assert_eq!(node_origin(&store, a), "written");
+        undo(&store, saved.tidy_id.unwrap()).unwrap();
+        assert_eq!(node_origin(&store, a), "agent");
+
+        // A rename counts as the owner's work; products stay as they were.
+        let t = rename(&store, &ws, o, "Renamed").unwrap();
+        assert_eq!(node_origin(&store, o), "written");
+        undo(&store, t).unwrap();
+        assert_eq!(node_origin(&store, o), "agent");
+        assert_eq!(node_origin(&store, p), "agent");
+
+        // New pages are written from the start; naming one leaves no alias.
+        let (n, name, _) = create_note(&store, &ws, Some(p), "").unwrap();
+        assert_eq!(name, "Untitled");
+        assert_eq!(node_origin(&store, n), "written");
+        rename(&store, &ws, n, "Runbook").unwrap();
+        assert!(snapshot(&store, &ws).unwrap().aliases.is_empty());
+    }
+
+    #[test]
+    fn migration_backfills_origin_from_notes_and_tidy_log() {
+        let (store, ws) = setup();
+        ensure_nodes(&store, &ws, &json!({"product":"P","feature":"Imp"})).unwrap();
+        ensure_nodes(&store, &ws, &json!({"product":"P","feature":"Moved"})).unwrap();
+        ensure_nodes(&store, &ws, &json!({"product":"P","feature":"Plain"})).unwrap();
+        let snap = snapshot(&store, &ws).unwrap();
+        let (imp, moved, plain) = (
+            find(&snap, "Imp"),
+            find(&snap, "Moved"),
+            find(&snap, "Plain"),
+        );
+        let conn = store.connect().unwrap();
+        conn.execute(
+            "UPDATE space_nodes SET source_note_path='a/Imp.md' WHERE id=?1",
+            [imp],
+        )
+        .unwrap();
+        conn.execute("UPDATE space_nodes SET origin='agent'", [])
+            .unwrap();
+        rename(&store, &ws, moved, "Moved too").unwrap();
+        conn.execute("UPDATE space_nodes SET origin='agent'", [])
+            .unwrap();
+        drop(conn);
+        // Re-run the backfill statements of migration 34.
+        store
+            .connect()
+            .unwrap()
+            .execute_batch(
+                "UPDATE space_nodes SET origin='imported' WHERE source_note_path IS NOT NULL OR kind='group';
+                 UPDATE space_nodes SET origin='written' WHERE origin='agent' AND id IN (
+                   SELECT node_id FROM space_tidy_log WHERE action IN ('rename','move') AND undone_at IS NULL);",
+            )
+            .unwrap();
+        assert_eq!(node_origin(&store, imp), "imported");
+        assert_eq!(node_origin(&store, moved), "written");
+        assert_eq!(node_origin(&store, plain), "agent");
+    }
+
+    #[test]
+    fn saving_bodies_checks_the_stamp_caps_size_and_coalesces_history() {
+        let (store, ws) = setup();
+        let (n, _, _) = create_note(&store, &ws, None, "Doc").unwrap();
+        let s0 = stamp(&store, &ws, n);
+        let saved = save_body(&store, &ws, n, "one", &s0).unwrap();
+        assert!(saved.changed);
+        // A stale stamp is refused and nothing is written.
+        let stale = save_body(&store, &ws, n, "two", &s0).unwrap_err();
+        assert!(
+            conflict_message(&stale)
+                .unwrap()
+                .contains("changed somewhere else")
+        );
+        // An identical save is a no-op.
+        let same = save_body(&store, &ws, n, "one", &saved.updated_at).unwrap();
+        assert!(!same.changed);
+        assert_eq!(same.updated_at, saved.updated_at);
+        // Too long.
+        let big = "x".repeat(BODY_CAP + 1);
+        assert!(save_body(&store, &ws, n, &big, &same.updated_at).is_err());
+        assert!(save_body(&store, &ws, n, &"x".repeat(BODY_CAP), &same.updated_at).is_ok());
+
+        // Burst of saves: only the state before the burst is kept.
+        let mut at = stamp(&store, &ws, n);
+        for body in ["two", "three", "four"] {
+            at = save_body(&store, &ws, n, body, &at).unwrap().updated_at;
+        }
+        let h = history(&store, &ws, n, 10).unwrap();
+        assert_eq!(h.len(), 1, "saves within two minutes share one entry");
+        // After two minutes the next save starts a new entry.
+        store
+            .connect()
+            .unwrap()
+            .execute(
+                "UPDATE space_node_revisions SET created_at=?1",
+                [(Utc::now() - Duration::minutes(3)).to_rfc3339()],
+            )
+            .unwrap();
+        save_body(&store, &ws, n, "five", &at).unwrap();
+        let h = history(&store, &ws, n, 10).unwrap();
+        assert_eq!(h.len(), 2);
+        assert_eq!(h[0].chars, 4);
+        assert_eq!(history(&store, &ws, n, 1).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn restoring_a_version_keeps_the_current_body_in_history() {
+        let (store, ws) = setup();
+        let (n, _, _) = create_note(&store, &ws, None, "Doc").unwrap();
+        let a = save_body(&store, &ws, n, "first", &stamp(&store, &ws, n)).unwrap();
+        save_body(&store, &ws, n, "second", &a.updated_at).unwrap();
+        let first = history(&store, &ws, n, 5).unwrap()[0].clone();
+        assert_eq!(first.preview, "first");
+        let (body, saved) = restore_revision(&store, &ws, n, first.id).unwrap();
+        assert_eq!(body, "first");
+        assert!(saved.changed);
+        let h = history(&store, &ws, n, 5).unwrap();
+        assert!(
+            h.iter()
+                .any(|r| r.preview == "second" && r.reason == "before restore")
+        );
+        assert_eq!(
+            node_note(&store, &ws, n).unwrap().0.as_deref(),
+            Some("first")
+        );
+        assert!(restore_revision(&store, &ws, n, 9999).is_err());
+    }
+
+    #[test]
+    fn moves_reach_any_depth_and_reject_cycles() {
+        let (store, ws) = setup();
+        ensure_nodes(&store, &ws, &json!({"product":"A","feature":"F"})).unwrap();
+        let snap = snapshot(&store, &ws).unwrap();
+        let (a, f) = (find(&snap, "A"), find(&snap, "F"));
+        let (g, _, _) = create_note(&store, &ws, Some(f), "Deep").unwrap();
+        // A page cannot go inside itself or anything below it.
+        for target in [f, g] {
+            let err = move_node(&store, &ws, a, Some(target)).unwrap_err();
+            assert!(conflict_message(&err).is_some());
+        }
+        assert!(move_node(&store, &ws, f, Some(f)).is_err());
+        // A leaf can be moved up to the top level and back under a feature.
+        move_node(&store, &ws, g, None).unwrap();
+        let t = move_node(&store, &ws, g, Some(f)).unwrap();
+        assert_eq!(
+            snapshot(&store, &ws).unwrap().node(g).unwrap().parent_id,
+            Some(f)
+        );
+        undo(&store, t).unwrap();
+        assert_eq!(
+            snapshot(&store, &ws).unwrap().node(g).unwrap().parent_id,
+            None
+        );
+        move_node(&store, &ws, g, Some(f)).unwrap();
+        // A name already used at the destination is refused.
+        let (dup, _, _) = create_note(&store, &ws, Some(a), "Deep").unwrap();
+        assert!(conflict_message(&move_node(&store, &ws, dup, Some(f)).unwrap_err()).is_some());
+    }
+
+    #[test]
+    fn creating_pages_suffixes_taken_names_and_is_undoable() {
+        let (store, ws) = setup();
+        let (p, _, _) = create_note(&store, &ws, None, "Space").unwrap();
+        let (_, one, _) = create_note(&store, &ws, Some(p), "").unwrap();
+        let (_, two, _) = create_note(&store, &ws, Some(p), "Untitled").unwrap();
+        let (c, three, t) = create_note(&store, &ws, Some(p), "  untitled ").unwrap();
+        assert_eq!(
+            (one.as_str(), two.as_str(), three.as_str()),
+            ("Untitled", "Untitled 2", "untitled 3")
+        );
+        assert!(create_note(&store, &ws, Some(9999), "x").is_err());
+        undo(&store, t).unwrap();
+        assert!(snapshot(&store, &ws).unwrap().node(c).is_none());
+    }
+
+    #[test]
+    fn fold_merges_a_page_into_its_parent_and_undoes() {
+        let (store, ws) = setup();
+        ensure_nodes(&store, &ws, &json!({"product":"P","feature":"Sub"})).unwrap();
+        let snap = snapshot(&store, &ws).unwrap();
+        let (p, sub) = (find(&snap, "P"), find(&snap, "Sub"));
+        let (kid, _, _) = create_note(&store, &ws, Some(sub), "Kid").unwrap();
+        let t = fold(&store, &ws, sub).unwrap();
+        let snap = snapshot(&store, &ws).unwrap();
+        assert!(snap.node(sub).is_none());
+        assert_eq!(snap.node(kid).unwrap().parent_id, Some(p));
+        // The folded name no longer grows a new page.
+        assert!(
+            ensure_nodes(&store, &ws, &json!({"product":"P","feature":"Sub"}))
+                .unwrap()
+                .is_empty()
+        );
+        undo(&store, t).unwrap();
+        let snap = snapshot(&store, &ws).unwrap();
+        assert_eq!(snap.node(kid).unwrap().parent_id, Some(sub));
+        assert!(fold(&store, &ws, p).is_err());
+    }
+
+    #[test]
+    fn suggestions_merge_variants_and_match_agent_pages_to_curated_ones() {
+        let (store, ws) = setup();
+        for (p, f) in [
+            ("Forms", "Authentication"),
+            ("Third", "authentication policy parsing"),
+            ("Forms", "Tidy"),
+            ("Next", "Authentication"),
+            ("Next", "Unrelated"),
+        ] {
+            ensure_nodes(&store, &ws, &json!({"product":p,"feature":f})).unwrap();
+        }
+        let snap = snapshot(&store, &ws).unwrap();
+        let (forms, next) = (find(&snap, "Forms"), find(&snap, "Next"));
+        let conn = store.connect().unwrap();
+        // The Forms one is curated, so the Next twin is a duplicate agent page.
+        let curated = snap
+            .nodes
+            .iter()
+            .find(|n| n.name == "Authentication" && n.parent_id == Some(forms))
+            .unwrap()
+            .id;
+        let twin = snap
+            .nodes
+            .iter()
+            .find(|n| n.name == "Authentication" && n.parent_id == Some(next))
+            .unwrap()
+            .id;
+        let long = find(&snap, "authentication policy parsing");
+        conn.execute(
+            "UPDATE space_nodes SET origin='written' WHERE id=?1",
+            [curated],
+        )
+        .unwrap();
+        drop(conn);
+        let snap = snapshot(&store, &ws).unwrap();
+        let list = suggestions(&snap);
+        assert!(list.contains(&Suggestion {
+            kind: "merge",
+            src: twin,
+            dst: curated
+        }));
+        assert!(list.contains(&Suggestion {
+            kind: "move",
+            src: long,
+            dst: curated
+        }));
+        assert!(!list.iter().any(|s| s.src == find(&snap, "Unrelated")));
+        // Variant hints among siblings still come through as merges.
+        ensure_nodes(
+            &store,
+            &ws,
+            &json!({"product":"Forms","feature":"Auth entication"}),
+        )
+        .unwrap();
+        let snap = snapshot(&store, &ws).unwrap();
+        assert!(
+            suggestions(&snap)
+                .iter()
+                .any(|s| s.kind == "merge" && s.src == find(&snap, "Auth entication"))
+        );
+        // Dismissed pairs stay out.
+        dismiss_hint(&store, &ws, twin, curated).unwrap();
+        dismiss_hint(&store, &ws, long, curated).unwrap();
+        let snap = snapshot(&store, &ws).unwrap();
+        assert!(
+            !suggestions(&snap)
+                .iter()
+                .any(|s| s.src == twin || s.src == long)
+        );
+    }
+
+    #[test]
+    fn wikilinks_find_pages_by_name_or_alias() {
+        let (store, ws) = setup();
+        let (a, _, _) = create_note(&store, &ws, None, "Alpha").unwrap();
+        let (b, _, _) = create_note(&store, &ws, None, "Beta").unwrap();
+        let (c, _, _) = create_note(&store, &ws, None, "Gamma").unwrap();
+        rename(&store, &ws, b, "Bravo").unwrap(); // "beta" stays as an alias
+        save_body(
+            &store,
+            &ws,
+            a,
+            "See [[bravo]] and [[Gamma|the third]]",
+            &stamp(&store, &ws, a),
+        )
+        .unwrap();
+        save_body(
+            &store,
+            &ws,
+            c,
+            "Back to [[Beta#top]]",
+            &stamp(&store, &ws, c),
+        )
+        .unwrap();
+        let snap = snapshot(&store, &ws).unwrap();
+        assert_eq!(linked_from(&store, &ws, &snap, b).unwrap(), vec![a, c]);
+        assert_eq!(linked_from(&store, &ws, &snap, c).unwrap(), vec![a]);
+        assert!(linked_from(&store, &ws, &snap, a).unwrap().is_empty());
+        assert_eq!(wikilink_targets("[[A b|x]] [[ ]] [[broken"), vec!["a b"]);
     }
 }

@@ -7,349 +7,751 @@ const asset = (name) =>
     "utf8",
   );
 
-const node = (id, parent_id, kind, name, extra = {}) => ({
+const ORIGIN = "http://daily.log-inbox.test";
+
+const node = (id, parent_id, kind, name, origin, extra = {}) => ({
   id,
   parent_id,
   kind,
   name,
+  origin,
   is_new: false,
+  has_body: false,
+  old: false,
+  aliases: [],
   last_activity: "2026-12-03",
-  minutes_this_week: 90,
+  minutes_this_week: 0,
   ...extra,
 });
 
-const BASE = [
-  node(1, null, "product", "Sweet Forms"),
-  node(2, 1, "feature", "Builder", { minutes_this_week: 60 }),
-  node(3, null, "product", "FORMS", { is_new: true, minutes_this_week: 30 }),
+const START = () => [
+  node(1, null, "group", "Products", "imported"),
+  node(2, 1, "product", "Sweet Forms", "imported", { minutes_this_week: 270 }),
+  node(3, 2, "feature", "E-signing", "imported", {
+    has_body: true,
+    minutes_this_week: 90,
+  }),
+  node(4, 2, "feature", "Scrive", "imported", { aliases: ["scrive sign"] }),
+  node(5, 2, "feature", "External authentication", "imported"),
+  node(6, 2, "feature", "authentication", "agent", { minutes_this_week: 60 }),
+  node(7, 2, "feature", "form-designer", "agent", { old: true }),
+  node(8, 2, "feature", "legacy-renderer", "agent", { old: true }),
+  node(9, null, "product", "Sweet Next", "agent", {
+    last_activity: "2026-11-20",
+  }),
+  node(10, 9, "feature", "usermanagement", "agent"),
+  node(11, 9, "feature", "External authentication", "agent"),
 ];
 
-const MORE = [
-  node(4, null, "product", "Other App", { last_activity: "2026-11-01" }),
-  node(5, 4, "feature", "Checkout", { is_new: true }),
-  node(6, 4, "feature", "Search"),
-];
+const BODIES = {
+  3: "E-signing lets a respondent sign.\n\n## Providers\n- [[Scrive]] is the default.\n- Visit [docs](https://example.com/docs) or [bad](javascript:alert(1)).",
+};
 
-async function mockSpace(page, { session = 200, extra = false } = {}) {
-  const NODES = extra ? [...BASE, ...MORE] : BASE;
+// A small stateful stand-in for the Space API.
+async function mockSpace(page, options = {}) {
+  const {
+    session = 200,
+    csrf = "csrf",
+    vault = false,
+    putStatus = 200,
+    tidyStatus = 200,
+    suggestions = null,
+  } = options;
   const calls = [];
-  let merged = false;
-  let dismissed = false;
+  const state = {
+    nodes: START(),
+    bodies: { ...BODIES },
+    stamp: 1,
+    next: 20,
+    snapshots: {},
+    tidyId: 100,
+    suggestions: suggestions || [
+      { kind: "merge", src_id: 11, dst_id: 5 },
+      { kind: "move", src_id: 6, dst_id: 5 },
+    ],
+    putFail: putStatus,
+  };
   const files = {
     "/space": ["text/html", await asset("space.html")],
     "/assets/space.js": ["text/javascript", await asset("space.js")],
     "/assets/space.css": ["text/css", await asset("space.css")],
-    "/assets/daily.css": ["text/css", await asset("daily.css")],
   };
-  await page.route("http://daily.log-inbox.test/**", async (route) => {
+  const name = (id) => state.nodes.find((n) => n.id === id)?.name;
+  const snapshot = () => {
+    const id = ++state.tidyId;
+    state.snapshots[id] = JSON.parse(JSON.stringify(state.nodes));
+    return id;
+  };
+  await page.route(`${ORIGIN}/**`, async (route) => {
     const request = route.request();
     const url = new URL(request.url());
     if (files[url.pathname]) {
       const [contentType, body] = files[url.pathname];
       return route.fulfill({ status: 200, contentType, body });
     }
-    calls.push({
-      path: url.pathname,
-      method: request.method(),
-      body: request.postData() ? request.postDataJSON() : null,
-    });
-    if (url.pathname === "/api/v2/auth/session")
+    const method = request.method();
+    const body = request.postData() ? request.postDataJSON() : null;
+    calls.push({ path: url.pathname, method, body });
+    const p = url.pathname;
+    if (p === "/api/v2/auth/session")
       return route.fulfill(
         session === 200
-          ? { json: { authenticated: true, csrf_token: "csrf" } }
+          ? { json: { authenticated: true, csrf_token: csrf } }
           : { status: session, json: { error: "no" } },
       );
-    if (url.pathname === "/api/v2/space")
+    if (p === "/api/v2/space")
       return route.fulfill({
         json: {
-          nodes: merged ? NODES.filter((n) => n.id !== 3) : NODES,
-          variant_hints:
-            merged || dismissed
-              ? []
-              : [
-                  {
-                    variant_id: 3,
-                    variant_name: "FORMS",
-                    target_id: 1,
-                    target_name: "Sweet Forms",
-                  },
-                ],
+          nodes: state.nodes,
+          variant_hints: [],
+          fresh: [9],
+          import: { vault_connected: vault, has_run: false },
         },
       });
-    if (url.pathname === "/api/v2/space/tidy" && request.method() === "GET")
+    if (p === "/api/v2/space/suggestions")
       return route.fulfill({
         json: {
-          tidy: merged
-            ? [
-                {
-                  id: 7,
-                  action: "merge",
-                  node_id: 3,
-                  text: 'Merged "FORMS" into Sweet Forms',
-                  created_at: "x",
-                  undone: false,
-                },
-              ]
-            : [],
+          suggestions: state.suggestions
+            .filter((s) => name(s.src_id) && name(s.dst_id))
+            .map((s) => ({
+              ...s,
+              src_name: name(s.src_id),
+              dst_name: name(s.dst_id),
+            })),
         },
       });
-    if (url.pathname === "/api/v2/space/tidy" && request.method() === "POST") {
-      merged = true;
-      return route.fulfill({ json: { tidy_id: 7 } });
-    }
-    if (url.pathname === "/api/v2/space/hints/dismiss") {
-      dismissed = true;
+    if (p === "/api/v2/space/hints/dismiss") {
+      state.suggestions = state.suggestions.filter(
+        (s) => s.src_id !== body.variant_id,
+      );
       return route.fulfill({ json: { dismissed: true } });
     }
-    if (url.pathname === "/api/v2/space/tidy/7/undo") {
-      merged = false;
-      return route.fulfill({ json: { undone: 7 } });
+    if (p === "/api/v2/space/import")
+      return route.fulfill({ json: { notes: 12, tidy_id: 55 } });
+    if (p === "/api/v2/space/nodes" && method === "POST") {
+      const id = state.next++;
+      state.nodes.push(
+        node(id, body.parent_id, "feature", "Untitled", "written"),
+      );
+      return route.fulfill({
+        json: { id, name: "Untitled", tidy_id: id + 1000 },
+      });
     }
-    const match = url.pathname.match(/^\/api\/v2\/space\/(\d+)$/);
-    if (match) {
-      const found = NODES.find((n) => n.id === Number(match[1]));
+    if (p === "/api/v2/space/tidy" && method === "POST") {
+      if (tidyStatus !== 200)
+        return route.fulfill({
+          status: tidyStatus,
+          json: { error: "forbidden" },
+        });
+      const tidy_id = snapshot();
+      const n = state.nodes.find((x) => x.id === body.node_id);
+      if (body.action === "move") {
+        n.parent_id = body.parent_id;
+        n.origin = "written";
+      } else if (body.action === "rename") n.name = body.name;
+      else if (body.action === "merge" || body.action === "fold")
+        state.nodes = state.nodes.filter((x) => x.id !== body.node_id);
+      state.suggestions = state.suggestions.filter(
+        (s) => s.src_id !== body.node_id,
+      );
+      return route.fulfill({ json: { tidy_id } });
+    }
+    let m = p.match(/^\/api\/v2\/space\/tidy\/(\d+)\/undo$/);
+    if (m) {
+      const snap = state.snapshots[Number(m[1])];
+      if (snap) state.nodes = snap;
+      return route.fulfill({ json: { undone: Number(m[1]) } });
+    }
+    m = p.match(/^\/api\/v2\/space\/(\d+)\/body$/);
+    if (m && method === "PUT") {
+      if (state.putFail !== 200)
+        return route.fulfill({
+          status: state.putFail,
+          json: {
+            error: "This page changed somewhere else. Reload to see it.",
+          },
+        });
+      state.bodies[m[1]] = body.body_md;
+      const n = state.nodes.find((x) => x.id === Number(m[1]));
+      n.has_body = Boolean(body.body_md.trim());
+      state.stamp++;
+      const converted = n.origin === "agent" && n.has_body;
+      if (converted) n.origin = "written";
+      return route.fulfill({
+        json: {
+          updated_at: `u${state.stamp}`,
+          changed: true,
+          converted,
+          tidy_id: converted ? 77 : null,
+        },
+      });
+    }
+    m = p.match(/^\/api\/v2\/space\/(\d+)\/history$/);
+    if (m)
+      return route.fulfill({
+        json: {
+          history: [
+            {
+              id: 9,
+              created_at: "2026-12-03T10:00:00Z",
+              reason: "edit",
+              chars: 31,
+              preview: "An earlier version",
+            },
+          ],
+        },
+      });
+    m = p.match(/^\/api\/v2\/space\/(\d+)\/history\/(\d+)\/restore$/);
+    if (m) {
+      state.bodies[m[1]] = "An earlier version";
+      state.stamp = 50;
+    }
+    if (m)
+      return route.fulfill({
+        json: {
+          body_md: "An earlier version",
+          updated_at: "u50",
+          changed: true,
+          converted: false,
+          tidy_id: null,
+        },
+      });
+    m = p.match(/^\/api\/v2\/space\/(\d+)$/);
+    if (m) {
+      const id = Number(m[1]);
+      const found = state.nodes.find((x) => x.id === id);
+      if (!found) return route.fulfill({ status: 404, json: { error: "no" } });
+      const linked = Object.entries(state.bodies)
+        .filter(([k, v]) => Number(k) !== id && v.includes(`[[${found.name}]]`))
+        .map(([k]) => ({ id: Number(k), name: name(Number(k)) }));
       return route.fulfill({
         json: {
           node: {
             ...found,
-            parent_name: found.parent_id ? "Sweet Forms" : null,
-            created_at: "2026-12-01T00:00:00Z",
+            body_md: state.bodies[id] || null,
+            updated_at: `u${state.stamp}`,
           },
-          last_activity: found.last_activity,
           minutes_this_week: found.minutes_this_week,
-          summary: ["Added validation messages."],
-          days: [
-            { date: "2026-12-03", minutes: 60 },
-            { date: "2026-12-02", minutes: 30 },
-          ],
-          repos: ["SweetOne"],
-          children: NODES.filter((n) => n.parent_id === found.id).map((n) => ({
-            id: n.id,
-            name: n.name,
-            is_new: false,
-            minutes_this_week: n.minutes_this_week,
-          })),
-          variant_hint:
-            found.id === 3
-              ? { target_id: 1, target_name: "Sweet Forms" }
-              : null,
+          repos: id === 2 ? ["SweetForms", "SweetForms.Docs"] : ["SweetForms"],
+          recent:
+            id === 3 || id === 2
+              ? [
+                  {
+                    date: "2026-12-03",
+                    outcome: "Raised the sealed PDF timeout",
+                    repo: "SweetForms",
+                  },
+                ]
+              : [],
+          linked_from: linked,
+          has_history: id === 3,
+          children: [],
           tidy: [],
         },
       });
     }
     return route.fulfill({ status: 404, json: { error: "not mocked" } });
   });
-  return calls;
+  return { calls, state };
 }
 
-test("Space renders the tree and the selected node page", async ({ page }) => {
-  await mockSpace(page);
-  await page.goto("http://daily.log-inbox.test/space");
+const open = async (page, options) => {
+  const mock = await mockSpace(page, options);
+  await page.goto(`${ORIGIN}/space`);
+  await expect(page.locator("#tree")).toBeVisible();
+  return mock;
+};
+const ready = (page) =>
+  expect(
+    page.getByRole("button", { name: /^(Edit|Write a note)$/ }),
+  ).toBeVisible();
+const row = (page, id) => page.locator(`[id="t-${id}"]`);
+
+test("The tree shows curated pages and a From agents bucket per parent", async ({
+  page,
+}) => {
+  await open(page);
   await expect(page.getByRole("link", { name: "Space" })).toHaveAttribute(
     "aria-current",
     "page",
   );
-  await expect(page.locator("#sp-tree .sp-select")).toHaveCount(3);
-  await expect(page.locator("#sp-tree .sp-select").first()).toContainText(
-    "Sweet Forms",
+  // Groups are open, the busiest product is selected and open.
+  await expect(row(page, 1)).toContainText("Products");
+  await expect(row(page, 2)).toHaveAttribute("aria-selected", "true");
+  for (const id of [3, 4, 5]) await expect(row(page, id)).toBeVisible();
+  // Agent pages wait in the bucket, closed. Sweet Next is a top-level product.
+  await expect(row(page, "fa:2")).toContainText("From agents (3)");
+  await expect(row(page, 6)).toHaveCount(0);
+  await expect(row(page, 9)).toBeVisible();
+  await expect(row(page, 9).locator(".dot")).toHaveCount(1);
+  // One line, ellipsis and a title for long names.
+  await expect(row(page, 5)).toHaveAttribute(
+    "title",
+    "External authentication",
   );
-  await expect(page.locator("#sp-tree .sp-select").first()).toContainText(
-    "1.5 h",
+  expect((await row(page, 5).boundingBox()).height).toBe(24);
+
+  // The product page: breadcrumb, title, meta, recent work, notes, time.
+  await expect(page.locator("#content h1")).toHaveText("Sweet Forms");
+  await expect(page.locator(".crumb")).toContainText("Products");
+  await expect(page.locator(".meta")).toHaveText(
+    "SweetForms · SweetForms.Docs",
   );
-  await expect(page.locator("#sp-node h2")).toHaveText("Sweet Forms");
-  await expect(page.locator("#sp-node")).toContainText(
-    "Added validation messages.",
+  await expect(page.locator(".rw")).toContainText(
+    "Raised the sealed PDF timeout",
   );
-  await expect(page.locator("#sp-node")).toContainText("SweetOne");
-  await page.locator("#sp-tree .sp-select", { hasText: "Builder" }).click();
-  await expect(page.locator("#sp-node h2")).toHaveText("Builder");
+  await expect(page.locator(".sec h2")).toHaveText([
+    "Recent work",
+    "Notes inside",
+  ]);
+  await expect(page.locator(".time")).toContainText("4.5 h");
+  await expect(page.locator(".time")).toContainText(
+    "including everything inside",
+  );
+  await row(page, "fa:2").click();
+  await expect(row(page, 6)).toBeVisible();
+  await expect(row(page, 7)).toHaveCount(0);
+  await expect(row(page, "more:2")).toContainText("Show 2 older");
+  await row(page, "more:2").click();
+  await expect(row(page, 7)).toBeVisible();
+  await expect(row(page, 8)).toBeVisible();
+
+  // A page with nothing inside hides the empty sections.
+  await row(page, 5).click();
+  await expect(page.locator(".sec")).toHaveCount(0);
+  await expect(page.locator(".time")).toHaveCount(0);
+  await expect(page.locator(".empty")).toHaveText(
+    "Nothing here yet. Write a note or wait for agent activity.",
+  );
 });
 
-test("Merge shows an undo notice and Undo restores the node", async ({
+test("Wikilinks, safe links and Linked from render on a note page", async ({
   page,
 }) => {
-  const calls = await mockSpace(page);
-  await page.goto("http://daily.log-inbox.test/space");
-  await page.getByRole("button", { name: "Options for FORMS" }).click();
-  await page.getByRole("button", { name: "Merge into…" }).click();
-  await expect(page.getByLabel("Merge into")).toHaveValue("1");
-  await page
-    .locator(".sp-menu")
-    .getByRole("button", { name: "Merge", exact: true })
-    .click();
-  const post = calls.find(
-    (c) => c.path === "/api/v2/space/tidy" && c.method === "POST",
+  await open(page);
+  await row(page, 3).click();
+  const prose = page.locator("#content .prose");
+  await expect(prose.locator("h3")).toHaveText("Providers");
+  await prose.getByRole("link", { name: "Scrive" }).click();
+  await expect(page.locator("#content h1")).toHaveText("Scrive");
+  // Scrive is linked from E-signing, so E-signing shows up there.
+  await expect(page.locator(".sec h2")).toHaveText(["Linked from"]);
+  await expect(page.locator(".chip")).toHaveText("E-signing");
+  await row(page, 3).click();
+  await expect(prose.getByRole("link", { name: "docs" })).toHaveAttribute(
+    "href",
+    "https://example.com/docs",
   );
-  expect(post.body).toEqual({ action: "merge", node_id: 3, target_id: 1 });
-  await expect(page.locator("#sp-undo")).toContainText(
-    "Merged FORMS into Sweet Forms. Its hours now count under Sweet Forms.",
-  );
-  await expect(page.locator("#sp-tree .sp-select")).toHaveCount(2);
-  await page.locator("#sp-undo").getByRole("button", { name: "Undo" }).click();
-  expect(
-    calls.some(
-      (c) => c.path === "/api/v2/space/tidy/7/undo" && c.method === "POST",
-    ),
-  ).toBe(true);
-  await expect(page.locator("#sp-tree .sp-select")).toHaveCount(3);
-  await expect(page.locator("#sp-undo")).toBeHidden();
+  await expect(prose.getByRole("link", { name: "bad" })).toHaveCount(0);
 });
 
-test("The Looks like hint opens a merge with the suggested target", async ({
+test("Keyboard walks the tree, opens pages and focuses the filter", async ({
   page,
 }) => {
-  await mockSpace(page);
-  await page.goto("http://daily.log-inbox.test/space");
-  await expect(page.locator(".sp-hint")).toContainText(
-    "Looks like Sweet Forms?",
-  );
-  await page
-    .getByRole("button", { name: "Merge FORMS into Sweet Forms" })
-    .click();
-  await expect(page.getByLabel("Merge into")).toHaveValue("1");
-});
-
-test("Not the same dismisses the hint and keeps both items", async ({
-  page,
-}) => {
-  const calls = await mockSpace(page);
-  await page.goto("http://daily.log-inbox.test/space");
-  await page
-    .getByRole("button", { name: "FORMS is not the same as Sweet Forms" })
-    .click();
-  const post = calls.find((c) => c.path === "/api/v2/space/hints/dismiss");
-  expect(post.body).toEqual({ variant_id: 3, target_id: 1 });
-  await expect(page.locator(".sp-hint")).toHaveCount(0);
-  await expect(page.locator("#sp-tree .sp-select")).toHaveCount(3);
-});
-
-test("Escape closes the options menu and returns focus to its button", async ({
-  page,
-}) => {
-  await mockSpace(page);
-  await page.goto("http://daily.log-inbox.test/space");
-  const more = page.getByRole("button", { name: "Options for FORMS" });
-  await more.click();
-  await expect(page.locator(".sp-menu")).toBeVisible();
+  await open(page);
+  await row(page, 2).focus();
+  await page.keyboard.press("ArrowDown");
+  await expect(row(page, 3)).toBeFocused();
+  await page.keyboard.press("End");
+  await expect(row(page, 9)).toBeFocused();
+  await page.keyboard.press("ArrowRight"); // opens Sweet Next
+  await expect(row(page, "fa:9")).toBeVisible();
+  await page.keyboard.press("ArrowRight"); // first child
+  await expect(row(page, "fa:9")).toBeFocused();
+  await page.keyboard.press("ArrowLeft"); // fa row is closed: parent
+  await expect(row(page, 9)).toBeFocused();
+  await page.keyboard.press("Home");
+  await expect(row(page, 1)).toBeFocused();
+  await page.keyboard.press("ArrowLeft"); // collapse the group
+  await expect(row(page, 1)).toHaveAttribute("aria-expanded", "false");
+  await expect(row(page, 2)).toHaveCount(0);
+  await page.keyboard.press("ArrowRight");
+  await page.keyboard.press("ArrowDown");
+  await page.keyboard.press("Enter");
+  await expect(row(page, 2)).toHaveAttribute("aria-selected", "true");
+  await page.locator("#content").click({ position: { x: 5, y: 300 } });
+  await page.keyboard.press("/");
+  await expect(page.locator("#q")).toBeFocused();
   await page.keyboard.press("Escape");
-  await expect(page.locator(".sp-menu")).toHaveCount(0);
-  await expect(more).toBeFocused();
+  await expect(row(page, 2)).toBeFocused();
+  const stored = await page.evaluate(() =>
+    localStorage.getItem("space.expanded"),
+  );
+  expect(JSON.parse(stored)).toContain("1");
+});
+
+test("Search keeps matches and their parents, and says when nothing matches", async ({
+  page,
+}) => {
+  await open(page);
+  await page.locator("#q").fill("auth");
+  await expect(row(page, 5)).toBeVisible();
+  await expect(row(page, 6)).toBeVisible();
+  await expect(row(page, 6)).toContainText("from agents");
+  await expect(row(page, 11)).toBeVisible();
+  await expect(row(page, 3)).toHaveCount(0);
+  await expect(row(page, 5).locator("mark")).toHaveText("auth");
+  await page.keyboard.press("Escape");
+  await expect(page.locator("#q")).toHaveValue("");
+  await expect(row(page, 3)).toBeVisible();
+  await page.locator("#q").fill("zzz");
+  await expect(page.locator(".treeempty")).toHaveText("No matches");
+});
+
+test("Editing autosaves, previews safely and converts an agent page", async ({
+  page,
+}) => {
+  const { calls } = await open(page);
+  await row(page, "fa:2").click();
+  await row(page, 6).click();
+  await ready(page);
+  await expect(page.locator(".crumb")).toContainText("From agents");
+  await expect(page.locator(".meta")).toContainText("from agents");
+  await page.keyboard.press("e");
+  await expect(page.locator("#edta")).toBeFocused();
+  await expect(page.locator(".edfoot")).toContainText(
+    "Becomes a written page when you finish.",
+  );
+  await page
+    .locator("#edta")
+    .fill("Hello <script>window.__x=1</script> **bold**");
+  await expect(page.locator("#edst")).toHaveText("Saving…");
+  await expect(page.locator("#edst")).toHaveText("Saved");
+  const put = calls.filter((c) => c.method === "PUT");
+  expect(put).toHaveLength(1);
+  expect(put[0].body).toEqual({
+    body_md: "Hello <script>window.__x=1</script> **bold**",
+    base_updated_at: "u1",
+  });
+  // Typing again uses the stamp the server returned.
+  await page.locator("#edta").pressSequentially(" more");
+  await expect(page.locator("#edst")).toHaveText("Saved");
+  expect(
+    calls.filter((c) => c.method === "PUT").at(-1).body.base_updated_at,
+  ).toBe("u2");
+  await page.getByRole("button", { name: "Preview", exact: true }).click();
+  await expect(page.locator("#edta")).toBeHidden();
+  await expect(page.locator("#edpv b")).toHaveText("bold");
+  await expect(page.locator("#edpv script")).toHaveCount(0);
+  await expect(page.locator("#edpv")).toContainText(
+    "<script>window.__x=1</script>",
+  );
+  await page.getByRole("button", { name: "Write", exact: true }).click();
+  await page.getByRole("button", { name: "Done" }).click();
+  await expect(page.locator("#content .prose")).toContainText("Hello");
+  await expect(page.locator("#content .prose script")).toHaveCount(0);
+  expect(await page.evaluate(() => window.__x)).toBeUndefined();
+  await expect(page.locator("#toast")).toContainText(
+    "‘authentication’ is now a written page inside Sweet Forms.",
+  );
+  // The undo toast calls the tidy undo endpoint.
+  await page.locator("#toast").getByRole("button", { name: "Undo" }).click();
+  expect(calls.some((c) => c.path === "/api/v2/space/tidy/77/undo")).toBe(true);
+});
+
+test("A stale save keeps the text and says the page changed elsewhere", async ({
+  page,
+}) => {
+  const { state } = await open(page);
+  await row(page, 3).click();
+  await ready(page);
+  await page.keyboard.press("e");
+  state.putFail = 409;
+  await page.locator("#edta").fill("My unsaved words");
+  await expect(page.locator("#edst")).toContainText(
+    "This page changed somewhere else. Reload to see it.",
+  );
+  await expect(page.locator("#edta")).toHaveValue("My unsaved words");
+  // Done does not throw the text away.
+  await page.getByRole("button", { name: "Done" }).click();
+  await expect(page.locator("#edta")).toHaveValue("My unsaved words");
+});
+
+test("Escape finishes editing and History restores an earlier version", async ({
+  page,
+}) => {
+  const { calls } = await open(page);
+  await row(page, 3).click();
+  await page.getByRole("button", { name: "Edit" }).click();
+  await page.getByRole("link", { name: "History" }).click();
+  await expect(page.locator(".hv")).toContainText("An earlier version");
+  await page.getByRole("button", { name: "Restore" }).click();
+  await expect(page.locator("#edta")).toHaveValue("An earlier version");
+  expect(
+    calls.some((c) => c.path === "/api/v2/space/3/history/9/restore"),
+  ).toBe(true);
+  await page.locator("#edta").press("Escape");
+  await expect(page.locator("#edta")).toHaveCount(0);
+  await expect(page.locator("#content .prose")).toContainText(
+    "An earlier version",
+  );
+  await expect(page.getByRole("button", { name: "Edit" })).toBeFocused();
+});
+
+test("Typing [[ offers pages from the tree", async ({ page }) => {
+  await open(page);
+  await row(page, 4).click();
+  await ready(page);
+  await page.keyboard.press("e");
+  const ta = page.locator("#edta");
+  await ta.pressSequentially("See [[E-s");
+  await expect(page.locator("#ac li")).toHaveText(["E-signing"]);
+  await ta.press("Enter");
+  await expect(ta).toHaveValue("See [[E-signing]]");
+  await ta.pressSequentially(" and [[zzz");
+  await expect(page.locator("#ac")).toBeHidden();
+  await ta.press("Escape"); // closes nothing (no list), finishes the edit
+  await expect(page.locator("#edta")).toHaveCount(0);
+  await expect(page.locator("#content .prose a")).toHaveText("E-signing");
+});
+
+test("New page creates, names and offers undo", async ({ page }) => {
+  const { calls } = await open(page);
+  await row(page, 2).click();
+  await page.getByRole("button", { name: "+ New page" }).click();
+  expect(calls.find((c) => c.path === "/api/v2/space/nodes").body).toEqual({
+    parent_id: 2,
+    name: "Untitled",
+  });
+  const input = page.locator(".ren");
+  await expect(input).toBeFocused();
+  await expect(input).toHaveValue("Untitled");
+  await input.fill("Runbook");
+  await input.press("Enter");
+  expect(
+    calls.find((c) => c.path === "/api/v2/space/tidy" && c.method === "POST")
+      .body,
+  ).toEqual({ action: "rename", node_id: 20, name: "Runbook" });
+  await expect(page.locator("#content h1")).toHaveText("Runbook");
+  await expect(page.locator("#toast")).toContainText("Renamed to ‘Runbook’.");
+});
+
+test("Move to… from the menu works at any depth and can be undone", async ({
+  page,
+}) => {
+  const { calls } = await open(page);
+  await row(page, "fa:2").click();
+  await row(page, 6).click();
+  await row(page, 6).hover();
+  await row(page, 6)
+    .getByRole("button", { name: /More actions/ })
+    .click();
+  const menu = page.locator("#menu");
+  await expect(menu.getByRole("menuitem")).toHaveText([
+    "New page inside",
+    "Move to…",
+    "Merge into…",
+    "Rename F2",
+    "Fold into Sweet Forms",
+  ]);
+  await menu.getByRole("menuitem", { name: "Move to…" }).click();
+  await page.locator("#dq").fill("scr");
+  await page
+    .locator("#dl")
+    .getByRole("button", { name: /Scrive/ })
+    .click();
+  expect(
+    calls.find((c) => c.path === "/api/v2/space/tidy" && c.method === "POST")
+      .body,
+  ).toEqual({ action: "move", node_id: 6, parent_id: 4 });
+  await expect(page.locator("#toast")).toContainText(
+    "Moved ‘authentication’ to Scrive.",
+  );
+  // It is a written page now, under Scrive.
+  await expect(page.locator(".crumb")).toContainText("Scrive");
+  await expect(page.locator(".crumb")).not.toContainText("From agents");
+  await page.locator("#toast").getByRole("button", { name: "Undo" }).click();
+  expect(
+    calls.some((c) => /^\/api\/v2\/space\/tidy\/\d+\/undo$/.test(c.path)),
+  ).toBe(true);
+  await expect(page.locator("#toast")).toContainText("Undone.");
+  await expect(row(page, 6)).toBeVisible();
+  await expect(page.locator(".crumb")).toContainText("From agents");
+});
+
+test("Fold and Merge into… use the tidy endpoint", async ({ page }) => {
+  const { calls } = await open(page);
+  await row(page, 4).hover();
+  await row(page, 4)
+    .getByRole("button", { name: /More actions/ })
+    .click();
+  await page
+    .locator("#menu")
+    .getByRole("menuitem", { name: /Fold into/ })
+    .click();
+  await expect(page.locator("#toast")).toContainText(
+    "Folded ‘Scrive’ into Sweet Forms.",
+  );
+  expect(
+    calls.filter(
+      (c) => c.method === "POST" && c.path === "/api/v2/space/tidy",
+    )[0].body,
+  ).toMatchObject({ action: "fold", node_id: 4 });
+  await expect(row(page, 4)).toHaveCount(0);
+});
+
+test("The tidy list merges, moves and says not the same", async ({ page }) => {
+  const { calls } = await open(page);
+  const link = page.locator("#tidyLink");
+  await expect(link).toHaveText("2 to tidy");
+  await link.click();
+  await expect(page.locator("#content h1")).toHaveText("To tidy");
+  await expect(page.locator(".trow")).toHaveCount(2);
+  await expect(page.locator(".trow").first()).toContainText(
+    "‘External authentication’ looks like External authentication.",
+  );
+  await expect(page.locator(".trow").nth(1)).toContainText(
+    "‘authentication’ looks like it belongs under External authentication.",
+  );
+  await page
+    .locator(".trow")
+    .nth(1)
+    .getByRole("button", { name: "Not the same" })
+    .click();
+  expect(
+    calls.find((c) => c.path === "/api/v2/space/hints/dismiss").body,
+  ).toEqual({ variant_id: 6, target_id: 5 });
+  await expect(link).toHaveText("1 to tidy");
+  await page.locator(".trow").getByRole("button", { name: "Merge" }).click();
+  expect(
+    calls.find((c) => c.path === "/api/v2/space/tidy" && c.method === "POST")
+      .body,
+  ).toEqual({ action: "merge", node_id: 11, target_id: 5 });
+  await expect(page.locator("#toast")).toContainText(
+    "Merged ‘External authentication’ into External authentication.",
+  );
+  await expect(link).toBeHidden();
+});
+
+test("A suggestion shows on the page with a one-click merge", async ({
+  page,
+}) => {
+  await open(page);
+  await row(page, "fa:2").click();
+  await row(page, 6).click();
+  await expect(page.locator(".tidynote")).toContainText(
+    "Looks like it belongs under External authentication.",
+  );
+  await page
+    .locator(".tidynote")
+    .getByRole("button", { name: "Move to…" })
+    .click();
+  await expect(page.locator("#dlg")).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(page.locator("#dlg")).toBeHidden();
+});
+
+test("The column resizes by keyboard and remembers its width", async ({
+  page,
+}) => {
+  await open(page);
+  await page.locator("#rz").focus();
+  await page.keyboard.press("ArrowRight");
+  await page.keyboard.press("ArrowRight");
+  await expect(page.locator("#rz")).toHaveAttribute("aria-valuenow", "312");
+  expect(await page.evaluate(() => localStorage.getItem("li.space.w"))).toBe(
+    "312",
+  );
+  await page.reload();
+  await expect(page.locator("#rz")).toHaveAttribute("aria-valuenow", "312");
+});
+
+test("Bring in notes only shows when a notes folder is connected", async ({
+  page,
+}) => {
+  await open(page);
+  await expect(page.getByRole("link", { name: "Bring in notes" })).toHaveCount(
+    0,
+  );
+  const second = await page.context().newPage();
+  const { calls } = await mockSpace(second, { vault: true });
+  await second.goto(`${ORIGIN}/space`);
+  await second.getByRole("link", { name: "Bring in notes" }).click();
+  await expect(second.locator("#toast")).toContainText("Brought in 12 notes.");
+  expect(
+    calls.some((c) => c.path === "/api/v2/space/import" && c.method === "POST"),
+  ).toBe(true);
+});
+
+test("Start from zero invites writing", async ({ page }) => {
+  const mock = await mockSpace(page);
+  mock.state.nodes = [
+    node(9, null, "product", "Sweet Next", "agent"),
+    node(10, 9, "feature", "usermanagement", "agent"),
+  ];
+  mock.state.suggestions = [];
+  await page.goto(`${ORIGIN}/space`);
+  await expect(page.locator("#content .empty")).toHaveText(
+    "Pick anything and write what it is. Agents keep adding recent work.",
+  );
+  await expect(page.locator(".treefoot")).toContainText(
+    "No notes folder connected.",
+  );
+});
+
+test("Mobile shows the tree in a drawer behind a Browse button", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 390, height: 780 });
+  await open(page);
+  const tree = page.locator("#treeCol");
+  await expect(page.locator("#content h1")).toHaveText("Sweet Forms");
+  expect(
+    (await tree.boundingBox()).x + (await tree.boundingBox()).width,
+  ).toBeLessThanOrEqual(0);
+  await page.getByRole("button", { name: "Browse" }).click();
+  await expect(page.locator("#layout")).toHaveClass(/drawer/);
+  await expect
+    .poll(async () => (await tree.boundingBox()).x)
+    .toBeGreaterThanOrEqual(0);
+  expect((await row(page, 3).boundingBox()).height).toBe(40);
+  await row(page, 3).click();
+  await expect(page.locator("#layout")).not.toHaveClass(/drawer/);
+  await expect(page.locator("#content h1")).toHaveText("E-signing");
+  await page.getByRole("button", { name: "Browse" }).click();
+  await page.keyboard.press("Escape");
+  await expect(page.locator("#layout")).not.toHaveClass(/drawer/);
 });
 
 test("A signed-out visit points to Daily", async ({ page }) => {
   await mockSpace(page, { session: 401 });
-  await page.goto("http://daily.log-inbox.test/space");
+  await page.goto(`${ORIGIN}/space`);
   await expect(page.locator("#sp-signin")).toBeVisible();
-  await expect(page.locator("#sp-layout")).toBeHidden();
+  await expect(page.locator("#layout")).toBeHidden();
 });
 
-test("Collapse and expand persist after a reload", async ({ page }) => {
-  await mockSpace(page, { extra: true });
-  await page.goto("http://daily.log-inbox.test/space");
-  const sweet = page.getByRole("button", {
-    name: "Hide features of Sweet Forms",
-  });
-  await expect(sweet).toHaveAttribute("aria-expanded", "true");
-  await expect(
-    page.locator("#sp-tree .sp-select", { hasText: "Builder" }),
-  ).toBeVisible();
-  await expect(
-    page.getByRole("button", { name: "Show features of Other App" }),
-  ).toBeVisible();
-  await expect(
-    page.locator("#sp-tree .sp-select", { hasText: "Checkout" }),
-  ).toHaveCount(0);
-  await sweet.click();
-  await expect(
-    page.locator("#sp-tree .sp-select", { hasText: "Builder" }),
-  ).toHaveCount(0);
-  await expect(page.locator("#sp-tree .sp-select").first()).toContainText(
-    "1 feature",
+test("Offline shows a notice and Try again recovers", async ({ page }) => {
+  await mockSpace(page);
+  let down = true;
+  await page.route(`${ORIGIN}/api/v2/auth/session`, (route) =>
+    down
+      ? route.abort()
+      : route.fulfill({ json: { authenticated: true, csrf_token: "csrf" } }),
   );
-  await page
-    .getByRole("button", { name: "Show features of Other App" })
-    .click();
-  await page.reload();
-  await expect(
-    page.getByRole("button", { name: "Show features of Sweet Forms" }),
-  ).toHaveAttribute("aria-expanded", "false");
-  await expect(
-    page.getByRole("button", { name: "Hide features of Other App" }),
-  ).toBeVisible();
-  expect(
-    await page.evaluate(() => localStorage.getItem("space.expanded")),
-  ).toBe("[4]");
-  await page.getByRole("button", { name: "Collapse all" }).click();
-  await expect(page.locator("#sp-tree .sp-select")).toHaveCount(3);
-  await page.getByRole("button", { name: "Expand all" }).click();
-  await expect(page.locator("#sp-tree .sp-select")).toHaveCount(6);
+  await page.goto(`${ORIGIN}/space`);
+  await expect(page.locator("#sp-offline")).toBeVisible();
+  down = false;
+  await page.getByRole("button", { name: "Try again" }).click();
+  await expect(page.locator("#tree")).toBeVisible();
+  await expect(page.locator("#sp-offline")).toBeHidden();
 });
 
-test("Arrow keys walk the tree", async ({ page }) => {
-  await mockSpace(page, { extra: true });
-  await page.goto("http://daily.log-inbox.test/space");
-  const rows = page.locator("#sp-tree .sp-select");
-  await expect(page.getByRole("tree")).toBeVisible();
-  await rows.first().focus();
-  await page.keyboard.press("ArrowDown");
-  await expect(rows.nth(1)).toBeFocused(); // Builder
-  await page.keyboard.press("ArrowLeft");
-  await expect(rows.first()).toBeFocused(); // parent
-  await page.keyboard.press("ArrowLeft");
-  await expect(
-    page.getByRole("button", { name: "Show features of Sweet Forms" }),
-  ).toBeVisible();
-  await expect(rows.first()).toBeFocused();
-  await page.keyboard.press("ArrowRight");
-  await expect(rows.nth(1)).not.toBeFocused();
-  await expect(rows.nth(1)).toContainText("Builder");
-  await page.keyboard.press("ArrowRight");
-  await expect(rows.nth(1)).toBeFocused();
-  await page.keyboard.press("End");
-  await expect(rows.last()).toBeFocused();
-  await page.keyboard.press("Home");
-  await expect(rows.first()).toBeFocused();
-  await page.keyboard.press("ArrowDown");
-  await page.keyboard.press("Enter");
-  await expect(page.locator("#sp-node h2")).toHaveText("Builder");
-  await rows.nth(1).focus();
-  await page.keyboard.press("Tab");
-  await expect(
-    page.getByRole("button", { name: "Options for Builder" }),
-  ).toBeFocused();
-});
-
-test("Filter expands matches and says when nothing matches", async ({
+test("Locked sessions browse fine and explain that changes need unlocking", async ({
   page,
 }) => {
-  await mockSpace(page, { extra: true });
-  await page.goto("http://daily.log-inbox.test/space");
-  await expect(
-    page.locator("#sp-tree .sp-select", { hasText: "Checkout" }),
-  ).toHaveCount(0);
-  await page.getByRole("searchbox", { name: "Filter" }).fill("check");
-  await expect(page.locator("#sp-tree .sp-select")).toHaveCount(2);
-  await expect(
-    page.locator("#sp-tree .sp-select", { hasText: "Checkout" }),
-  ).toBeVisible();
-  await page.getByRole("searchbox", { name: "Filter" }).fill("zzz");
-  await expect(page.getByText("No matches")).toBeVisible();
-  await page.getByRole("searchbox", { name: "Filter" }).fill("");
-  await expect(
-    page.locator("#sp-tree .sp-select", { hasText: "Checkout" }),
-  ).toHaveCount(0);
-});
-
-test("A collapsed product shows the new dot for a hidden new feature", async ({
-  page,
-}) => {
-  await mockSpace(page, { extra: true });
-  await page.goto("http://daily.log-inbox.test/space");
-  const other = page.locator("#sp-tree .sp-select", { hasText: "Other App" });
-  await expect(other.locator(".sp-dot")).toHaveCount(1);
-  await expect(other).toContainText("2 features");
+  await mockSpace(page, { csrf: "", tidyStatus: 403 });
+  await page.goto(`${ORIGIN}/space`);
+  await expect(page.locator("#sp-locked")).toBeVisible();
+  await expect(page.locator("#sp-locked")).toContainText(
+    "Unlock changes on Daily",
+  );
+  await page.locator("#tidyLink").click();
   await page
-    .getByRole("button", { name: "Show features of Other App" })
+    .locator(".trow")
+    .first()
+    .getByRole("button", { name: "Merge" })
     .click();
-  await expect(other.locator(".sp-dot")).toHaveCount(0);
+  await expect(page.locator("#sp-error")).toHaveText(
+    "Unlock changes on Daily, then try again.",
+  );
 });
