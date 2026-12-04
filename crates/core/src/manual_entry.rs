@@ -302,6 +302,17 @@ impl Store {
         timezone: &str,
         entry: &ParsedEntry,
     ) -> Result<StoredLogEvent> {
+        let input = self.manual_event_input(workspace_id, timezone, entry, None)?;
+        self.insert_event(input)
+    }
+
+    fn manual_event_input(
+        &self,
+        workspace_id: &str,
+        timezone: &str,
+        entry: &ParsedEntry,
+        supersedes: Option<&str>,
+    ) -> Result<LogEventInput> {
         let timestamp = resolve_local_time(
             entry.date,
             NaiveTime::from_hms_opt(12, 0, 0).expect("noon is valid"),
@@ -324,6 +335,9 @@ impl Store {
         // The owner's local day, so Daily finds the note without time zones.
         metadata.insert("manual_date".into(), json!(entry.date.to_string()));
         metadata.insert("event_type".into(), json!("manual"));
+        if let Some(old) = supersedes {
+            metadata.insert("supersedes".into(), json!(old));
+        }
         let message = if entry.description.is_empty() {
             if entry.minutes.is_some() {
                 "Manual time entry".to_owned()
@@ -333,7 +347,7 @@ impl Store {
         } else {
             entry.description.clone()
         };
-        self.insert_event(LogEventInput {
+        Ok(LogEventInput {
             source: MANUAL_SOURCE.to_owned(),
             level: Some("info".to_owned()),
             timestamp: Some(timestamp),
@@ -341,6 +355,105 @@ impl Store {
             metadata: Some(metadata),
             fingerprint: None,
         })
+    }
+
+    /// Edit a manual entry without rewriting it: a new event records
+    /// `supersedes: <old id>`, the old one is removed or hidden in the same
+    /// transaction, and time report overrides move to the new row. Returns
+    /// `None` when there is no such entry; nothing changes on failure.
+    pub fn update_manual_entry(
+        &self,
+        workspace_id: &str,
+        timezone: &str,
+        old_id: &str,
+        entry: &ParsedEntry,
+    ) -> Result<Option<StoredLogEvent>> {
+        let input = self.manual_event_input(workspace_id, timezone, entry, Some(old_id))?;
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let Some((source, metadata_json)) = tx
+            .query_row(
+                "SELECT source, metadata_json FROM log_events WHERE id = ?1",
+                params![old_id],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+            )
+            .optional()?
+        else {
+            return Ok(None);
+        };
+        ensure!(
+            source == MANUAL_SOURCE,
+            "Only entries added by hand can be edited"
+        );
+        let old_metadata: Map<String, Value> =
+            serde_json::from_str(&metadata_json).unwrap_or_default();
+        if old_metadata.get("manual_entry_deleted") == Some(&Value::Bool(true)) {
+            return Ok(None);
+        }
+        let new_id = Self::insert_event_in(&tx, input)?;
+        remove_manual_event(&tx, old_id, old_metadata)?;
+        // Overrides are keyed `<project>\u{1f}<path>\u{1f}manual:<id>`.
+        let new_key = {
+            let stored_metadata: Map<String, Value> = tx.query_row(
+                "SELECT metadata_json FROM log_events WHERE id = ?1",
+                params![new_id],
+                |row| Ok(serde_json::from_str(&row.get::<_, String>(0)?).unwrap_or_default()),
+            )?;
+            let now = chrono::Utc::now();
+            crate::time_report::manual_row(
+                entry.date,
+                &StoredLogEvent {
+                    id: new_id.clone(),
+                    received_at: now,
+                    timestamp: now,
+                    source: MANUAL_SOURCE.to_owned(),
+                    level: "info".to_owned(),
+                    message: entry.description.clone(),
+                    metadata: stored_metadata,
+                    fingerprint: None,
+                    truncated: false,
+                    reviewed: false,
+                },
+            )
+            .key
+        };
+        let suffix = format!("manual:{old_id}");
+        let carried = {
+            let mut statement = tx.prepare(
+                "SELECT workspace_id, local_date, row_key, minutes, description, updated_at
+                 FROM time_report_overrides
+                 WHERE workspace_id = ?1 AND substr(row_key, -length(?2)) = ?2",
+            )?;
+            statement
+                .query_map(params![workspace_id, suffix], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, Option<i64>>(3)?,
+                        row.get::<_, Option<String>>(4)?,
+                        row.get::<_, String>(5)?,
+                    ))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        for (workspace, local_date, row_key, minutes, description, updated_at) in carried {
+            tx.execute(
+                "DELETE FROM time_report_overrides WHERE workspace_id = ?1 AND local_date = ?2 AND row_key = ?3",
+                params![workspace, local_date, row_key],
+            )?;
+            tx.execute(
+                "INSERT OR REPLACE INTO time_report_overrides(workspace_id, local_date, row_key, minutes, description, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![workspace, entry.date.to_string(), new_key, minutes, description, updated_at],
+            )?;
+        }
+        tx.commit()?;
+        drop(conn);
+        let stored = self.get_event(&new_id)?.context("updated event missing")?;
+        if let Err(error) = self.grow_space(&stored) {
+            tracing::warn!(%error, event_id = %stored.id, "space could not record this event");
+        }
+        Ok(Some(stored))
     }
 
     /// Undo a quick-add. Only `owner/manual` events can be removed. An event
@@ -362,20 +475,31 @@ impl Store {
             source == MANUAL_SOURCE,
             "Only entries added by hand can be removed"
         );
-        if conn
-            .execute("DELETE FROM log_events WHERE id = ?1", params![event_id])
-            .is_ok()
-        {
-            return Ok(true);
-        }
-        let mut metadata: Map<String, Value> = serde_json::from_str(&metadata_json)?;
-        metadata.insert("manual_entry_deleted".into(), Value::Bool(true));
-        conn.execute(
-            "UPDATE log_events SET metadata_json = ?1 WHERE id = ?2",
-            params![serde_json::to_string(&metadata)?, event_id],
-        )?;
+        let metadata: Map<String, Value> = serde_json::from_str(&metadata_json)?;
+        remove_manual_event(&conn, event_id, metadata)?;
         Ok(true)
     }
+}
+
+/// Delete an `owner/manual` event, or hide it with `manual_entry_deleted` when
+/// evidence still refers to it.
+fn remove_manual_event(
+    conn: &rusqlite::Connection,
+    event_id: &str,
+    mut metadata: Map<String, Value>,
+) -> Result<()> {
+    if conn
+        .execute("DELETE FROM log_events WHERE id = ?1", params![event_id])
+        .is_ok()
+    {
+        return Ok(());
+    }
+    metadata.insert("manual_entry_deleted".into(), Value::Bool(true));
+    conn.execute(
+        "UPDATE log_events SET metadata_json = ?1 WHERE id = ?2",
+        params![serde_json::to_string(&metadata)?, event_id],
+    )?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -444,5 +568,102 @@ mod tests {
         assert!(parse_line_with("a 45m b 1h", today, None, false).is_err());
         assert!(parse_line("a 45m b 1h", today, None).is_err());
         assert!(parse_line("45m", today, Some(d(2026, 12, 9))).is_err());
+    }
+
+    fn edit_store() -> (Store, String, String) {
+        let store = Store::open(
+            std::env::temp_dir().join(format!("log-inbox-edit-{}.sqlite3", uuid::Uuid::new_v4())),
+        )
+        .expect("store opens");
+        let profile = store
+            .create_pending_workspace_profile("edit", "UTC", "Daily", "{date}.md", None, "markdown")
+            .unwrap();
+        let profile = store.activate_workspace_profile(&profile.id).unwrap();
+        (store, profile.id, profile.timezone)
+    }
+
+    fn manual_rows(
+        store: &Store,
+        ws: &str,
+        date: NaiveDate,
+    ) -> Vec<crate::time_report::TimeReportRow> {
+        store
+            .time_report(ws, "UTC", date, date, Default::default())
+            .unwrap()
+            .days
+            .into_iter()
+            .flat_map(|day| day.rows)
+            .filter(|row| row.manual)
+            .collect()
+    }
+
+    #[test]
+    fn editing_a_note_keeps_its_hour_override_and_does_not_duplicate() {
+        let (store, ws, zone) = edit_store();
+        let date = d(2026, 12, 3);
+        let today = d(2026, 12, 4);
+        let first = parse_line_with("[Sweet CRM] call 45m", today, Some(date), false).unwrap();
+        let old = store.add_manual_entry(&ws, &zone, &first).unwrap();
+        let row = manual_rows(&store, &ws, date).remove(0);
+        store
+            .save_time_report_override(&ws, date, &row.key, Some(50), Some("billed text"))
+            .unwrap();
+        let edited =
+            parse_line_with("[Sweet CRM › Onboarding] call 1h", today, Some(date), false).unwrap();
+        let new = store
+            .update_manual_entry(&ws, &zone, &old.id, &edited)
+            .unwrap()
+            .unwrap();
+        assert_eq!(new.metadata.get("supersedes"), Some(&json!(old.id)));
+        assert!(store.get_event(&old.id).unwrap().is_none_or(|e| {
+            e.metadata.get("manual_entry_deleted") == Some(&Value::Bool(true))
+        }));
+        let rows = manual_rows(&store, &ws, date);
+        assert_eq!(rows.len(), 1, "no duplicate");
+        assert_eq!(rows[0].override_minutes, Some(50));
+        assert_eq!(rows[0].override_description.as_deref(), Some("billed text"));
+        assert_eq!(rows[0].observed_minutes, Some(60));
+        assert_eq!(rows[0].event_ids, vec![new.id.clone()]);
+    }
+
+    #[test]
+    fn a_failed_edit_changes_nothing() {
+        let (store, ws, zone) = edit_store();
+        let date = d(2026, 12, 3);
+        let today = d(2026, 12, 4);
+        let first = parse_line_with("call 45m", today, Some(date), false).unwrap();
+        let old = store.add_manual_entry(&ws, &zone, &first).unwrap();
+        let before = manual_rows(&store, &ws, date);
+        // An unknown id is a no-op, and so is an entry the store rejects.
+        assert!(
+            store
+                .update_manual_entry(&ws, &zone, "evt_missing", &first)
+                .unwrap()
+                .is_none()
+        );
+        let agent = store
+            .insert_event(LogEventInput {
+                source: "codex/test".into(),
+                level: None,
+                timestamp: None,
+                message: "agent work".into(),
+                metadata: None,
+                fingerprint: None,
+            })
+            .unwrap();
+        assert!(
+            store
+                .update_manual_entry(&ws, &zone, &agent.id, &first)
+                .is_err()
+        );
+        let after = manual_rows(&store, &ws, date);
+        assert_eq!(after.len(), 1);
+        assert_eq!(before[0].key, after[0].key);
+        let events: i64 = store
+            .connect()
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM log_events", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(events, 2, "no new event was left behind");
     }
 }

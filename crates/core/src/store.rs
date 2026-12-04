@@ -1927,9 +1927,12 @@ impl Store {
             .map_err(Into::into)
     }
 
-    pub fn insert_event(&self, input: LogEventInput) -> Result<StoredLogEvent> {
+    /// Insert one event inside a transaction the caller owns. Returns its id.
+    pub(crate) fn insert_event_in(
+        transaction: &rusqlite::Connection,
+        input: LogEventInput,
+    ) -> Result<String> {
         validate_event(&input)?;
-
         let now = Utc::now();
         let id = format!("evt_{}", Uuid::new_v4().simple());
         let timestamp = input.timestamp.unwrap_or(now);
@@ -1938,8 +1941,6 @@ impl Store {
         let metadata = redact_metadata(input.metadata.unwrap_or_default());
         let metadata_json = serde_json::to_string(&metadata)?;
 
-        let mut conn = self.connect()?;
-        let transaction = conn.transaction()?;
         transaction.execute(
             r#"
             INSERT INTO log_events
@@ -1975,7 +1976,15 @@ impl Store {
                  )"#,
             params![now.to_rfc3339(), timestamp.to_rfc3339(), id],
         )?;
+        Ok(id)
+    }
+
+    pub fn insert_event(&self, input: LogEventInput) -> Result<StoredLogEvent> {
+        let mut conn = self.connect()?;
+        let transaction = conn.transaction()?;
+        let id = Self::insert_event_in(&transaction, input)?;
         transaction.commit()?;
+        drop(conn);
 
         let stored = self.get_event(&id)?.context("inserted event missing")?;
         // Best effort: Space must never make an ingest fail.
@@ -1985,7 +1994,7 @@ impl Store {
         Ok(stored)
     }
 
-    fn grow_space(&self, event: &StoredLogEvent) -> Result<()> {
+    pub(crate) fn grow_space(&self, event: &StoredLogEvent) -> Result<()> {
         let (product, feature) =
             crate::space::identity(&serde_json::Value::Object(event.metadata.clone()));
         if product.is_none() && feature.is_none() {
@@ -2672,7 +2681,7 @@ impl Store {
         .map_err(Into::into)
     }
 
-    fn get_event(&self, event_id: &str) -> Result<Option<StoredLogEvent>> {
+    pub(crate) fn get_event(&self, event_id: &str) -> Result<Option<StoredLogEvent>> {
         let conn = self.connect()?;
         conn.query_row(
             r#"

@@ -489,7 +489,7 @@ function renderPage() {
       prevSpace
         ? `<div class="trow" data-snapshot="${prevSpace.id}"><span><b>Previous Space</b><span class="meta"> · before the rebuild on ${esc(fmtStamp(prevSpace.created_at))} · ${prevSpace.pages_rebuilt + prevSpace.written_pages} pages · kept until ${esc(fmtStamp(prevSpace.expires_at))}</span></span>${
             confirmSnap
-              ? `<span class="b" role="group" aria-label="Confirm restore"><span class="meta">Space goes back to how it was before the rebuild. Text you wrote since is kept.</span><button class="primary" data-act="restoresnapgo" data-id="${prevSpace.id}">Restore</button><button data-act="restoresnapno">Cancel</button></span>`
+              ? `<span class="b" role="group" aria-label="Confirm restore"><span class="meta">Space goes back to how it was before the rebuild. Text you wrote since is kept; merges or renames made since are undone.</span><button class="primary" data-act="restoresnapgo" data-id="${prevSpace.id}">Restore</button><button data-act="restoresnapno">Cancel</button></span>`
               : `<span class="b"><button class="primary" data-act="restoresnap" data-id="${prevSpace.id}">Restore previous Space</button></span>`
           }</div>`
         : ""

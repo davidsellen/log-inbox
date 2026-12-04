@@ -3013,14 +3013,20 @@ test("Daily quick add: optional duration, combobox, warning, list, edit and dele
     manual_entries: [{ id: "old", text: "Older words", references: [], created_at: "2026-09-08T08:00:00Z", updated_at: "2026-09-08T08:00:00Z" }],
   });
   const posts = [];
+  const puts = [];
+  const putPaths = [];
   const deletes = [];
   let seq = 0;
   await page.route("**/api/v2/manual-entries**", route => {
     const request = route.request();
-    if (request.method() === "POST") {
+    if (request.method() === "POST" || request.method() === "PUT") {
       const body = request.postDataJSON();
-      posts.push(body);
+      (request.method() === "PUT" ? puts : posts).push(body);
       const id = `evt_${++seq}`;
+      if (request.method() === "PUT") {
+        putPaths.push(new URL(request.url()).pathname);
+        data.owner_notes = data.owner_notes.filter(note => !request.url().endsWith(note.id));
+      }
       const match = body.line.match(/^\[([^\]]*)\]\s*(.*?)\s*(?:(\d+)m)?$/);
       data.owner_notes.push({ id, text: match ? match[2] : body.line, minutes: match?.[3] ? Number(match[3]) : null, path: match ? match[1].split(" › ") : null, space_path: match ? crm : null });
       return route.fulfill({ json: { event_id: id, entry: {} } });
@@ -3072,18 +3078,19 @@ test("Daily quick add: optional duration, combobox, warning, list, edit and dele
   await expect.poll(() => posts.length).toBe(2);
   await expect(page.locator(".manual-item[data-kind=note]").nth(1).locator(".note-hours")).toHaveText("note");
 
-  // Edit is delete-then-recreate; the new note is saved first.
+  // Edit is one PUT that replaces the note on the server; no client-side delete.
   await page.locator(".manual-item[data-kind=note]").first().getByRole("button", { name: "Edit" }).click();
   await expect(line).toHaveValue("[Sweet CRM › Onboarding] customer call 45m");
   await line.fill("[Sweet CRM › Onboarding] customer call 60m");
   await line.press("Enter");
-  await expect.poll(() => deletes).toEqual(["/api/v2/manual-entries/evt_1"]);
-  expect(posts[2].line).toContain("60m");
+  await expect.poll(() => putPaths).toEqual(["/api/v2/manual-entries/evt_1"]);
+  expect(puts[0].line).toContain("60m");
+  expect(deletes).toEqual([]);
   await expect(page.locator(".manual-item[data-kind=note] .note-hours").first()).toHaveText("note");
 
   // Delete a note.
   await page.locator(".manual-item[data-kind=note]").first().getByRole("button", { name: "Delete" }).click();
-  await expect.poll(() => deletes.length).toBe(2);
+  await expect.poll(() => deletes.length).toBe(1);
 });
 
 test("Daily activity is grouped by Space page, collapsible, with Other last", async ({ page }) => {

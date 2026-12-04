@@ -621,17 +621,16 @@ function ensureQuickAdd() {
     requireDuration: false,
     getNodes: () => state.spaceNodes,
     submit: async (line, editing) => {
-      await api("/api/v2/manual-entries", {
-        method: "POST",
-        body: JSON.stringify({ line, date: state.date, note: true }),
-      });
-      // Editing is delete-then-recreate: the new note is saved first.
-      if (editing)
-        await api(`/api/v2/manual-entries/${encodeURIComponent(editing)}`, {
-          method: "DELETE",
-        }).catch((error) => {
-          if (error.status !== 404) throw error;
-        });
+      // Editing saves in place: the server replaces the note atomically.
+      await api(
+        editing
+          ? `/api/v2/manual-entries/${encodeURIComponent(editing)}`
+          : "/api/v2/manual-entries",
+        {
+          method: editing ? "PUT" : "POST",
+          body: JSON.stringify({ line, date: state.date, note: true }),
+        },
+      );
       void loadSpaceNodes();
       await loadDay();
       notice(

@@ -1144,7 +1144,7 @@ test("Recently removed offers the previous Space until it expires", async ({
   await expect(page.locator("#content")).toContainText("Previous Space");
   await page.getByRole("button", { name: "Restore previous Space" }).click();
   await expect(page.locator("#content")).toContainText(
-    "Space goes back to how it was before the rebuild. Text you wrote since is kept.",
+    "Space goes back to how it was before the rebuild. Text you wrote since is kept; merges or renames made since are undone.",
   );
   expect(calls.some((c) => c.path.includes("/snapshots/"))).toBe(false);
   await page.getByRole("button", { name: "Restore", exact: true }).click();

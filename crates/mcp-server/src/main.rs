@@ -505,7 +505,7 @@ fn build_router(state: AppState) -> Router {
         )
         .route(
             "/api/v2/manual-entries/{event_id}",
-            axum::routing::delete(refocus_delete_quick_add),
+            axum::routing::delete(refocus_delete_quick_add).put(refocus_update_quick_add),
         )
         .route(
             "/api/v2/time-report/rewrite",
@@ -1112,20 +1112,16 @@ struct ManualEntryRequest {
     note: Option<bool>,
 }
 
-/// Add time by hand. Stored as a normal `owner/manual` event.
-async fn refocus_add_quick_add(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Json(input): Json<ManualEntryRequest>,
-) -> Result<Json<Value>, ApiError> {
-    authorize_refocus(&state, &headers, "review:write", true)?;
-    let profile = active_refocus_workspace(&state)?;
+fn parse_manual_entry_request(
+    profile: &WorkspaceProfile,
+    input: &ManualEntryRequest,
+) -> Result<log_inbox_core::manual_entry::ParsedEntry, ApiError> {
     let timezone: chrono_tz::Tz = profile
         .timezone
         .parse()
         .map_err(|_| ApiError::internal("workspace timezone is invalid"))?;
     let today = Utc::now().with_timezone(&timezone).date_naive();
-    let parsed = if let Some(line) = &input.line {
+    if let Some(line) = &input.line {
         log_inbox_core::manual_entry::parse_line_with(
             line,
             today,
@@ -1148,7 +1144,18 @@ async fn refocus_add_quick_add(
             )),
         }
     }
-    .map_err(|error| ApiError::bad_request(error.to_string()))?;
+    .map_err(|error| ApiError::bad_request(error.to_string()))
+}
+
+/// Add time by hand. Stored as a normal `owner/manual` event.
+async fn refocus_add_quick_add(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(input): Json<ManualEntryRequest>,
+) -> Result<Json<Value>, ApiError> {
+    authorize_refocus(&state, &headers, "review:write", true)?;
+    let profile = active_refocus_workspace(&state)?;
+    let parsed = parse_manual_entry_request(&profile, &input)?;
     let store = state.store.clone();
     let workspace = profile.id.clone();
     let zone = profile.timezone.clone();
@@ -1159,6 +1166,43 @@ async fn refocus_add_quick_add(
             .map_err(|error| ApiError::internal(error.to_string()))?
             .map_err(|error| ApiError::internal(error.to_string()))?;
     Ok(Json(json!({"event_id": event.id, "entry": parsed})))
+}
+
+/// Edit a manual entry: a new event supersedes the old one in one transaction.
+async fn refocus_update_quick_add(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxumPath(event_id): AxumPath<String>,
+    Json(input): Json<ManualEntryRequest>,
+) -> Result<Json<Value>, ApiError> {
+    authorize_refocus(&state, &headers, "review:write", true)?;
+    let profile = active_refocus_workspace(&state)?;
+    let parsed = parse_manual_entry_request(&profile, &input)?;
+    let store = state.store.clone();
+    let workspace = profile.id.clone();
+    let zone = profile.timezone.clone();
+    let entry = parsed.clone();
+    let event = tokio::task::spawn_blocking(move || {
+        store.update_manual_entry(&workspace, &zone, &event_id, &entry)
+    })
+    .await
+    .map_err(|error| ApiError::internal(error.to_string()))?
+    .map_err(|error| ApiError::bad_request(error.to_string()))?
+    .ok_or_else(|| ApiError::not_found("That entry no longer exists"))?;
+    Ok(Json(json!({"event_id": event.id, "entry": parsed})))
+}
+
+/// Split owner notes out of Daily evidence; returns the notes.
+fn take_owner_notes(
+    events: &mut Vec<log_inbox_core::models::StoredLogEvent>,
+) -> Vec<log_inbox_core::models::StoredLogEvent> {
+    let notes = events
+        .iter()
+        .filter(|event| log_inbox_core::manual_entry::is_owner_note(event))
+        .cloned()
+        .collect();
+    events.retain(|event| !log_inbox_core::manual_entry::is_owner_note(event));
+    notes
 }
 
 /// Undo a manual entry. Other events cannot be removed here.
@@ -2876,15 +2920,7 @@ async fn refocus_daily_day(
         .store
         .get_events_between(window.start_utc, window.end_utc, 500)
         .map_err(|error| ApiError::internal(error.to_string()))?;
-    let owner_note_events = evidence
-        .events
-        .iter()
-        .filter(|event| log_inbox_core::manual_entry::is_owner_note(event))
-        .cloned()
-        .collect::<Vec<_>>();
-    evidence
-        .events
-        .retain(|event| !log_inbox_core::manual_entry::is_owner_note(event));
+    let owner_note_events = take_owner_notes(&mut evidence.events);
     let space_snapshot = log_inbox_core::space::snapshot(&state.store, &profile.id).ok();
     let received_events = evidence.events.clone();
     let mut effective_events = evidence.events.clone();
@@ -4470,8 +4506,7 @@ fn daily_apply_material(
         .store
         .get_events_between(day.start_utc, day.end_utc, 500)
         .map_err(|error| ApiError::internal(error.to_string()))?;
-    live.events
-        .retain(|event| !log_inbox_core::manual_entry::is_owner_note(event));
+    take_owner_notes(&mut live.events);
     if live.truncated {
         return Err(ApiError::unprocessable(
             "Daily evidence exceeds the supported 500-event Apply limit.",
@@ -4733,9 +4768,7 @@ fn create_activity_record(state: &AppState, date: NaiveDate) -> Result<ProposalR
         .store
         .get_events_between(window.start_utc, window.end_utc, 500)
         .map_err(generation::database_error)?;
-    evidence
-        .events
-        .retain(|event| !log_inbox_core::manual_entry::is_owner_note(event));
+    take_owner_notes(&mut evidence.events);
     state
         .store
         .apply_event_metadata_overrides(&profile.id, &mut evidence.events)
@@ -5393,9 +5426,7 @@ async fn generate_daily_candidate_inner(
         .get_events_between(window.start_utc, window.end_utc, 500)
         .map_err(|error| ApiError::internal(error.to_string()))?;
     // Notes typed in by the owner feed the draft as "My notes", not as evidence.
-    evidence
-        .events
-        .retain(|event| !log_inbox_core::manual_entry::is_owner_note(event));
+    take_owner_notes(&mut evidence.events);
     state
         .store
         .apply_event_metadata_overrides(&profile.id, &mut evidence.events)

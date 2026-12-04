@@ -194,9 +194,8 @@ pub fn start_over(
     keep_written: bool,
     keep_merges: bool,
 ) -> Result<StartOverResult> {
-    // Same guard as the backfill: one rebuild or backfill at a time.
-    static RUNNING: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let _guard = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
+    // Same guard as the backfill and restore: one at a time.
+    let _guard = REBUILD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut conn = store.connect()?;
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     purge_expired(&tx)?;
@@ -319,54 +318,21 @@ pub fn start_over(
         }
     }
 
-    // d. Re-run the backfill from every event.
-    let mut pages_created = 0;
-    let mut last: Option<(String, String)> = None;
-    loop {
-        let batch = {
-            let mut s = tx.prepare(
-                "SELECT timestamp,id,metadata_json FROM log_events
-                 WHERE (?1 IS NULL OR (timestamp,id)>(?1,?2))
-                 ORDER BY timestamp ASC, id ASC LIMIT ?3",
-            )?;
-            s.query_map(
-                params![
-                    last.as_ref().map(|l| l.0.clone()),
-                    last.as_ref().map(|l| l.1.clone()),
-                    BACKFILL_PAGE
-                ],
-                |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, String>(2)?,
-                    ))
-                },
-            )?
-            .collect::<rusqlite::Result<Vec<_>>>()?
-        };
-        for (_, _, raw) in &batch {
-            let Ok(meta) = serde_json::from_str::<Value>(raw) else {
-                continue;
-            };
-            if identity(&meta) == (None, None) {
-                continue;
-            }
-            pages_created += ensure_nodes_in(&tx, workspace, &meta)?.len();
-        }
-        match batch.last() {
-            Some((t, i, _)) if batch.len() as i64 == BACKFILL_PAGE => {
-                last = Some((t.clone(), i.clone()))
-            }
-            _ => break,
-        }
-    }
+    // d. Reset the backfill state so a crash mid-regrowth replays from the start.
     tx.execute(
+        "DELETE FROM space_backfill_state WHERE workspace_id=?1",
+        params![workspace],
+    )?;
+    tx.commit()?;
+    drop(conn);
+
+    // e. Regrow agent pages from every event in short batches.
+    let pages_created = replay_events(store, workspace, None)?;
+    store.connect()?.execute(
         "INSERT INTO space_backfill_state(workspace_id, done_at, version) VALUES(?1,?2,?3)
          ON CONFLICT(workspace_id) DO UPDATE SET done_at=excluded.done_at, version=excluded.version",
         params![workspace, now(), BACKFILL_VERSION],
     )?;
-    tx.commit()?;
     Ok(StartOverResult {
         snapshot_id,
         counts,
@@ -418,6 +384,13 @@ fn keep_newer_text(
         .flatten()
         .filter_map(|n| Some((n["id"].as_i64()?, n)))
         .collect();
+    let snap_revs: BTreeSet<i64> = data["space_node_revisions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|r| r["id"].as_i64())
+        .collect();
+    let is_new_rev = |r: &&Value| !r["id"].as_i64().is_some_and(|i| snap_revs.contains(&i));
     let has_body = |n: &Value| n["body_md"].as_str().is_some_and(|b| !b.trim().is_empty());
     let mut present: BTreeSet<i64> = old.keys().copied().collect();
     let mut extra: Vec<&Value> = Vec::new();
@@ -442,7 +415,11 @@ fn keep_newer_text(
                         id
                     ],
                 )?;
-                for r in current_revs.iter().filter(|r| r["node_id"] == n["id"]) {
+                for r in current_revs
+                    .iter()
+                    .filter(|r| r["node_id"] == n["id"])
+                    .filter(is_new_rev)
+                {
                     add_revision(
                         tx,
                         id,
@@ -485,6 +462,7 @@ fn keep_newer_text(
         for r in current_revs
             .iter()
             .filter(|r| r["node_id"].as_i64() == Some(id))
+            .filter(is_new_rev)
         {
             add_revision(
                 tx,
@@ -529,6 +507,7 @@ fn insert_row(tx: &Connection, table: &str, row: &Value) -> Result<()> {
 
 /// Put Space back exactly as it was when the snapshot was taken.
 pub fn restore_snapshot(store: &Store, workspace: &str, id: i64) -> Result<()> {
+    let _guard = REBUILD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut conn = store.connect()?;
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     purge_expired(&tx)?;
@@ -571,26 +550,12 @@ pub fn restore_snapshot(store: &Store, workspace: &str, id: i64) -> Result<()> {
         &current_nodes,
         &current_revs,
     )?;
-    tx.execute(
-        "DELETE FROM space_backfill_state WHERE workspace_id=?1",
-        params![workspace],
-    )?;
-    for row in data["space_backfill_state"]
-        .as_array()
-        .into_iter()
-        .flatten()
-    {
-        tx.execute(
-            "INSERT INTO space_backfill_state(workspace_id,done_at,version) VALUES(?1,?2,?3)",
-            params![
-                workspace,
-                row["done_at"].as_str().unwrap_or(""),
-                row["version"].as_i64().unwrap_or(0)
-            ],
-        )?;
-    }
     tx.execute("DELETE FROM space_snapshots WHERE id=?1", params![id])?;
     tx.commit()?;
+    drop(conn);
+    // The current backfill state is kept. Pages for events ingested since the
+    // snapshot grow back now.
+    replay_events(store, workspace, Some(&taken_at))?;
     Ok(())
 }
 
@@ -808,6 +773,45 @@ mod tests {
     }
 
     #[test]
+    fn restore_does_not_duplicate_revisions() {
+        let (store, ws, note) = seeded();
+        add_revision(&store.connect().unwrap(), note, "older text", "edit").unwrap();
+        let res = start_over(&store, &ws, true, true).unwrap();
+        set_body(&store, note, "newer text", "2999-01-01T00:00:00+00:00");
+        restore_snapshot(&store, &ws, res.snapshot_id).unwrap();
+        let n: i64 = store
+            .connect()
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM space_node_revisions WHERE node_id=?1 AND body_md='older text'",
+                params![note],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(n, 1);
+    }
+
+    #[test]
+    fn restore_keeps_backfill_state_and_grows_pages_for_newer_events() {
+        let (store, ws, _) = seeded();
+        let res = start_over(&store, &ws, true, true).unwrap();
+        ev(&store, json!({"product":"Later Product"}));
+        restore_snapshot(&store, &ws, res.snapshot_id).unwrap();
+        let snap = snapshot(&store, &ws).unwrap();
+        assert!(snap.nodes.iter().any(|n| n.name_norm == "later product"));
+        let v: i64 = store
+            .connect()
+            .unwrap()
+            .query_row(
+                "SELECT version FROM space_backfill_state WHERE workspace_id=?1",
+                params![ws],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(v, BACKFILL_VERSION);
+    }
+
+    #[test]
     fn restore_reattaches_pages_written_since() {
         let (store, ws, note) = seeded();
         let res = start_over(&store, &ws, true, true).unwrap();
@@ -831,6 +835,7 @@ mod tests {
         let orphan = snap.nodes.iter().find(|n| n.id == orphan).unwrap();
         assert_eq!(orphan.parent_id, None);
         assert!(orphan.has_body);
-        assert!(!snap.nodes.iter().any(|n| n.name_norm == "brand new"));
+        // The event came after the snapshot, so its page grows back (new id).
+        assert!(snap.nodes.iter().any(|n| n.name_norm == "brand new"));
     }
 }

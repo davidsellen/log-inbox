@@ -1499,6 +1499,66 @@ pub fn list_tidy(
 pub const BACKFILL_VERSION: i64 = 2;
 const BACKFILL_PAGE: i64 = 500;
 
+/// Shared by the backfill, Start over and restore: only one runs at a time.
+pub(crate) static REBUILD_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Grow nodes from events in batches, one short transaction per batch, so
+/// ingest writes can interleave. `received_after` limits it to newer events.
+/// The caller holds `REBUILD_LOCK`.
+pub(crate) fn replay_events(
+    store: &Store,
+    workspace: &str,
+    received_after: Option<&str>,
+) -> Result<usize> {
+    let mut created = 0;
+    let mut last: Option<(String, String)> = None;
+    loop {
+        let mut conn = store.connect()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let batch = {
+            let mut s = tx.prepare(
+                "SELECT timestamp,id,metadata_json FROM log_events
+                 WHERE (?1 IS NULL OR (timestamp,id)>(?1,?2))
+                   AND (?4 IS NULL OR received_at>?4)
+                 ORDER BY timestamp ASC, id ASC LIMIT ?3",
+            )?;
+            s.query_map(
+                params![
+                    last.as_ref().map(|l| l.0.clone()),
+                    last.as_ref().map(|l| l.1.clone()),
+                    BACKFILL_PAGE,
+                    received_after
+                ],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                },
+            )?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        for (_, _, raw) in &batch {
+            let Ok(meta) = serde_json::from_str::<Value>(raw) else {
+                continue;
+            };
+            if identity(&meta) == (None, None) {
+                continue;
+            }
+            created += ensure_nodes_in(&tx, workspace, &meta)?.len();
+        }
+        tx.commit()?;
+        match batch.last() {
+            Some((t, i, _)) if batch.len() as i64 == BACKFILL_PAGE => {
+                last = Some((t.clone(), i.clone()))
+            }
+            _ => break,
+        }
+    }
+    Ok(created)
+}
+
 /// One-time (per version) backfill: create nodes from every event of the last
 /// `days` days. Idempotent; a marker row records the version that completed.
 pub fn backfill_if_needed(store: &Store, workspace: &str, days: i64) -> Result<usize> {
@@ -1506,9 +1566,8 @@ pub fn backfill_if_needed(store: &Store, workspace: &str, days: i64) -> Result<u
 }
 
 fn backfill_versioned(store: &Store, workspace: &str, days: i64, version: i64) -> Result<usize> {
-    // One backfill at a time per process; concurrent page loads just wait.
-    static RUNNING: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let _guard = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
+    // One backfill, rebuild or restore at a time per process.
+    let _guard = REBUILD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let conn = store.connect()?;
     let done: Option<i64> = conn
         .query_row(

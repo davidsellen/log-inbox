@@ -207,7 +207,7 @@ fn manual_minutes(event: &StoredLogEvent) -> i64 {
         .clamp(0, crate::manual_entry::MAX_MINUTES)
 }
 
-fn manual_row(date: NaiveDate, event: &StoredLogEvent) -> TimeReportRow {
+pub(crate) fn manual_row(date: NaiveDate, event: &StoredLogEvent) -> TimeReportRow {
     let project = event_project(event);
     let path = event
         .metadata
