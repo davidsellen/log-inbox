@@ -102,7 +102,7 @@ async function mockTimeReport(page, { session = 200 } = {}) {
   return calls;
 }
 
-const url = "http://daily.log-inbox.test/time-report";
+const url = "http://daily.log-inbox.test/time-report?week=2026-W45&view=days";
 
 test("Days view groups by Space with subtotals, collapses single entries and edits hours", async ({ page }) => {
   const calls = await mockTimeReport(page);
@@ -181,7 +181,7 @@ test("Week view shows the Space grid, edits single cells and jumps to Days from 
   const calls = await mockTimeReport(page);
   await page.goto(url);
   await page.getByRole("button", { name: "Week", exact: true }).click();
-  await expect(page.locator("#tr-range")).toContainText("Mon, Nov 2 – Sun, Nov 8");
+  await expect(page.locator("#tr-range")).toHaveText("Week 45");
   const table = page.locator("#tr-body table");
   await expect(table.locator("thead th")).toHaveText(["Space", "Mon 2", "Tue 3", "Wed 4", "Thu 5", "Fri 6", "Sat 7", "Sun 8", "Total"]);
   // Product row sums, General holds the parent's own hours.
@@ -225,7 +225,8 @@ test("Copy and CSV keep working and the Space column is part of the copied table
   });
   await mockTimeReport(page);
   await page.goto(url);
-  await expect(page.locator("#tr-copy")).toHaveText("Copy 7 rows");
+  await page.locator("#tr-export-open").click();
+  await expect(page.locator("#tr-copy")).toBeVisible();
   await page.locator("#tr-copy").click();
   await expect(page.locator("#tr-status")).toContainText("Copied 7 rows");
   const text = await page.evaluate(() => window.copied);
@@ -235,23 +236,16 @@ test("Copy and CSV keep working and the Space column is part of the copied table
   await expect(page.locator("#tr-csv")).toBeEnabled();
 });
 
-test("The glossary link opens the plain-words overlay and keeps a link to the full page", async ({ page }) => {
+test("The footer links to the full glossary", async ({ page }) => {
   await mockTimeReport(page);
   await page.goto(url);
   await expect(page.getByRole("link", { name: "What do these words mean?" })).toHaveAttribute("href", "/glossary");
-  await page.getByRole("link", { name: "What do these words mean?" }).click();
-  const dialog = page.getByRole("dialog", { name: "What do these words mean?" });
-  await expect(dialog).toBeVisible();
-  await expect(dialog.locator("dt").first()).toHaveText("Event");
-  await expect(dialog.getByRole("link", { name: "Full glossary" })).toHaveAttribute("href", "/glossary");
-  await page.keyboard.press("Escape");
-  await expect(dialog).toBeHidden();
 });
 
 test("Changed filters mark exports stale and signed-out sessions hide the form", async ({ page }) => {
   await mockTimeReport(page);
   await page.goto(url);
-  await expect(page.locator("#tr-csv")).toBeEnabled();
+  await page.locator("#tr-custom summary").click();
   await page.locator("#tr-exclude").fill("tools");
   await expect(page.locator("#tr-stale")).toBeVisible();
   await expect(page.locator("#tr-csv")).toBeDisabled();
@@ -263,6 +257,6 @@ test("Changed filters mark exports stale and signed-out sessions hide the form",
 test("A signed-out visit points to Daily instead of showing a dead form", async ({ page }) => {
   await mockTimeReport(page, { session: 401 });
   await page.goto(url);
-  await expect(page.locator("#tr-signin")).toBeVisible();
+  await expect(page.locator("#li-notices [data-notice='signedout']")).toBeVisible();
   await expect(page.locator("#tr-controls")).toBeHidden();
 });

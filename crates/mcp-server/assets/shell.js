@@ -7,7 +7,16 @@ const PAGES = [
   ["space", "Space", "/space"],
   ["time", "Time report", "/time-report"],
 ];
-const page = document.body.dataset.page || "";
+// Daily and Settings are one app served at two addresses; Reference notes
+// belong to Space. The address decides which header item is current.
+const search = new URLSearchParams(location.search);
+const page =
+  location.pathname === "/settings" ||
+  (location.pathname === "/" && ["settings", "dashboard"].includes(search.get("view")))
+    ? "settings"
+    : location.pathname === "/" && search.get("view") === "knowledge"
+      ? "space"
+      : document.body.dataset.page || "";
 const keyHandlers = { note: null, search: null, step: null };
 let linkHandler = null;
 const notices = new Map();
@@ -348,11 +357,12 @@ export function registerKeys(handlers) {
   Object.assign(keyHandlers, handlers);
 }
 
+// A dialog is open when a native dialog is, or a role=dialog box is actually
+// shown (hidden ancestors, such as a closed overlay, do not count).
 const dialogOpen = () =>
-  Boolean(
-    document.querySelector(
-      "dialog[open], [role=dialog]:not([hidden]), [aria-modal=true]:not([hidden])",
-    ),
+  Boolean(document.querySelector("dialog[open]")) ||
+  [...document.querySelectorAll("[role=dialog], [aria-modal=true]")].some(
+    (box) => box.getClientRects().length > 0,
   );
 
 document.addEventListener("keydown", (event) => {

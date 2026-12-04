@@ -101,7 +101,7 @@ test("Every page has the same header with real links and marks the current page"
     await expect(nav.getByRole("link", { name: "Space" })).toHaveAttribute("href", "/space");
     await expect(nav.getByRole("link", { name: "Time report" })).toHaveAttribute("href", "/time-report");
     await expect(page.getByRole("link", { name: "Log Inbox" })).toHaveAttribute("href", "/");
-    const settings = page.getByRole("link", { name: "Settings" });
+    const settings = page.locator("header").getByRole("link", { name: "Settings", exact: true });
     await expect(settings).toHaveAttribute("href", "/settings");
     await expect(page.locator("header [aria-current='page']")).toHaveCount(current ? 1 : 0);
     if (current) {
@@ -136,7 +136,7 @@ test("The footer links the glossary, shows the last agent report and opens Keys"
   await keys.click();
   const pop = page.locator("#li-keys");
   await expect(pop).toBeVisible();
-  for (const key of ["n", "/", "[", "]"]) await expect(pop.locator(".kbd", { hasText: new RegExp(`^\\${key}$`) })).toBeVisible();
+  await expect(pop.locator(".kbd")).toHaveText(["n", "/", "[", "]"]);
   await page.keyboard.press("Escape");
   await expect(pop).toBeHidden();
 });
@@ -175,7 +175,7 @@ test("Time report keeps week, view and space in the URL; places push, toggles re
   await mock(page);
   await page.goto(`${ORIGIN}/time-report?week=2026-W48&view=days`);
   await expect(page.locator("#tr-range")).toHaveText("Week 48");
-  await expect(page.locator("#day-2026-11-30")).toBeVisible();
+  await expect(page.locator("#day-2026-11-27")).toBeVisible();
   // A toggle replaces: Back does not step through it.
   await page.getByRole("button", { name: "Week", exact: true }).click();
   await expect(page).toHaveURL(`${ORIGIN}/time-report?week=2026-W48&view=week`);
@@ -217,14 +217,14 @@ test("The keys: / filters, [ ] step the week, n opens Daily; ignored while typin
   await page.keyboard.press("/");
   await expect(page.getByRole("searchbox", { name: "Filter pages" })).toBeFocused();
   await page.getByRole("searchbox", { name: "Filter pages" }).press("n");
-  await expect(page).toHaveURL(`${ORIGIN}/space`);
+  await expect(page).toHaveURL(`${ORIGIN}/space?node=1`);
   await page.getByRole("searchbox", { name: "Filter pages" }).blur();
   // A dialog swallows the keys.
   await page.evaluate(() => {
     document.getElementById("dlg").hidden = false;
   });
   await page.keyboard.press("n");
-  await expect(page).toHaveURL(`${ORIGIN}/space`);
+  await expect(page).toHaveURL(`${ORIGIN}/space?node=1`);
   await page.evaluate(() => {
     document.getElementById("dlg").hidden = true;
   });
