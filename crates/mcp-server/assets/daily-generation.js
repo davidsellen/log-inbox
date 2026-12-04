@@ -370,7 +370,7 @@ export function createGenerationModels({ app, api, openSettings }) {
         ? "Testing the Daily response contract…"
         : "Saving generation settings…",
     );
-    $("settings-generation-title")
+    $("settings-draft-title")
       .closest("section")
       .setAttribute("aria-busy", "true");
     try {
@@ -398,9 +398,7 @@ export function createGenerationModels({ app, api, openSettings }) {
       return null;
     } finally {
       busy = false;
-      $("settings-generation-title")
-        .closest("section")
-        .removeAttribute("aria-busy");
+      $("settings-draft-title").closest("section").removeAttribute("aria-busy");
       for (const control of [
         $("generation-connection-name"),
         $("generation-endpoint"),
@@ -524,7 +522,7 @@ export function createGenerationModels({ app, api, openSettings }) {
       renderDaily();
     });
     $("generation-manage-link").addEventListener("click", () =>
-      openSettings("generation"),
+      openSettings("draft"),
     );
     $("generation-reload-settings").addEventListener("click", load);
     $("generation-default").addEventListener("change", updateDefaultHelp);

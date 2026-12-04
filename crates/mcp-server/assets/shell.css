@@ -746,3 +746,13 @@ kbd,
 .li-menu2[hidden] {
   display: none;
 }
+
+.it[hidden] {
+  display: none;
+}
+.li-gear .li-gear-icon {
+  margin-right: 6px;
+}
+h1[tabindex="-1"]:focus {
+  outline: none;
+}

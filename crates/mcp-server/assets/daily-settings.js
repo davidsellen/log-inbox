@@ -5,6 +5,7 @@ import {
   isPlainLinkClick,
   preparationRunLabel,
 } from "./daily-helpers.js";
+import { canonicalSection } from "./daily-navigation.js";
 // Settings owns destination, automation, and migration forms and requests.
 export function createSettings({
   generationModels,
@@ -28,11 +29,14 @@ export function createSettings({
     connectAddress: localStorage.getItem("logInbox.agentAddress") || "",
     initialized: false,
     saving: false,
+    syncRequested: false,
   };
   const forms = {
     destination: "settings-form",
     preparation: "automation-box",
   };
+  // Rail sections that own a form with unsaved-change tracking.
+  const sectionForms = { sync: "destination", draft: "preparation" };
   const baselines = new Map();
   function values(section) {
     return JSON.stringify(
@@ -49,20 +53,27 @@ export function createSettings({
     );
   }
   function updateDirtyLabels() {
-    $("reference-settings").href =
-      `?date=${encodeURIComponent(app.date)}&view=knowledge`;
     for (const link of document.querySelectorAll("[data-settings-link]")) {
       if (!link.dataset.label) link.dataset.label = link.textContent;
       const section = link.dataset.settingsLink;
-      link.textContent = `${link.dataset.label}${dirty(section) ? " · Unsaved" : ""}`;
-      $("settings-section-select").querySelector(
-        `option[value="${section}"]`,
-      ).textContent = link.textContent;
-      link.href = `?date=${encodeURIComponent(app.date)}&view=settings&section=${section}`;
+      link.textContent = `${link.dataset.label}${dirty(sectionForms[section]) ? " · Unsaved" : ""}`;
+      link.href = `/settings?section=${section}`;
     }
     updateSaveButtons();
     $("save-agent-guidance").disabled =
       !app.csrf || state.saving || !agentGuidanceDirty();
+  }
+  // Markdown sync is on only when a destination is already configured.
+  function renderSync() {
+    const profile = state.workspaceSettings?.active_profile;
+    const on = Boolean(profile);
+    const reveal = on || state.syncRequested;
+    $("sync-status").textContent = on ? "On" : "Off";
+    $("sync-turn-on").hidden = reveal;
+    $("settings-form").hidden = !reveal;
+    $("sync-summary").hidden = !on;
+    $("sync-folder").textContent = profile?.daily_root || "";
+    $("sync-pattern").textContent = profile?.daily_pattern || "";
   }
   function agentGuidanceDirty() {
     return (
@@ -321,8 +332,9 @@ export function createSettings({
     }
   }
   function showSection(section) {
-    section = forms[section] || section === "generation" ? section : "general";
-    if (section === "generation") void generationModels.load();
+    section = canonicalSection(section);
+    if (section === "draft") void generationModels.load();
+    if (section === "sync") renderSync();
     app.settingsSection = section;
     for (const panel of document.querySelectorAll("[data-settings-section]"))
       panel.hidden = panel.dataset.settingsSection !== section;
@@ -331,7 +343,6 @@ export function createSettings({
         link.setAttribute("aria-current", "page");
       else link.removeAttribute("aria-current");
     }
-    $("settings-section-select").value = section;
     updateDirtyLabels();
   }
   async function loadWorkspaceSettings() {
@@ -433,7 +444,7 @@ export function createSettings({
         row.append(detail);
         const actions = el("div", "actions");
         actions.append(
-          action("Generation settings", () => openSettings("generation")),
+          action("Generation settings", () => openSettings("draft")),
           action("Open day", () => selectDay(run.local_date)),
           action(
             "Retry now",
@@ -473,6 +484,7 @@ export function createSettings({
   }
   function prepare() {
     refreshAccess();
+    renderSync();
     if (state.initialized) return;
     const profile = state.workspaceSettings?.active_profile;
     $("workspace-path").textContent =
@@ -509,7 +521,7 @@ export function createSettings({
     return selectView(
       "settings",
       true,
-      typeof section === "string" ? section : ready ? "general" : "destination",
+      typeof section === "string" ? section : ready ? "agents" : "sync",
     );
   }
 
@@ -642,10 +654,7 @@ export function createSettings({
         $("day").value = app.date;
       }
       if (!hasPendingChanges()) await loadDay();
-      $("dashboard-open").disabled = !(
-        state.workspaceSettings?.active_profile &&
-        state.workspaceSettings.binding_matches
-      );
+      renderSync();
       $("settings-preview").textContent =
         "Destination saved. Existing days keep their previous destinations.";
       $("save-settings").disabled = true;
@@ -707,20 +716,27 @@ export function createSettings({
     }
   }
   function bindEvents() {
-    $("settings").addEventListener("click", openSettings);
-    $("close-settings").addEventListener("click", () => selectView("daily"));
-    $("back-to-settings").addEventListener("click", () =>
-      openSettings("general"),
-    );
     for (const link of document.querySelectorAll("[data-settings-link]"))
       link.addEventListener("click", (event) => {
         if (!isPlainLinkClick(event)) return;
         event.preventDefault();
         selectView("settings", true, link.dataset.settingsLink);
       });
-    $("settings-section-select").addEventListener("change", (event) =>
-      selectView("settings", true, event.target.value),
-    );
+    $("sync-turn-on").addEventListener("click", () => {
+      state.syncRequested = true;
+      renderSync();
+      $("setting-timezone").focus();
+    });
+    $("sign-out").addEventListener("click", async () => {
+      $("sign-out").disabled = true;
+      try {
+        await api("/api/v2/auth/logout", { method: "POST", body: "{}" });
+        location.reload();
+      } catch (error) {
+        $("sign-out-status").textContent = error.message;
+        $("sign-out").disabled = false;
+      }
+    });
     $("settings-page").addEventListener("input", updateDirtyLabels);
     $("settings-page").addEventListener("change", updateDirtyLabels);
     $("agent-guidance-fields").addEventListener("change", () => {
@@ -754,11 +770,6 @@ export function createSettings({
     $("commit-migration").addEventListener("click", () =>
       saving("migration-box", commitMigration),
     );
-    $("reference-settings").addEventListener("click", (event) => {
-      if (!isPlainLinkClick(event)) return;
-      event.preventDefault();
-      selectView("knowledge");
-    });
   }
   return {
     bindEvents,
@@ -768,6 +779,13 @@ export function createSettings({
     loadAutomation,
     loadMigration,
     openSettings,
+    requestSync: () => {
+      state.syncRequested = true;
+      renderSync();
+    },
+    get syncOn() {
+      return Boolean(state.workspaceSettings?.active_profile);
+    },
     prepare,
     showSection,
     hasChanges: () =>

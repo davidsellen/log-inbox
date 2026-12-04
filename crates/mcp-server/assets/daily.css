@@ -45,74 +45,9 @@ button:disabled {
   cursor: not-allowed;
   opacity: 0.5;
 }
-header {
-  background: #0f2119;
-  color: #fff;
-}
-.bar,
-.shell {
-  max-width: 1008px;
-  margin: auto;
-  padding: 0 24px;
-}
-.bar {
-  min-height: 56px;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 16px;
-}
-.brand {
-  color: inherit;
-  text-decoration: none;
-  font-weight: 750;
-  font-size: 18px;
-}
-.header-link {
-  background: transparent;
-  border-color: transparent;
-  color: #fff;
-  min-height: 44px;
-}
-button.header-link:not(:disabled):hover {
-  background: #ffffff12;
-  text-decoration: underline;
-}
-a.header-link {
-  display: inline-flex;
-  align-items: center;
-  padding: 0 0.8rem;
-  border-radius: 7px;
-  font-weight: 650;
-  text-decoration: none;
-}
-a.header-link:hover {
-  background: #ffffff12;
-  text-decoration: underline;
-}
-a.header-link[aria-current="page"] {
-  text-decoration: underline;
-  text-underline-offset: 6px;
-}
-.bar :focus-visible {
-  outline-color: #b9d6c8;
-}
-.connection-warning {
-  background: #fff8e8;
-  color: var(--amber);
-  border-bottom: 1px solid #e7c77d;
-}
-.connection-warning .bar {
-  flex-wrap: wrap;
-  padding-block: 8px;
-}
 main.shell {
   padding-top: 32px;
   padding-bottom: 60px;
-}
-#daily-panel {
-  max-width: 960px;
-  margin-inline: auto;
 }
 .history-body {
   display: flex;
@@ -751,36 +686,9 @@ dialog::backdrop {
   justify-self: start;
   padding-block: 8px;
 }
-.settings-head {
-  display: flex;
-  justify-content: space-between;
-  align-items: flex-start;
-  gap: 16px;
-  margin-bottom: 24px;
-}
-.settings-head h1 {
-  margin: 0;
-}
 .settings-layout {
-  display: grid;
-  grid-template-columns: 210px minmax(0, 1fr);
-  gap: 24px;
-  align-items: start;
-}
-#settings-sections {
-  display: grid;
-  gap: 6px;
-}
-#settings-sections a {
-  color: var(--ink);
-  text-decoration: none;
-  padding: 12px;
-  border-radius: 7px;
-}
-#settings-sections a[aria-current="page"] {
-  background: #e5f1eb;
-  color: #096440;
-  font-weight: 700;
+  max-width: 760px;
+  margin-top: 20px;
 }
 .settings-content {
   min-width: 0;
@@ -790,9 +698,6 @@ dialog::backdrop {
 }
 .settings-content form {
   min-width: 0;
-}
-.settings-mobile-nav {
-  display: none;
 }
 #workspace-path {
   overflow-wrap: anywhere;
@@ -816,19 +721,6 @@ dialog::backdrop {
   }
   #draft-card > .card-head h2 {
     margin-bottom: 0;
-  }
-  .settings-layout {
-    grid-template-columns: minmax(0, 1fr);
-    gap: 12px;
-  }
-  #settings-sections {
-    display: none;
-  }
-  .settings-mobile-nav {
-    display: grid;
-  }
-  .settings-head {
-    flex-direction: column;
   }
 }
 .settings-fields {
@@ -1158,14 +1050,9 @@ dialog::backdrop {
   margin: 0.35rem 0;
 }
 
-#dashboard-panel {
-  max-width: 960px;
-  margin-inline: auto;
-}
 #dashboard-panel > .card-head {
   align-items: flex-start;
 }
-#dashboard-panel h1,
 #dashboard-panel h2 {
   margin-top: 0;
 }
@@ -1295,7 +1182,9 @@ dialog::backdrop {
   margin: 2px 0 10px;
 }
 kbd {
-  font: 12px ui-monospace, monospace;
+  font:
+    12px ui-monospace,
+    monospace;
   border: 1px solid var(--line);
   border-bottom-width: 2px;
   border-radius: 4px;
@@ -1402,7 +1291,9 @@ kbd {
   align-items: center;
 }
 .qn-chip {
-  font: 13px ui-monospace, monospace;
+  font:
+    13px ui-monospace,
+    monospace;
   background: #f1f4f2;
   border-radius: 6px;
   padding: 2px 8px;
@@ -1495,4 +1386,57 @@ kbd {
   .note-actions {
     grid-column: 1 / -1;
   }
+}
+
+/* Frame (shell.css): content sits left of the page, beside the rail. */
+.li-content main.shell {
+  max-width: none;
+  margin: 0;
+  padding: 0;
+}
+.li-content .day-head h1,
+.li-content #settings-title,
+.li-content #knowledge-title {
+  font-size: 26px;
+  font-weight: 650;
+  letter-spacing: -0.01em;
+  margin: 0;
+}
+.daily-content > .li-col-main,
+.daily-content > .li-col-side {
+  display: grid;
+  gap: 16px;
+  align-content: start;
+  min-width: 0;
+}
+.daily-content > .li-col-side {
+  margin-top: 16px;
+}
+@container li-main (min-width: 880px) {
+  .daily-content > .li-col-side {
+    margin-top: 0;
+  }
+}
+.sync-state {
+  display: flex;
+  gap: 12px;
+  align-items: center;
+  margin: 12px 0;
+}
+.sync-summary .dl {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: 6px 14px;
+  margin: 0 0 16px;
+  font-size: 14px;
+}
+.sync-summary dt {
+  color: #7a877f;
+}
+.sync-summary dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+.sync-form {
+  min-width: 0;
 }

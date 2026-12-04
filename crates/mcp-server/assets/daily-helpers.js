@@ -163,3 +163,16 @@ export function isLifecycleSignal(event) {
     (event?.message || "").trim(),
   );
 }
+
+// ISO 8601 week of a YYYY-MM-DD date, written like the Time report URL: 2026-W49.
+export function isoWeekKey(date) {
+  const day = new Date(`${date}T12:00:00Z`);
+  day.setUTCDate(day.getUTCDate() - ((day.getUTCDay() + 6) % 7) + 3);
+  const jan4 = new Date(Date.UTC(day.getUTCFullYear(), 0, 4, 12));
+  const week =
+    1 +
+    Math.round(
+      ((day - jan4) / 86400000 - 3 + ((jan4.getUTCDay() + 6) % 7)) / 7,
+    );
+  return `${day.getUTCFullYear()}-W${String(week).padStart(2, "0")}`;
+}

@@ -7,14 +7,23 @@ import {
   identityLabel,
   reviewedFactText,
   isLifecycleSignal,
+  isoWeekKey,
 } from "./daily-helpers.js";
-import { createNavigation } from "./daily-navigation.js";
+import { createNavigation, canonicalSection } from "./daily-navigation.js";
 import { createReferenceNotes } from "./daily-references.js";
 import { readableManagedBlock } from "./daily-helpers.js";
 import { createGenerationModels } from "./daily-generation.js";
 import { createSettings } from "./daily-settings.js";
 import { createHistory } from "./daily-history.js";
 import { createDashboard } from "./daily-dashboard.js";
+import { createDailyRail } from "./daily-rail.js";
+import {
+  showNotice,
+  hideNotice,
+  setLocked,
+  registerKeys,
+  interceptLinks,
+} from "./shell.js";
 import { createQuickAdd, formatDuration } from "./quick-add.js";
 import {
   renderRecapEditor,
@@ -90,10 +99,11 @@ async function api(path, options = {}) {
     try {
       response = await fetch(path, { ...options, headers });
     } catch (error) {
-      $("connection-warning").hidden = false;
+      showNotice("offline", { onRetry: retryConnection });
       throw error;
     }
-    $("connection-warning").hidden = response.status < 500;
+    if (response.status < 500) hideNotice("offline");
+    else showNotice("offline", { onRetry: retryConnection });
     const body =
       response.status === 204
         ? null
@@ -123,25 +133,22 @@ async function boot() {
   const url = new URL(location.href);
   const requested = url.searchParams.get("date");
   const requestedDate = validDate(requested) ? requested : null;
-  const requestedView = ["knowledge", "settings", "dashboard"].includes(
-    url.searchParams.get("view"),
-  )
-    ? url.searchParams.get("view")
-    : "daily";
-  const requestedSection = url.searchParams.get("section") || "general";
+  const oldView = url.searchParams.get("view");
+  // /?view=settings and /?view=dashboard now live at /settings.
+  const requestedView =
+    url.pathname === "/settings" || ["settings", "dashboard"].includes(oldView)
+      ? "settings"
+      : oldView === "knowledge"
+        ? "knowledge"
+        : "daily";
+  const requestedSection = canonicalSection(
+    oldView === "dashboard" ? "overview" : url.searchParams.get("section"),
+  );
   try {
     const session = await api("/api/v2/auth/session");
     state.csrf = session.csrf_token;
-    $("login-panel").hidden = true;
-    $("unlock").hidden = Boolean(state.csrf);
-    $("settings").hidden = false;
-    $("dashboard-open").hidden = false;
-    $("time-report-open").hidden = false;
-    $("space-link").hidden = false;
-    $("time-report-open").onclick = () =>
-      window.location.assign("/time-report");
-    $("dashboard-open").disabled = true;
-    $("settings").disabled = true;
+    hideNotice("signedout");
+    setLocked(!state.csrf, { onSignedIn: signedIn });
     await settings.loadWorkspaceSettings();
     if (
       !settings.workspaceSettings.active_profile ||
@@ -149,7 +156,7 @@ async function boot() {
     ) {
       state.date = requestedDate || localDate();
       $("day").value = state.date;
-      await selectView(requestedView, false);
+      await selectView(requestedView, false, requestedSection);
       $("daily-app").hidden = false;
       const message = settings.workspaceSettings.active_profile
         ? "The mounted workspace changed. Review workspace settings before choosing Knowledge folders."
@@ -161,8 +168,8 @@ async function boot() {
           : "Review and save Daily settings before generating your first record.",
         true,
       );
-      await settings.openSettings("destination");
-      $("settings").disabled = false;
+      settings.requestSync();
+      await settings.openSettings("sync");
       return;
     }
     await settings.loadAutomation();
@@ -175,8 +182,10 @@ async function boot() {
     void generationModels.load();
     await selectView(requestedView, false, requestedSection);
     $("daily-app").hidden = false;
-    $("settings").disabled = false;
-    $("dashboard-open").disabled = false;
+    if (url.searchParams.get("focus") === "note" && requestedView === "daily") {
+      history.replaceState(history.state, "", `/?date=${state.date}`);
+      ensureQuickAdd().focus();
+    }
     if (
       settings.migration?.cutover_status !== "completed" &&
       settings.migration?.items?.length
@@ -187,7 +196,6 @@ async function boot() {
       );
     }
   } catch (error) {
-    $("settings").disabled = false;
     if (error.status === 401) showLogin();
     else {
       $("daily-app").hidden = false;
@@ -196,16 +204,29 @@ async function boot() {
   }
 }
 
+// Signed out (or unlocking): the shared notice signs in without leaving the URL.
+async function signedIn(result) {
+  state.csrf = result.csrf_token;
+  hideNotice("signedout");
+  setLocked(false);
+  await boot();
+}
+
 function showLogin() {
   $("main-shell").hidden = false;
   $("settings-page").hidden = true;
-  $("login-panel").hidden = false;
-  $("dashboard-open").hidden = true;
-  $("space-link").hidden = true;
   $("daily-app").hidden = true;
-  $("unlock").hidden = true;
-  $("login-error").hidden = true;
-  $("owner-secret").focus();
+  setLocked(false);
+  showNotice("signedout", { onSignedIn: signedIn });
+  document.getElementById("owner-secret")?.focus();
+}
+
+async function retryConnection() {
+  try {
+    await api("/api/v2/auth/session");
+  } catch (error) {
+    if (error.status === 401) showLogin();
+  }
 }
 
 // Loading and rendering the selected day. Polling uses the same load version below.
@@ -291,13 +312,15 @@ function renderDaily() {
   const apply = data.apply_status;
   const pending = apply && apply.state !== "finalized";
   const invalidContext = state.contextDetails?.status === "invalid";
-  $("write-status").textContent = applied
-    ? "Applied to Markdown"
-    : pending
-      ? "Apply needs attention"
-      : dismissed
-        ? "Dismissed — nothing will be written"
-        : "Nothing is written yet";
+  $("write-status").textContent = !settings.syncOn
+    ? "Markdown sync is off. Copy the draft to use it."
+    : applied
+      ? "Applied to Markdown"
+      : pending
+        ? "Apply needs attention"
+        : dismissed
+          ? "Dismissed — nothing will be written"
+          : "Nothing is written yet";
   $("apply-attention").hidden = !pending;
   if (pending) {
     $("apply-attention-message").textContent =
@@ -312,7 +335,8 @@ function renderDaily() {
     $("retry-apply").hidden = !apply.can_retry;
     $("retry-apply").disabled = !state.csrf || state.saving;
   }
-  $("review-apply").hidden = !data.current_revision || dismissed;
+  $("review-apply").hidden =
+    !data.current_revision || dismissed || !settings.syncOn;
   $("review-apply").textContent = applied
     ? "Review & reapply"
     : "Review & save";
@@ -709,9 +733,9 @@ function renderManual(data) {
   for (const entry of older) list.append(noteRow("older", entry));
   root.append(list);
   const also = el("p", "also subtle");
-  const link = el("a", "", "time report");
-  link.href = "/time-report";
-  also.append("Also on your ", link, ".");
+  const link = el("a", "", "On your time report");
+  link.href = `/time-report?week=${isoWeekKey(state.date)}`;
+  also.append(link);
   root.append(also);
 }
 
@@ -1096,7 +1120,7 @@ function renderEvidence(events, decisions, deferrals) {
       "Recommend for future reports",
       async () => {
         const field = select.value;
-        await settings.openSettings("general");
+        await settings.openSettings("agents");
         settings.recommendAgentField(field);
       },
       { disabled: !state.csrf },
@@ -2241,6 +2265,7 @@ function renderIntake(intake) {
 function render() {
   renderDaily();
   renderGeneration();
+  rail.update();
   $("copy-draft").hidden = !state.data?.current_revision;
   $("copy-draft").disabled = Boolean(state.editingDraft);
   if (state.contextDetails?.status === "none") $("context-card").hidden = true;
@@ -2430,7 +2455,8 @@ const dashboard = createDashboard({
   openDay: (date) => selectDay(date),
   openSettings: (section) => settings.openSettings(section),
 });
-$("dashboard-open").addEventListener("click", () => selectView("dashboard"));
+const rail = createDailyRail({ state, api, selectDay });
+rail.bind();
 const historySearch = createHistory({
   state,
   api,
@@ -2441,35 +2467,6 @@ const historySearch = createHistory({
   renderManual,
   renderCandidate,
 });
-async function signIn(event) {
-  event.preventDefault();
-  const button = $("login-form").querySelector("button[type=submit]");
-  button.disabled = true;
-  $("login-error").hidden = true;
-  try {
-    const result = await api("/api/v2/auth/login", {
-      method: "POST",
-      body: JSON.stringify({
-        owner_secret: $("owner-secret").value,
-        remember_me: $("remember-login").checked,
-      }),
-    });
-    state.csrf = result.csrf_token;
-    $("owner-secret").value = "";
-    $("remember-login").checked = false;
-    await boot();
-  } catch (error) {
-    $("login-error").textContent =
-      error.status === 401
-        ? "That owner secret does not match. Use the dashboard owner secret; activity and model API keys cannot sign in."
-        : error.message;
-    $("login-error").hidden = false;
-    $("owner-secret").focus();
-  } finally {
-    button.disabled = false;
-  }
-}
-
 function toggleDraftEditor() {
   if (
     state.editingDraft &&
@@ -2523,18 +2520,6 @@ async function cancelGeneration() {
 }
 
 function bindDailyEvents() {
-  $("retry-connection").addEventListener("click", async () => {
-    $("retry-connection").disabled = true;
-    try {
-      await api("/api/v2/auth/session");
-    } catch (error) {
-      if (error.status === 401) showLogin();
-    } finally {
-      $("retry-connection").disabled = false;
-    }
-  });
-  $("login-form").addEventListener("submit", signIn);
-  $("unlock").addEventListener("click", showLogin);
   $("previous-day").addEventListener("click", () => shiftDay(-1));
   $("next-day").addEventListener("click", () => shiftDay(1));
   $("today").addEventListener("click", () =>
@@ -2565,24 +2550,6 @@ function bindDailyEvents() {
   const closeApply = () => closeDialog($("apply-dialog"));
   $("close-apply").addEventListener("click", closeApply);
   $("cancel-apply").addEventListener("click", closeApply);
-  document.addEventListener("keydown", (event) => {
-    if (
-      event.key !== "n" ||
-      event.ctrlKey ||
-      event.metaKey ||
-      event.altKey ||
-      state.view !== "daily" ||
-      $("daily-app").hidden ||
-      !state.data ||
-      /^(INPUT|TEXTAREA|SELECT)$/.test(event.target.tagName) ||
-      event.target.isContentEditable ||
-      document.querySelector("dialog[open]")
-    )
-      return;
-    event.preventDefault();
-    ensureQuickAdd().focus();
-    $("notes-card").scrollIntoView?.({ block: "nearest" });
-  });
   $("evidence").addEventListener("change", (event) => {
     if (event.target.matches("select[data-evidence-id]"))
       event.target.dataset.userChanged = "true";
@@ -2595,7 +2562,7 @@ function bindDailyEvents() {
   $("copy-draft").addEventListener("click", copyDraft);
   $("cancel-generation").addEventListener("click", cancelGeneration);
   $("generation-repair-settings").addEventListener("click", () =>
-    settings.openSettings("generation"),
+    settings.openSettings("draft"),
   );
   $("view-generation").addEventListener("click", () => {
     const attempt = activeAttempt();
@@ -2630,6 +2597,39 @@ function bindDailyEvents() {
   $("activity-next").addEventListener("click", () => moveActivity(1));
 }
 bindDailyEvents();
+// n and [ ] are shared keys; the shell ignores them while typing or in a dialog.
+registerKeys({
+  note: async () => {
+    if (!state.data) return;
+    if (state.view !== "daily" && !(await selectView("daily"))) return;
+    ensureQuickAdd().focus();
+    $("notes-card").scrollIntoView?.({ block: "nearest" });
+  },
+  step: (amount) => {
+    if (state.view === "daily" && !$("daily-app").hidden && state.data)
+      shiftDay(amount);
+  },
+});
+// Daily and Settings are one app: header links to them keep unsaved edits and
+// use history, so Back returns to the previous place.
+interceptLinks((url) => {
+  if ($("daily-app").hidden && $("settings-page").hidden) return false;
+  if (url.pathname === "/settings") {
+    void selectView(
+      "settings",
+      true,
+      url.searchParams.get("section") || state.settingsSection,
+    );
+    return true;
+  }
+  if (url.pathname === "/") {
+    const date = url.searchParams.get("date");
+    if (validDate(date)) void selectDay(date);
+    else void selectView("daily");
+    return true;
+  }
+  return false;
+});
 referenceNotes.bindEvents();
 settings.bindEvents();
 generationModels.bindEvents();

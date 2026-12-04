@@ -5,933 +5,981 @@
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>Log Inbox · Daily</title>
     <link rel="stylesheet" href="/assets/daily.css" />
+    <link rel="stylesheet" href="/assets/shell.css" />
   </head>
-  <body>
-    <header>
-      <div class="bar">
-        <a class="brand" id="home-link" href="/">Log Inbox</a>
-        <div class="actions">
-          <button id="dashboard-open" class="header-link" hidden>
-            Dashboard
-          </button>
-          <button id="time-report-open" class="header-link" hidden>
-            Time report
-          </button>
-          <a id="space-link" class="header-link" href="/space" hidden>Space</a>
-          <button id="settings" class="header-link" hidden>Settings</button
-          ><button id="unlock" hidden>Unlock changes</button>
-        </div>
-      </div>
-    </header>
-    <div
-      id="connection-warning"
-      class="connection-warning"
-      role="status"
-      hidden
-    >
-      <div class="bar">
-        <span>Connection trouble. Your edits are still here.</span>
-        <button id="retry-connection">Retry connection</button>
-      </div>
-    </div>
-    <main class="shell" id="main-shell">
-      <section id="login-panel" class="card" hidden>
-        <h1>Open your Daily log</h1>
-        <p class="subtle" id="login-help">
-          Use the dashboard owner secret configured for Log Inbox. Activity API
-          keys and model API keys cannot sign in. The secret is never stored by
-          this page.
-        </p>
-        <p id="login-error" class="notice error" role="alert" hidden></p>
-        <form id="login-form" class="field">
-          <label for="owner-secret">Owner secret</label
-          ><input
-            id="owner-secret"
-            type="password"
-            autocomplete="current-password"
-            aria-describedby="login-help login-error"
-            required
-          /><label class="check-field"
-            ><input id="remember-login" type="checkbox" /><span
-              >Keep me signed in on this device for 30 days</span
-            ></label
-          ><button class="primary" type="submit">Sign in</button>
-        </form>
-      </section>
-      <section id="daily-app" hidden>
-        <section id="dashboard-panel" aria-labelledby="dashboard-title" hidden>
-          <div class="card-head">
-            <div>
-              <h1 id="dashboard-title">Dashboard</h1>
-              <p id="dashboard-window" class="subtle">
-                Recent activity and preparation
-              </p>
+  <body data-page="daily" data-rail="Pick a day">
+    <div data-shell-content>
+      <main class="shell" id="main-shell">
+        <section id="daily-app" hidden>
+          <section id="daily-panel" aria-labelledby="day-title">
+            <div class="day-head">
+              <div>
+                <h1 id="day-title">Daily</h1>
+                <div id="status" class="subtle"></div>
+              </div>
             </div>
-            <button id="dashboard-refresh" type="button">Refresh</button>
-          </div>
-          <div class="stack">
-            <section class="card" aria-labelledby="dashboard-preparation-title">
-              <div class="card-head">
-                <h2 id="dashboard-preparation-title">Preparation</h2>
-                <button id="dashboard-preparation-settings" type="button">
-                  Preparation settings
-                </button>
+            <nav class="date-nav" aria-label="Daily navigation">
+              <div class="date-stepper">
+                <button id="previous-day" aria-label="Previous day">←</button
+                ><input
+                  id="day"
+                  type="date"
+                  aria-label="Daily log date"
+                /><button id="next-day" aria-label="Next day">→</button>
               </div>
-              <p
-                id="dashboard-preparation-status"
-                class="notice"
-                role="status"
-                hidden
-              ></p>
-              <div id="dashboard-preparation"></div>
-            </section>
-            <section class="card" aria-labelledby="dashboard-review-title">
-              <h2 id="dashboard-review-title">Days to review</h2>
-              <p
-                id="dashboard-review-status"
-                class="notice"
-                role="status"
-                hidden
-              ></p>
-              <div id="dashboard-review"></div>
-            </section>
-            <section class="card" aria-labelledby="dashboard-models-title">
-              <div class="card-head">
-                <h2 id="dashboard-models-title">Model results</h2>
-                <button id="dashboard-model-settings" type="button">
-                  Generation settings
-                </button>
-              </div>
-              <p class="subtle">
-                Latest 100 attempts. End-to-end time includes preparation and
-                saving. Workload and provider load vary; small samples do not
-                establish a faster or better model.
-              </p>
-              <p
-                id="dashboard-models-status"
-                class="notice"
-                role="status"
-                hidden
-              ></p>
-              <div id="dashboard-models"></div>
-            </section>
-          </div>
-        </section>
-        <section id="daily-panel" aria-labelledby="day-title">
-          <div class="day-head">
-            <div>
-              <h1 id="day-title">Daily</h1>
-              <div id="status" class="subtle"></div>
-            </div>
-          </div>
-          <nav class="date-nav" aria-label="Daily navigation">
-            <div class="date-stepper">
-              <button id="previous-day" aria-label="Previous day">←</button
-              ><input id="day" type="date" aria-label="Daily log date" /><button
-                id="next-day"
-                aria-label="Next day"
-              >
-                →
-              </button>
-            </div>
-            <button id="today">Today</button>
-            <button id="search-history">Search history</button>
-            <button id="back-to-results" hidden>Back to results</button>
-          </nav>
-          <p id="day-count" class="subtle day-count" aria-live="polite"></p>
-          <details id="attention-panel" class="attention-panel" hidden>
-            <summary id="attention-summary">Needs attention</summary>
-            <div id="attention-list"></div>
-          </details>
-          <div id="day-load-status" class="notice" role="status" hidden>
-            <span id="day-load-message"></span>
-            <button id="retry-day-load" hidden>Retry loading day</button>
-          </div>
-
-          <div id="notice" class="notice" hidden role="status"></div>
-          <div class="stack daily-content">
-            <section id="empty-day" class="card" hidden>
-              <h2 id="empty-day-title"></h2>
-              <p id="empty-day-message" class="subtle"></p>
-            </section>
-            <section
-              class="card"
-              id="notes-card"
-              aria-labelledby="notes-title"
-            >
-              <h2 id="notes-title">My notes</h2>
-              <p class="subtle notes-help">
-                Press <kbd>n</kbd> to jump here. Example:
-                <code>[Sweet CRM › Onboarding] customer call 45m</code>. The
-                duration is optional; without one it is just a note.
-              </p>
-              <div id="note-quick-add"></div>
-              <div id="manual-list"></div>
-            </section>
-            <section class="card" id="draft-card">
-              <div class="card-head">
-                <h2>Daily draft</h2>
-                <div class="actions">
-                  <button id="edit-draft" hidden>Edit draft</button>
-                  <button id="save-candidate" hidden>Save edits</button>
-                </div>
-              </div>
-              <p id="draft-intro" class="draft-intro">
-                Turn today's notes and activity into a draft you can edit.
-              </p>
-              <div class="draft-start">
-                <button id="generate" class="primary">Create draft</button>
-                <p class="subtle draft-safety">
-                  Nothing is written to your daily note until you review and
-                  confirm.
-                </p>
-              </div>
-              <section
-                id="signal-precheck"
-                class="notice info"
-                aria-labelledby="signal-precheck-text"
-                hidden
-              >
-                <p id="signal-precheck-text">
-                  Today's activity has no work summaries yet, only session
-                  start/stop signals. An AI summary would be thin.
-                </p>
-                <div class="actions">
-                  <button id="signal-precheck-record" class="primary">
-                    Use activity list
-                  </button>
-                  <button id="signal-precheck-continue">Create anyway</button>
-                </div>
-              </section>
-              <details id="draft-options" class="draft-options">
-                <summary>
-                  Draft options
-                  <span id="draft-options-summary" class="subtle"></span>
-                </summary>
-                <div
-                  id="generation-model-control"
-                  class="generation-model-control"
-                >
-                  <label class="field"
-                    >Draft style<select id="generation-preparation-mode">
-                      <option value="semantic">AI summary</option>
-                      <option value="source_based">
-                        Activity list (no AI)
-                      </option>
-                    </select></label
-                  >
-                  <span id="next-generation-model" class="subtle"></span>
-                  <button type="button" id="generation-model-change">
-                    Change model
-                  </button>
-                  <div id="generation-model-options" hidden>
-                    <label class="field"
-                      >Model for this attempt<select
-                        id="generation-model-picker"
-                      ></select
-                    ></label>
-                    <button type="button" id="generation-model-reset">
-                      Use saved default
-                    </button>
-                    <button type="button" id="generation-manage-link">
-                      Manage models in Settings
-                    </button>
-                  </div>
-                  <p
-                    id="generation-model-notice"
-                    class="subtle"
-                    role="status"
-                  ></p>
-                  <p id="draft-generation-model" class="subtle" hidden></p>
-                  <p id="attempt-generation-model" class="subtle" hidden></p>
-                  <div class="destination-row">
-                    <span class="field-label">Saves to</span>
-                    <span id="destination" class="destination subtle"></span>
-                  </div>
-                </div>
-              </details>
-              <section
-                id="generation-status"
-                class="notice"
-                role="status"
-                hidden
-              >
-                <strong id="generation-heading" tabindex="-1" hidden></strong>
-                <span id="generation-message"></span>
-                <div class="actions generation-actions">
-                  <button id="view-generation" hidden>View running day</button>
-                  <button id="cancel-generation" hidden>Cancel</button>
-                  <button id="retry-generation" hidden>Try again</button>
-                </div>
-                <details id="generation-error" class="diagnostics" hidden>
-                  <summary>Technical details</summary>
-                  <div id="generation-error-text"></div>
-                  <div class="actions">
-                    <button id="generation-repair-settings" hidden>
-                      Generation settings
-                    </button>
-                    <button id="browse-activity">Browse activity</button>
-                  </div>
-                </details>
-              </section>
-              <section
-                id="reference-recovery"
-                class="notice reference-recovery"
-                hidden
-                aria-labelledby="reference-recovery-title"
-              >
-                <h3 id="reference-recovery-title">
-                  Reference notes couldn’t be used
-                </h3>
-                <p id="reference-recovery-detail">
-                  Some saved links or notes may be unavailable. Review your
-                  links and source folders, then retry. Your notes and activity
-                  are safe.
-                </p>
-                <div
-                  id="recovery-reference-choices"
-                  class="recovery-reference-choices"
-                  hidden
-                >
-                  <p>Choose which reference notes to use for the retry:</p>
-                  <div id="recovery-reference-list" class="references"></div>
-                </div>
-                <div class="actions">
-                  <button id="retry-selected-references" class="primary" hidden>
-                    Retry with selected references
-                  </button>
-                  <button id="retry-without-references">
-                    Retry without reference notes
-                  </button>
-                </div>
-                <button id="fix-references">
-                  Review saved links and folders
-                </button>
-              </section>
-              <p id="revision-reference-mode" class="subtle" hidden>
-                Generated without reference notes · based on your activity and
-                notes.
-              </p>
-              <section id="apply-attention" class="card" hidden>
-                <h2>Apply needs attention</h2>
-                <p id="apply-attention-message"></p>
-                <p id="apply-attention-detail" class="subtle"></p>
-                <button id="retry-apply">Verify and retry</button>
-              </section>
-
-              <div id="readable-draft"></div>
-              <div id="candidate"></div>
-              <details id="file-details" hidden>
-                <summary id="file-details-label">Preview</summary>
-                <pre id="preview" hidden></pre>
-              </details>
-              <div id="draft-save" class="draft-save" hidden>
-                <span id="write-status" class="subtle"></span>
-                <div class="actions">
-                  <button id="dismiss" hidden>Dismiss</button>
-                  <button id="copy-draft" hidden>Copy draft</button>
-                  <button id="review-apply" class="primary" hidden>
-                    Review &amp; save
-                  </button>
-                </div>
-              </div>
-              <details id="context-card" class="draft-context" hidden>
-                <summary>
-                  Context used <span id="context-status" class="pill"></span>
-                </summary>
-                <strong id="context-kind"></strong>
-                <p id="context-message" class="subtle"></p>
-                <div id="context-list"></div>
-                <p id="context-adjustment-status" class="subtle" hidden></p>
-                <div class="dialog-actions">
-                  <button id="compare-context" hidden>
-                    Compare without Knowledge</button
-                  ><button id="regenerate-context" class="primary" hidden>
-                    Regenerate with adjustments
-                  </button>
-                </div>
-                <details id="context-technical" class="diagnostics">
-                  <summary>Technical details</summary>
-                  <div id="context-technical-text"></div>
-                </details>
-                <p class="subtle">
-                  This context is frozen with the candidate. Adjustments change
-                  only a newly regenerated revision; they never edit source
-                  notes or canonical links.
-                </p>
-              </details>
-            </section>
-            <section class="card" id="activity-card">
-              <div class="card-head">
-                <h2 id="activity-title">Activity</h2>
-                <span id="evidence-count" class="subtle"></span>
-              </div>
-              <p class="subtle activity-help">
-                This is what your summary and Space are built from.
-              </p>
-
-              <details id="activity-details">
-                <summary>Choose what to include (optional)</summary>
-                <div class="activity-navigation">
-                  <input
-                    id="activity-search"
-                    type="search"
-                    aria-label="Search automated activity"
-                    placeholder="Search activity or source"
-                  /><button
-                    id="activity-previous"
-                    aria-label="Previous activity"
-                  >
-                    ↑ Previous</button
-                  ><button id="activity-next" aria-label="Next activity">
-                    Next ↓</button
-                  ><span
-                    id="activity-position"
-                    class="subtle"
-                    aria-live="polite"
-                  ></span>
-                </div>
-                <div
-                  id="evidence"
-                  class="activity-scroll"
-                  role="region"
-                  aria-labelledby="activity-title"
-                  tabindex="0"
-                ></div>
-                <p id="activity-empty" class="subtle" hidden>
-                  No matching activity. Try another search.
-                </p>
-              </details>
-            </section>
-            <details class="card">
-              <summary>How this works</summary>
-              <p>
-                Choose a day, add anything you did manually, then generate.
-                Review the structured result and evidence. Saving edits creates
-                a new revision; it does not touch your workspace.
-              </p>
-              <p class="subtle">
-                Review Apply shows the exact managed block and frozen
-                destination. Only Confirm Apply writes; content outside that
-                block is preserved.
-              </p>
+              <button id="today">Today</button>
+              <button id="search-history">Search history</button>
+              <button id="back-to-results" hidden>Back to results</button>
+            </nav>
+            <p id="day-count" class="subtle day-count" aria-live="polite"></p>
+            <details id="attention-panel" class="attention-panel" hidden>
+              <summary id="attention-summary">Needs attention</summary>
+              <div id="attention-list"></div>
             </details>
-          </div>
-        </section>
-        <section id="knowledge-panel" aria-labelledby="knowledge-title" hidden>
-          <div class="knowledge-head">
-            <button id="back-to-daily">← Back to Daily</button>
-            <button id="back-to-settings">Back to Settings</button>
-            <div>
-              <h1 id="knowledge-title">Reference notes</h1>
-              <p class="subtle">
-                Optional background for better daily drafts. Link a product or
-                project to an existing note; Daily works without this setup.
-              </p>
-              <div id="knowledge-count" class="subtle"></div>
+            <div id="day-load-status" class="notice" role="status" hidden>
+              <span id="day-load-message"></span>
+              <button id="retry-day-load" hidden>Retry loading day</button>
             </div>
-          </div>
-          <div id="knowledge-notice" class="notice" role="status" hidden></div>
-          <div
-            id="knowledge-content"
-            class="knowledge-sections"
-            aria-live="polite"
-          >
-            <div class="card">Loading Knowledge…</div>
-          </div>
-        </section>
-      </section>
-    </main>
-    <dialog
-      id="history-dialog"
-      data-readonly="true"
-      aria-labelledby="history-title"
-    >
-      <div class="dialog-body history-body">
-        <div class="dialog-head">
-          <h2 id="history-title">Search history</h2>
-          <button id="close-history" type="button">Close</button>
-        </div>
-        <form id="history-form" class="history-form">
-          <label for="history-query">Find text in past work</label>
-          <div class="actions">
-            <input
-              id="history-query"
-              type="search"
-              maxlength="200"
-              required
-              placeholder="PR number, phrase, or error"
-            /><button type="submit">Search</button>
-          </div>
-        </form>
-        <p class="subtle">
-          Searches retained app history; saved Markdown files are not searched.
-          Older activity may have expired.
-        </p>
-        <p id="history-status" role="status"></p>
-        <div
-          id="history-results"
-          class="history-results"
-          aria-label="Search results"
-        ></div>
-        <button id="history-more" hidden>More results</button>
-      </div>
-    </dialog>
-    <main
-      id="settings-page"
-      class="shell"
-      hidden
-      aria-labelledby="settings-title"
-    >
-      <div class="settings-head">
-        <div>
-          <h1 id="settings-title" tabindex="-1">Settings</h1>
-        </div>
-        <button type="button" id="close-settings">← Back to Daily</button>
-      </div>
-      <p id="settings-page-notice" class="notice" role="status" hidden></p>
-      <p id="settings-readonly" class="notice" hidden>
-        Reviewing settings read-only. Unlock changes to save.
-      </p>
-      <p class="subtle"><a href="/glossary">What do these words mean?</a></p>
-      <div class="settings-layout">
-        <nav id="settings-sections" aria-label="Settings sections">
-          <a
-            href="?view=settings&amp;section=general"
-            data-settings-link="general"
-            >General</a
-          >
-          <a
-            href="?view=settings&amp;section=destination"
-            data-settings-link="destination"
-            >Markdown destination</a
-          >
-          <a
-            href="?view=settings&amp;section=generation"
-            data-settings-link="generation"
-            >Generation</a
-          >
-          <a
-            href="?view=settings&amp;section=preparation"
-            data-settings-link="preparation"
-            >Preparation &amp; retention</a
-          >
-        </nav>
-        <label class="field settings-mobile-nav"
-          >Settings section<select id="settings-section-select">
-            <option value="general">General</option>
-            <option value="destination">Markdown destination</option>
-            <option value="generation">Generation</option>
-            <option value="preparation">Preparation &amp; retention</option>
-          </select></label
-        >
-        <div class="settings-content">
-          <section
-            data-settings-section="generation"
-            class="card"
-            aria-labelledby="settings-generation-title"
-            hidden
-          >
-            <h2 id="settings-generation-title" tabindex="-1">Generation</h2>
-            <p id="generation-settings-notice" role="status"></p>
-            <p
-              id="generation-settings-unsaved"
-              class="subtle"
-              role="status"
-            ></p>
-            <button type="button" id="generation-reload-settings">
-              Refresh model settings
-            </button>
-            <form id="generation-default-form" class="settings-section">
-              <label class="field"
-                >Default model<select id="generation-default" required></select
-              ></label>
-              <p id="generation-default-help" class="subtle"></p>
-              <button type="submit" id="generation-save-default">
-                Save default
-              </button>
-            </form>
-            <details id="generation-timing-history" class="settings-section">
-              <summary>Generation timing history</summary>
-              <p class="subtle">
-                Saved across restarts for later model comparisons. Times cover
-                the whole attempt, including preparation and internal retries.
-                Workload sizes vary; speed does not measure draft quality.
-                Compatibility tests are excluded.
-              </p>
-              <button type="button" id="generation-history-refresh">
-                Refresh timing history
-              </button>
-              <button type="button" id="generation-history-export" disabled>
-                Download timing records
-              </button>
-              <p id="generation-history-status" role="status"></p>
-              <ul
-                id="generation-history-list"
-                class="generation-history-list"
-              ></ul>
-            </details>
-            <details id="generation-manage-connections">
-              <summary>Manage connections and models</summary>
-              <p class="subtle">
-                Requests originate from the Log Inbox service. In Docker,
-                localhost means the app container. Models must already be
-                installed or available on their server.
-              </p>
-              <label class="field"
-                >Connection<select id="generation-connection-list"></select
-              ></label>
-              <form id="generation-connection-form" class="settings-section">
-                <label class="field"
-                  >Connection name<input
-                    id="generation-connection-name"
-                    required
-                    maxlength="100"
-                    autocomplete="off"
-                /></label>
-                <label class="field"
-                  >API base URL<input
-                    id="generation-endpoint"
-                    type="url"
-                    required
-                    placeholder="http://ollama:11434/v1"
-                    autocomplete="off"
-                /></label>
-                <label class="field"
-                  >API key (optional)<input
-                    id="generation-api-key"
-                    type="password"
-                    autocomplete="new-password"
-                /></label>
-                <p id="generation-credential-help" class="subtle"></p>
-                <label class="check-field"
-                  ><input id="generation-clear-key" type="checkbox" />Remove
-                  stored API key</label
+
+            <div id="notice" class="notice" hidden role="status"></div>
+            <div class="stack daily-content li-cols">
+              <div class="li-col-main">
+                <section id="empty-day" class="card" hidden>
+                  <h2 id="empty-day-title"></h2>
+                  <p id="empty-day-message" class="subtle"></p>
+                </section>
+                <section
+                  class="card"
+                  id="notes-card"
+                  aria-labelledby="notes-title"
                 >
-                <div class="actions">
-                  <button id="generation-save-connection" type="submit">
-                    Save connection</button
-                  ><button
-                    id="generation-delete-connection"
-                    type="button"
+                  <h2 id="notes-title">My notes</h2>
+                  <p class="subtle notes-help">
+                    Press <kbd>n</kbd> to jump here. Example:
+                    <code>[Sweet CRM › Onboarding] customer call 45m</code>. The
+                    duration is optional; without one it is just a note.
+                  </p>
+                  <div id="note-quick-add"></div>
+                  <div id="manual-list"></div>
+                </section>
+                <section class="card" id="draft-card">
+                  <div class="card-head">
+                    <h2>Daily draft</h2>
+                    <div class="actions">
+                      <button id="edit-draft" hidden>Edit draft</button>
+                      <button id="save-candidate" hidden>Save edits</button>
+                    </div>
+                  </div>
+                  <p id="draft-intro" class="draft-intro">
+                    Turn today's notes and activity into a draft you can edit.
+                  </p>
+                  <div class="draft-start">
+                    <button id="generate" class="primary">Create draft</button>
+                    <p class="subtle draft-safety">
+                      Nothing is written to your daily note until you review and
+                      confirm.
+                    </p>
+                  </div>
+                  <section
+                    id="signal-precheck"
+                    class="notice info"
+                    aria-labelledby="signal-precheck-text"
                     hidden
                   >
-                    Remove connection
-                  </button>
-                </div>
-              </form>
-              <section id="generation-consent" hidden>
-                <h3>Allow external generation</h3>
-                <p>
-                  Activity messages and link metadata will be sent to this
-                  service when you select Semantic preparation. Your manual-note
-                  prose and reference-note excerpts remain local. Source-based
-                  and scheduled preparation use no model.
-                </p>
-                <label class="check-field"
-                  ><input id="generation-consent-confirm" type="checkbox" />I
-                  allow this connection to receive activity and link
-                  metadata.</label
-                >
-                <button id="generation-consent-button" type="button">
-                  Allow external generation
-                </button>
-              </section>
-              <section
-                id="generation-model-tools"
-                class="settings-section"
-                hidden
-              >
-                <h3>Models</h3>
-                <p id="generation-saved-models" class="subtle"></p>
-                <button type="button" id="generation-discover-models">
-                  Find available models
-                </button>
-                <form id="generation-model-test-form">
-                  <label class="field"
-                    >Model ID<input
-                      id="generation-model-id"
-                      list="generation-discovered-models"
-                      required
-                      maxlength="200"
-                      autocomplete="off"
-                  /></label>
-                  <datalist id="generation-discovered-models"></datalist>
-                  <p class="subtle">
-                    Testing sends synthetic activity only and verifies the same
-                    structured output used for Daily drafts.
-                  </p>
-                  <button type="submit" id="generation-test-model">
-                    Test &amp; save model
-                  </button>
-                </form>
-              </section>
-            </details>
-          </section>
-
-          <section
-            data-settings-section="general"
-            class="card"
-            aria-labelledby="settings-general-title"
-          >
-            <h2 id="settings-general-title" tabindex="-1">General</h2>
-            <section class="settings-section">
-              <h3>Activity connections</h3>
-              <p class="subtle">Across all dates, not just the selected day.</p>
-              <div id="intake-status" class="subtle" aria-live="polite"></div>
-              <details id="intake-details" hidden>
-                <summary>Connected activity sources</summary>
-                <ul id="intake-sources"></ul>
-              </details>
-              <section
-                id="agent-connect"
-                class="agent-connect"
-                aria-labelledby="agent-connect-title"
-              >
-                <h3 id="agent-connect-title">Connect an agent</h3>
-                <p class="subtle">
-                  Set up an agent once; it then reports its work here
-                  automatically.
-                </p>
-                <div
-                  id="agent-connect-tabs"
-                  class="agent-connect-tabs"
-                  role="tablist"
-                  aria-label="Agent type"
-                ></div>
-                <div
-                  id="agent-connect-panel"
-                  role="tabpanel"
-                  aria-labelledby="agent-connect-title"
-                >
-                  <div class="agent-connect-status">
-                    <span id="agent-connect-status" aria-live="polite"
-                      >Loading…</span
+                    <p id="signal-precheck-text">
+                      Today's activity has no work summaries yet, only session
+                      start/stop signals. An AI summary would be thin.
+                    </p>
+                    <div class="actions">
+                      <button id="signal-precheck-record" class="primary">
+                        Use activity list
+                      </button>
+                      <button id="signal-precheck-continue">
+                        Create anyway
+                      </button>
+                    </div>
+                  </section>
+                  <details id="draft-options" class="draft-options">
+                    <summary>
+                      Draft options
+                      <span id="draft-options-summary" class="subtle"></span>
+                    </summary>
+                    <div
+                      id="generation-model-control"
+                      class="generation-model-control"
                     >
-                    <button type="button" id="agent-connect-check">
-                      Check connection
-                    </button>
-                  </div>
-                  <label class="field agent-connect-address"
-                    >Log Inbox address<input
-                      id="agent-connect-address"
-                      list="agent-connect-addresses"
-                      autocomplete="off" /><datalist
-                      id="agent-connect-addresses"
-                    ></datalist
-                  ></label>
-                  <ol id="agent-connect-steps" class="agent-connect-steps"></ol>
-                  <p id="agent-connect-footnote" class="subtle"></p>
-                </div>
-              </section>
-              <details id="agent-guidance-panel" class="agent-guidance">
-                <summary id="agent-guidance-title">
-                  Recommended fields and coverage
-                </summary>
-                <p class="subtle">
-                  Recommended fields help correlate reports and classify work.
-                  Coverage gaps are clues to inspect, not errors—some context
-                  may not apply. Missing values never block activity or Daily
-                  drafts.
-                </p>
-                <p id="agent-guidance-coverage" class="subtle" role="status">
-                  Loading recent activity coverage…
-                </p>
-                <div id="agent-guidance-sources" class="subtle"></div>
-                <details id="agent-guidance-options">
-                  <summary>Choose recommended fields</summary>
-                  <div
-                    id="agent-guidance-fields"
-                    class="agent-guidance-fields"
-                  ></div>
-                </details>
-                <div class="actions">
-                  <button
-                    type="button"
-                    id="save-agent-guidance"
-                    class="primary"
+                      <label class="field"
+                        >Draft style<select id="generation-preparation-mode">
+                          <option value="semantic">AI summary</option>
+                          <option value="source_based">
+                            Activity list (no AI)
+                          </option>
+                        </select></label
+                      >
+                      <span id="next-generation-model" class="subtle"></span>
+                      <button type="button" id="generation-model-change">
+                        Change model
+                      </button>
+                      <div id="generation-model-options" hidden>
+                        <label class="field"
+                          >Model for this attempt<select
+                            id="generation-model-picker"
+                          ></select
+                        ></label>
+                        <button type="button" id="generation-model-reset">
+                          Use saved default
+                        </button>
+                        <button type="button" id="generation-manage-link">
+                          Manage models in Settings
+                        </button>
+                      </div>
+                      <p
+                        id="generation-model-notice"
+                        class="subtle"
+                        role="status"
+                      ></p>
+                      <p id="draft-generation-model" class="subtle" hidden></p>
+                      <p
+                        id="attempt-generation-model"
+                        class="subtle"
+                        hidden
+                      ></p>
+                      <div class="destination-row">
+                        <span class="field-label">Saves to</span>
+                        <span
+                          id="destination"
+                          class="destination subtle"
+                        ></span>
+                      </div>
+                    </div>
+                  </details>
+                  <section
+                    id="generation-status"
+                    class="notice"
+                    role="status"
+                    hidden
                   >
-                    Save recommendations
-                  </button>
-                </div>
-              </details>
-            </section>
-            <section class="settings-section">
-              <h3>Reference notes</h3>
-              <p>
-                Optional product and engineering notes that help explain your
-                work.
-              </p>
-              <a href="?view=knowledge" id="reference-settings">
-                Manage reference notes →
-              </a>
-            </section>
-            <details id="migration-box" class="migration-box" hidden>
-              <summary id="migration-label">Maintenance</summary>
-              <p id="migration-summary"></p>
-              <p class="subtle">
-                Creates a verified database backup, imports older app data, and
-                removes only unchanged valid pending proposal files. Existing
-                Markdown notes are never changed.
-              </p>
-              <ul id="migration-messages" class="migration-list"></ul>
-              <button type="button" id="commit-migration" class="primary">
-                Complete migration
-              </button>
-            </details>
+                    <strong
+                      id="generation-heading"
+                      tabindex="-1"
+                      hidden
+                    ></strong>
+                    <span id="generation-message"></span>
+                    <div class="actions generation-actions">
+                      <button id="view-generation" hidden>
+                        View running day
+                      </button>
+                      <button id="cancel-generation" hidden>Cancel</button>
+                      <button id="retry-generation" hidden>Try again</button>
+                    </div>
+                    <details id="generation-error" class="diagnostics" hidden>
+                      <summary>Technical details</summary>
+                      <div id="generation-error-text"></div>
+                      <div class="actions">
+                        <button id="generation-repair-settings" hidden>
+                          Generation settings
+                        </button>
+                        <button id="browse-activity">Browse activity</button>
+                      </div>
+                    </details>
+                  </section>
+                  <section
+                    id="reference-recovery"
+                    class="notice reference-recovery"
+                    hidden
+                    aria-labelledby="reference-recovery-title"
+                  >
+                    <h3 id="reference-recovery-title">
+                      Reference notes couldn’t be used
+                    </h3>
+                    <p id="reference-recovery-detail">
+                      Some saved links or notes may be unavailable. Review your
+                      links and source folders, then retry. Your notes and
+                      activity are safe.
+                    </p>
+                    <div
+                      id="recovery-reference-choices"
+                      class="recovery-reference-choices"
+                      hidden
+                    >
+                      <p>Choose which reference notes to use for the retry:</p>
+                      <div
+                        id="recovery-reference-list"
+                        class="references"
+                      ></div>
+                    </div>
+                    <div class="actions">
+                      <button
+                        id="retry-selected-references"
+                        class="primary"
+                        hidden
+                      >
+                        Retry with selected references
+                      </button>
+                      <button id="retry-without-references">
+                        Retry without reference notes
+                      </button>
+                    </div>
+                    <button id="fix-references">
+                      Review saved links and folders
+                    </button>
+                  </section>
+                  <p id="revision-reference-mode" class="subtle" hidden>
+                    Generated without reference notes · based on your activity
+                    and notes.
+                  </p>
+                  <section id="apply-attention" class="card" hidden>
+                    <h2>Apply needs attention</h2>
+                    <p id="apply-attention-message"></p>
+                    <p id="apply-attention-detail" class="subtle"></p>
+                    <button id="retry-apply">Verify and retry</button>
+                  </section>
+
+                  <div id="readable-draft"></div>
+                  <div id="candidate"></div>
+                  <details id="file-details" hidden>
+                    <summary id="file-details-label">Preview</summary>
+                    <pre id="preview" hidden></pre>
+                  </details>
+                  <div id="draft-save" class="draft-save" hidden>
+                    <span id="write-status" class="subtle"></span>
+                    <div class="actions">
+                      <button id="dismiss" hidden>Dismiss</button>
+                      <button id="copy-draft" hidden>Copy draft</button>
+                      <button id="review-apply" class="primary" hidden>
+                        Review &amp; save
+                      </button>
+                    </div>
+                  </div>
+                  <details id="context-card" class="draft-context" hidden>
+                    <summary>
+                      Context used
+                      <span id="context-status" class="pill"></span>
+                    </summary>
+                    <strong id="context-kind"></strong>
+                    <p id="context-message" class="subtle"></p>
+                    <div id="context-list"></div>
+                    <p id="context-adjustment-status" class="subtle" hidden></p>
+                    <div class="dialog-actions">
+                      <button id="compare-context" hidden>
+                        Compare without Knowledge</button
+                      ><button id="regenerate-context" class="primary" hidden>
+                        Regenerate with adjustments
+                      </button>
+                    </div>
+                    <details id="context-technical" class="diagnostics">
+                      <summary>Technical details</summary>
+                      <div id="context-technical-text"></div>
+                    </details>
+                    <p class="subtle">
+                      This context is frozen with the candidate. Adjustments
+                      change only a newly regenerated revision; they never edit
+                      source notes or canonical links.
+                    </p>
+                  </details>
+                </section>
+                <details class="card">
+                  <summary>How this works</summary>
+                  <p>
+                    Choose a day, add anything you did manually, then generate.
+                    Review the structured result and evidence. Saving edits
+                    creates a new revision; it does not touch your workspace.
+                  </p>
+                  <p class="subtle">
+                    Review Apply shows the exact managed block and frozen
+                    destination. Only Confirm Apply writes; content outside that
+                    block is preserved.
+                  </p>
+                </details>
+              </div>
+              <div class="li-col-side">
+                <section class="card" id="activity-card">
+                  <div class="card-head">
+                    <h2 id="activity-title">Activity</h2>
+                    <span id="evidence-count" class="subtle"></span>
+                  </div>
+                  <p class="subtle activity-help">
+                    This is what your summary and Space are built from.
+                  </p>
+
+                  <details id="activity-details">
+                    <summary>Choose what to include (optional)</summary>
+                    <div class="activity-navigation">
+                      <input
+                        id="activity-search"
+                        type="search"
+                        aria-label="Search automated activity"
+                        placeholder="Search activity or source"
+                      /><button
+                        id="activity-previous"
+                        aria-label="Previous activity"
+                      >
+                        ↑ Previous</button
+                      ><button id="activity-next" aria-label="Next activity">
+                        Next ↓</button
+                      ><span
+                        id="activity-position"
+                        class="subtle"
+                        aria-live="polite"
+                      ></span>
+                    </div>
+                    <div
+                      id="evidence"
+                      class="activity-scroll"
+                      role="region"
+                      aria-labelledby="activity-title"
+                      tabindex="0"
+                    ></div>
+                    <p id="activity-empty" class="subtle" hidden>
+                      No matching activity. Try another search.
+                    </p>
+                  </details>
+                </section>
+              </div>
+            </div>
           </section>
-          <form
-            id="settings-form"
-            data-settings-section="destination"
-            class="card"
-            aria-labelledby="settings-destination-title"
+          <section
+            id="knowledge-panel"
+            aria-labelledby="knowledge-title"
             hidden
           >
-            <h2 id="settings-destination-title" tabindex="-1">
-              Markdown destination
-            </h2>
-            <details class="subtle">
-              <summary>Mounted workspace</summary>
-              <p id="workspace-path"></p>
-            </details>
-            <p>
-              Choose where reviewed Daily records go. Preview validates an
-              example; Save affects new days only and creates no files.
-            </p>
-            <label class="field"
-              >Timezone<input
-                id="setting-timezone"
-                required
-                placeholder="Europe/Stockholm" /></label
-            ><label class="field"
-              >Daily folder<input
-                id="setting-daily-root"
-                required
-                placeholder="Work Log" /></label
-            ><label class="field"
-              >File pattern<input
-                id="setting-daily-pattern"
-                required
-                placeholder="{year}/{month_name}/Daily log {month_name} {day}.md"
-            /></label>
-            <div class="subtle">
-              Supported tokens: {year}, {month}, {month_name}, {day}, {date}.
-              Double braces produce literal braces.
+            <div class="knowledge-head">
+              <button id="back-to-daily">← Back to Daily</button>
+              <div>
+                <h1 id="knowledge-title">Reference notes</h1>
+                <p class="subtle">
+                  Optional background for better daily drafts. Link a product or
+                  project to an existing note; Daily works without this setup.
+                </p>
+                <div id="knowledge-count" class="subtle"></div>
+              </div>
             </div>
-            <label class="field"
-              >Template path (optional)<input
-                id="setting-template"
-                placeholder="Templates/Daily.md" /></label
-            ><label class="field"
-              >Link style<select id="setting-link-style">
-                <option value="markdown">Markdown links</option>
-                <option value="wikilink">Wiki links</option>
-              </select></label
-            >
             <div
-              id="settings-preview"
+              id="knowledge-notice"
               class="notice"
               role="status"
               hidden
             ></div>
-            <div class="dialog-actions">
-              <button type="submit">Preview destination</button
-              ><button
-                type="button"
-                id="save-settings"
-                class="primary"
-                disabled
-              >
-                Save destination
-              </button>
+            <div
+              id="knowledge-content"
+              class="knowledge-sections"
+              aria-live="polite"
+            >
+              <div class="card">Loading Knowledge…</div>
+            </div>
+          </section>
+        </section>
+      </main>
+      <dialog
+        id="history-dialog"
+        data-readonly="true"
+        aria-labelledby="history-title"
+      >
+        <div class="dialog-body history-body">
+          <div class="dialog-head">
+            <h2 id="history-title">Search history</h2>
+            <button id="close-history" type="button">Close</button>
+          </div>
+          <form id="history-form" class="history-form">
+            <label for="history-query">Find text in past work</label>
+            <div class="actions">
+              <input
+                id="history-query"
+                type="search"
+                maxlength="200"
+                required
+                placeholder="PR number, phrase, or error"
+              /><button type="submit">Search</button>
             </div>
           </form>
-          <section
-            data-settings-section="preparation"
-            class="card"
-            aria-labelledby="settings-preparation-title"
-            hidden
-          >
-            <h2 id="settings-preparation-title" tabindex="-1">
-              Preparation &amp; retention
-            </h2>
-            <p id="preparation-unavailable" class="notice" hidden>
-              Save a Markdown destination before configuring preparation and
-              retention.
-            </p>
-            <form id="automation-box" class="settings-section" hidden>
-              <div>
-                <!-- Keep this safety statement's text node intact. -->
-                <!-- prettier-ignore -->
-                <p>Optional scheduling prepares candidates after a day ends. It never writes Markdown; you still review and Confirm Apply.</p>
-              </div>
-              <label class="check-field"
-                ><input id="automation-enabled" type="checkbox" /><span
-                  ><strong>Prepare candidates automatically</strong><br /><span
-                    class="subtle"
-                    >Uses the saved timezone and catches up only within the
-                    window below.</span
-                  ></span
-                ></label
-              >
-              <div class="settings-fields">
-                <label class="field"
-                  >Preparation time<input
-                    id="automation-time"
-                    type="time" /></label
-                ><label class="field"
-                  >Catch-up window (days)<input
-                    id="automation-catchup"
-                    type="number"
-                    min="1"
-                    max="90" /></label
-                ><label class="field"
-                  >Raw evidence retention (days)<input
-                    id="retention-raw"
-                    type="number"
-                    min="1"
-                    max="3650" /></label
-                ><label class="field"
-                  >Audit retention (days)<input
-                    id="retention-audit"
-                    type="number"
-                    min="1"
-                    max="3650" /></label
-                ><label class="field"
-                  >Apply recovery retention (days)<input
-                    id="retention-recovery"
-                    type="number"
-                    min="1"
-                    max="3650"
-                /></label>
-              </div>
-              <p class="subtle">
-                Saving activates these retention periods even when automatic
-                preparation is off. Raw expiry keeps snapshot IDs, digests, and
-                review decisions, but removes source messages. Manual notes,
-                active dismissals, edited candidates, and migration artifacts
-                are preserved.
-              </p>
-              <div
-                id="automation-status"
-                class="notice"
+          <p class="subtle">
+            Searches retained app history; saved Markdown files are not
+            searched. Older activity may have expired.
+          </p>
+          <p id="history-status" role="status"></p>
+          <div
+            id="history-results"
+            class="history-results"
+            aria-label="Search results"
+          ></div>
+          <button id="history-more" hidden>More results</button>
+        </div>
+      </dialog>
+      <main
+        id="settings-page"
+        class="shell"
+        hidden
+        aria-labelledby="settings-title"
+      >
+        <div class="li-ph">
+          <div class="grow">
+            <h1 id="settings-title" tabindex="-1">Settings</h1>
+            <p id="settings-context" class="li-ctx">Agents</p>
+          </div>
+        </div>
+        <p id="settings-page-notice" class="notice" role="status" hidden></p>
+        <p id="settings-readonly" class="notice" hidden>
+          Reviewing settings read-only. Unlock changes to save.
+        </p>
+        <div class="settings-layout">
+          <div class="settings-content">
+            <section
+              data-settings-section="agents"
+              class="card"
+              aria-labelledby="settings-agents-title"
+            >
+              <h2 id="settings-agents-title" tabindex="-1">Agents</h2>
+              <section class="settings-section">
+                <h3>Activity connections</h3>
+                <p class="subtle">
+                  Across all dates, not just the selected day.
+                </p>
+                <div id="intake-status" class="subtle" aria-live="polite"></div>
+                <details id="intake-details" hidden>
+                  <summary>Connected activity sources</summary>
+                  <ul id="intake-sources"></ul>
+                </details>
+                <section
+                  id="agent-connect"
+                  class="agent-connect"
+                  aria-labelledby="agent-connect-title"
+                >
+                  <h3 id="agent-connect-title">Connect an agent</h3>
+                  <p class="subtle">
+                    Set up an agent once; it then reports its work here
+                    automatically.
+                  </p>
+                  <div
+                    id="agent-connect-tabs"
+                    class="agent-connect-tabs"
+                    role="tablist"
+                    aria-label="Agent type"
+                  ></div>
+                  <div
+                    id="agent-connect-panel"
+                    role="tabpanel"
+                    aria-labelledby="agent-connect-title"
+                  >
+                    <div class="agent-connect-status">
+                      <span id="agent-connect-status" aria-live="polite"
+                        >Loading…</span
+                      >
+                      <button type="button" id="agent-connect-check">
+                        Check connection
+                      </button>
+                    </div>
+                    <label class="field agent-connect-address"
+                      >Log Inbox address<input
+                        id="agent-connect-address"
+                        list="agent-connect-addresses"
+                        autocomplete="off" /><datalist
+                        id="agent-connect-addresses"
+                      ></datalist
+                    ></label>
+                    <ol
+                      id="agent-connect-steps"
+                      class="agent-connect-steps"
+                    ></ol>
+                    <p id="agent-connect-footnote" class="subtle"></p>
+                  </div>
+                </section>
+                <details id="agent-guidance-panel" class="agent-guidance">
+                  <summary id="agent-guidance-title">
+                    Recommended fields and coverage
+                  </summary>
+                  <p class="subtle">
+                    Recommended fields help correlate reports and classify work.
+                    Coverage gaps are clues to inspect, not errors—some context
+                    may not apply. Missing values never block activity or Daily
+                    drafts.
+                  </p>
+                  <p id="agent-guidance-coverage" class="subtle" role="status">
+                    Loading recent activity coverage…
+                  </p>
+                  <div id="agent-guidance-sources" class="subtle"></div>
+                  <details id="agent-guidance-options">
+                    <summary>Choose recommended fields</summary>
+                    <div
+                      id="agent-guidance-fields"
+                      class="agent-guidance-fields"
+                    ></div>
+                  </details>
+                  <div class="actions">
+                    <button
+                      type="button"
+                      id="save-agent-guidance"
+                      class="primary"
+                    >
+                      Save recommendations
+                    </button>
+                  </div>
+                </details>
+              </section>
+              <details id="migration-box" class="migration-box" hidden>
+                <summary id="migration-label">Maintenance</summary>
+                <p id="migration-summary"></p>
+                <p class="subtle">
+                  Creates a verified database backup, imports older app data,
+                  and removes only unchanged valid pending proposal files.
+                  Existing Markdown notes are never changed.
+                </p>
+                <ul id="migration-messages" class="migration-list"></ul>
+                <button type="button" id="commit-migration" class="primary">
+                  Complete migration
+                </button>
+              </details>
+            </section>
+            <section
+              data-settings-section="draft"
+              class="card"
+              aria-labelledby="settings-draft-title"
+              hidden
+            >
+              <h2 id="settings-draft-title" tabindex="-1">Daily draft</h2>
+              <p id="generation-settings-notice" role="status"></p>
+              <p
+                id="generation-settings-unsaved"
+                class="subtle"
                 role="status"
-                hidden
-              ></div>
-              <div class="dialog-actions">
-                <button type="submit" id="save-automation" class="primary">
-                  Save preparation &amp; retention
+              ></p>
+              <button type="button" id="generation-reload-settings">
+                Refresh model settings
+              </button>
+              <form id="generation-default-form" class="settings-section">
+                <label class="field"
+                  >Default model<select
+                    id="generation-default"
+                    required
+                  ></select
+                ></label>
+                <p id="generation-default-help" class="subtle"></p>
+                <button type="submit" id="generation-save-default">
+                  Save default
+                </button>
+              </form>
+              <details id="generation-timing-history" class="settings-section">
+                <summary>Generation timing history</summary>
+                <p class="subtle">
+                  Saved across restarts for later model comparisons. Times cover
+                  the whole attempt, including preparation and internal retries.
+                  Workload sizes vary; speed does not measure draft quality.
+                  Compatibility tests are excluded.
+                </p>
+                <button type="button" id="generation-history-refresh">
+                  Refresh timing history
+                </button>
+                <button type="button" id="generation-history-export" disabled>
+                  Download timing records
+                </button>
+                <p id="generation-history-status" role="status"></p>
+                <ul
+                  id="generation-history-list"
+                  class="generation-history-list"
+                ></ul>
+              </details>
+              <details id="generation-manage-connections">
+                <summary>Manage connections and models</summary>
+                <p class="subtle">
+                  Requests originate from the Log Inbox service. In Docker,
+                  localhost means the app container. Models must already be
+                  installed or available on their server.
+                </p>
+                <label class="field"
+                  >Connection<select id="generation-connection-list"></select
+                ></label>
+                <form id="generation-connection-form" class="settings-section">
+                  <label class="field"
+                    >Connection name<input
+                      id="generation-connection-name"
+                      required
+                      maxlength="100"
+                      autocomplete="off"
+                  /></label>
+                  <label class="field"
+                    >API base URL<input
+                      id="generation-endpoint"
+                      type="url"
+                      required
+                      placeholder="http://ollama:11434/v1"
+                      autocomplete="off"
+                  /></label>
+                  <label class="field"
+                    >API key (optional)<input
+                      id="generation-api-key"
+                      type="password"
+                      autocomplete="new-password"
+                  /></label>
+                  <p id="generation-credential-help" class="subtle"></p>
+                  <label class="check-field"
+                    ><input id="generation-clear-key" type="checkbox" />Remove
+                    stored API key</label
+                  >
+                  <div class="actions">
+                    <button id="generation-save-connection" type="submit">
+                      Save connection</button
+                    ><button
+                      id="generation-delete-connection"
+                      type="button"
+                      hidden
+                    >
+                      Remove connection
+                    </button>
+                  </div>
+                </form>
+                <section id="generation-consent" hidden>
+                  <h3>Allow external generation</h3>
+                  <p>
+                    Activity messages and link metadata will be sent to this
+                    service when you select Semantic preparation. Your
+                    manual-note prose and reference-note excerpts remain local.
+                    Source-based and scheduled preparation use no model.
+                  </p>
+                  <label class="check-field"
+                    ><input id="generation-consent-confirm" type="checkbox" />I
+                    allow this connection to receive activity and link
+                    metadata.</label
+                  >
+                  <button id="generation-consent-button" type="button">
+                    Allow external generation
+                  </button>
+                </section>
+                <section
+                  id="generation-model-tools"
+                  class="settings-section"
+                  hidden
+                >
+                  <h3>Models</h3>
+                  <p id="generation-saved-models" class="subtle"></p>
+                  <button type="button" id="generation-discover-models">
+                    Find available models
+                  </button>
+                  <form id="generation-model-test-form">
+                    <label class="field"
+                      >Model ID<input
+                        id="generation-model-id"
+                        list="generation-discovered-models"
+                        required
+                        maxlength="200"
+                        autocomplete="off"
+                    /></label>
+                    <datalist id="generation-discovered-models"></datalist>
+                    <p class="subtle">
+                      Testing sends synthetic activity only and verifies the
+                      same structured output used for Daily drafts.
+                    </p>
+                    <button type="submit" id="generation-test-model">
+                      Test &amp; save model
+                    </button>
+                  </form>
+                </section>
+              </details>
+            </section>
+
+            <section
+              data-settings-section="draft"
+              class="card"
+              aria-labelledby="settings-preparation-title"
+              hidden
+            >
+              <h2 id="settings-preparation-title" tabindex="-1">
+                Preparation &amp; retention
+              </h2>
+              <p id="preparation-unavailable" class="notice" hidden>
+                Save a Markdown destination before configuring preparation and
+                retention.
+              </p>
+              <form id="automation-box" class="settings-section" hidden>
+                <div>
+                  <!-- Keep this safety statement's text node intact. -->
+                  <!-- prettier-ignore -->
+                  <p>Optional scheduling prepares candidates after a day ends. It never writes Markdown; you still review and Confirm Apply.</p>
+                </div>
+                <label class="check-field"
+                  ><input id="automation-enabled" type="checkbox" /><span
+                    ><strong>Prepare candidates automatically</strong
+                    ><br /><span class="subtle"
+                      >Uses the saved timezone and catches up only within the
+                      window below.</span
+                    ></span
+                  ></label
+                >
+                <div class="settings-fields">
+                  <label class="field"
+                    >Preparation time<input
+                      id="automation-time"
+                      type="time" /></label
+                  ><label class="field"
+                    >Catch-up window (days)<input
+                      id="automation-catchup"
+                      type="number"
+                      min="1"
+                      max="90" /></label
+                  ><label class="field"
+                    >Raw evidence retention (days)<input
+                      id="retention-raw"
+                      type="number"
+                      min="1"
+                      max="3650" /></label
+                  ><label class="field"
+                    >Audit retention (days)<input
+                      id="retention-audit"
+                      type="number"
+                      min="1"
+                      max="3650" /></label
+                  ><label class="field"
+                    >Apply recovery retention (days)<input
+                      id="retention-recovery"
+                      type="number"
+                      min="1"
+                      max="3650"
+                  /></label>
+                </div>
+                <p class="subtle">
+                  Saving activates these retention periods even when automatic
+                  preparation is off. Raw expiry keeps snapshot IDs, digests,
+                  and review decisions, but removes source messages. Manual
+                  notes, active dismissals, edited candidates, and migration
+                  artifacts are preserved.
+                </p>
+                <div
+                  id="automation-status"
+                  class="notice"
+                  role="status"
+                  hidden
+                ></div>
+                <div class="dialog-actions">
+                  <button type="submit" id="save-automation" class="primary">
+                    Save preparation &amp; retention
+                  </button>
+                </div>
+                <details id="automation-history">
+                  <summary>Automatic preparation records</summary>
+                  <div id="automation-runs" class="subtle"></div>
+                </details>
+              </form>
+            </section>
+            <section
+              id="sync-card"
+              data-settings-section="sync"
+              class="card"
+              aria-labelledby="settings-sync-title"
+              hidden
+            >
+              <h2 id="settings-sync-title" tabindex="-1">Markdown sync</h2>
+              <p class="subtle">
+                Optional. Log Inbox keeps everything itself; turn this on only
+                if you also want your Daily records written to a Markdown folder
+                (for example an Obsidian vault).
+              </p>
+              <div class="sync-state">
+                <span id="sync-status" class="pill" role="status">Off</span>
+                <button type="button" id="sync-turn-on">
+                  Turn on Markdown sync
                 </button>
               </div>
-              <details id="automation-history">
-                <summary>Automatic preparation records</summary>
-                <div id="automation-runs" class="subtle"></div>
-              </details>
-            </form>
-          </section>
+              <div id="sync-summary" class="sync-summary" hidden>
+                <dl class="dl">
+                  <dt>Folder</dt>
+                  <dd id="sync-folder"></dd>
+                  <dt>Daily file template</dt>
+                  <dd id="sync-pattern"></dd>
+                </dl>
+              </div>
+              <form
+                id="settings-form"
+                class="sync-form"
+                aria-labelledby="settings-sync-title"
+                hidden
+              >
+                <details class="subtle">
+                  <summary>Mounted workspace</summary>
+                  <p id="workspace-path"></p>
+                </details>
+                <p>
+                  Choose where reviewed Daily records go. Preview validates an
+                  example; Save affects new days only and creates no files.
+                </p>
+                <label class="field"
+                  >Timezone<input
+                    id="setting-timezone"
+                    required
+                    placeholder="Europe/Stockholm" /></label
+                ><label class="field"
+                  >Daily folder<input
+                    id="setting-daily-root"
+                    required
+                    placeholder="Work Log" /></label
+                ><label class="field"
+                  >File pattern<input
+                    id="setting-daily-pattern"
+                    required
+                    placeholder="{year}/{month_name}/Daily log {month_name} {day}.md"
+                /></label>
+                <div class="subtle">
+                  Supported tokens: {year}, {month}, {month_name}, {day},
+                  {date}. Double braces produce literal braces.
+                </div>
+                <label class="field"
+                  >Template path (optional)<input
+                    id="setting-template"
+                    placeholder="Templates/Daily.md" /></label
+                ><label class="field"
+                  >Link style<select id="setting-link-style">
+                    <option value="markdown">Markdown links</option>
+                    <option value="wikilink">Wiki links</option>
+                  </select></label
+                >
+                <div
+                  id="settings-preview"
+                  class="notice"
+                  role="status"
+                  hidden
+                ></div>
+                <div class="dialog-actions">
+                  <button type="submit">Preview destination</button
+                  ><button
+                    type="button"
+                    id="save-settings"
+                    class="primary"
+                    disabled
+                  >
+                    Save destination
+                  </button>
+                </div>
+              </form>
+            </section>
+            <section
+              id="dashboard-panel"
+              data-settings-section="overview"
+              aria-labelledby="settings-overview-title"
+              hidden
+            >
+              <div class="card-head">
+                <h2 id="settings-overview-title" tabindex="-1">Overview</h2>
+                <button id="dashboard-refresh" type="button">Refresh</button>
+              </div>
+              <p id="dashboard-window" class="subtle">
+                What Log Inbox has received and prepared recently.
+              </p>
+              <div class="stack">
+                <section
+                  class="card"
+                  aria-labelledby="dashboard-preparation-title"
+                >
+                  <div class="card-head">
+                    <h2 id="dashboard-preparation-title">Preparation</h2>
+                    <button id="dashboard-preparation-settings" type="button">
+                      Preparation settings
+                    </button>
+                  </div>
+                  <p
+                    id="dashboard-preparation-status"
+                    class="notice"
+                    role="status"
+                    hidden
+                  ></p>
+                  <div id="dashboard-preparation"></div>
+                </section>
+                <section class="card" aria-labelledby="dashboard-review-title">
+                  <h2 id="dashboard-review-title">Days to review</h2>
+                  <p
+                    id="dashboard-review-status"
+                    class="notice"
+                    role="status"
+                    hidden
+                  ></p>
+                  <div id="dashboard-review"></div>
+                </section>
+                <section class="card" aria-labelledby="dashboard-models-title">
+                  <div class="card-head">
+                    <h2 id="dashboard-models-title">Model results</h2>
+                    <button id="dashboard-model-settings" type="button">
+                      Generation settings
+                    </button>
+                  </div>
+                  <p class="subtle">
+                    Latest 100 attempts. End-to-end time includes preparation
+                    and saving. Workload and provider load vary; small samples
+                    do not establish a faster or better model.
+                  </p>
+                  <p
+                    id="dashboard-models-status"
+                    class="notice"
+                    role="status"
+                    hidden
+                  ></p>
+                  <div id="dashboard-models"></div>
+                </section>
+              </div>
+            </section>
+            <section
+              data-settings-section="account"
+              class="card"
+              aria-labelledby="settings-account-title"
+              hidden
+            >
+              <h2 id="settings-account-title" tabindex="-1">Account</h2>
+              <p class="subtle">
+                You are signed in on this device. Signing out ends this session;
+                nothing is deleted.
+              </p>
+              <button type="button" id="sign-out">Sign out</button>
+              <p id="sign-out-status" class="subtle" role="status"></p>
+            </section>
+          </div>
+        </div>
+      </main>
+    </div>
+    <div data-shell-rail>
+      <div id="rail-daily">
+        <div class="cal" id="cal">
+          <div class="mh">
+            <button type="button" id="cal-prev" aria-label="Previous month">
+              ‹
+            </button>
+            <span id="cal-title"></span>
+            <button type="button" id="cal-next" aria-label="Next month">
+              ›
+            </button>
+          </div>
+          <div class="g" id="cal-grid"></div>
+        </div>
+        <div class="rl">Recent days</div>
+        <div id="recent-days"></div>
+        <div class="rf">
+          <a class="it" href="/settings?section=draft"
+            ><i class="ic">⚙</i>Daily draft settings</a
+          >
         </div>
       </div>
-    </main>
+      <div id="rail-settings" hidden>
+        <div class="rl">Settings</div>
+        <a
+          class="it"
+          href="/settings?section=agents"
+          data-settings-link="agents"
+          >Agents</a
+        >
+        <a class="it" href="/settings?section=draft" data-settings-link="draft"
+          >Daily draft</a
+        >
+        <a class="it" href="/settings?section=sync" data-settings-link="sync"
+          >Markdown sync</a
+        >
+        <a
+          class="it"
+          href="/settings?section=overview"
+          data-settings-link="overview"
+          >Overview</a
+        >
+        <a
+          class="it"
+          href="/settings?section=account"
+          data-settings-link="account"
+          >Account</a
+        >
+      </div>
+    </div>
     <dialog id="apply-dialog">
       <div class="dialog-body">
         <div class="dialog-head">
@@ -1219,6 +1267,7 @@
         </div>
       </div>
     </dialog>
+    <script type="module" src="/assets/shell.js"></script>
     <script type="module" src="/assets/daily.js"></script>
   </body>
 </html>
