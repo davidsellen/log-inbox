@@ -178,22 +178,31 @@ function fmtDate(iso) {
 // ---- Safe Markdown: escape first, then add only the tags we allow ----
 
 function md(src) {
-  const ok = (u) => /^(https?:\/\/|#|\/|mailto:)/i.test(u);
-  const inl = (s) =>
-    esc(s)
+  // Not protocol-relative ("//host" and "/\\host" leave the site).
+  const ok = (u) => /^(https?:\/\/|#|\/(?![/\\])|mailto:)/i.test(u);
+  const inl = (s) => {
+    // Link tags are set aside while emphasis runs, so "*" or "_" inside a URL
+    // cannot break the attribute.
+    const tags = [];
+    const hold = (tag) => `\u0001${tags.push(tag) - 1}\u0002`;
+    return esc(s.replace(/[\u0001\u0002]/g, ""))
       .replace(/\[\[(.+?)\]\]/g, (m, t) => {
         const [target, label] = unesc(t).split("|");
         const x = byName(target.split("#")[0]);
         const shown = esc(label || target);
-        return x ? `<a href="#" data-go="${x.id}">${shown}</a>` : shown;
+        return x
+          ? `${hold(`<a href="#" data-go="${x.id}">`)}${shown}</a>`
+          : shown;
       })
       .replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (m, t, u) =>
         ok(u.replace(/&amp;/g, "&"))
-          ? `<a href="${u}" target="_blank" rel="noopener noreferrer">${t}</a>`
+          ? `${hold(`<a href="${u}" target="_blank" rel="noopener noreferrer">`)}${t}</a>`
           : t,
       )
       .replace(/\*\*(.+?)\*\*/g, "<b>$1</b>")
-      .replace(/(^|[^*])\*([^*\s][^*]*)\*/g, "$1<i>$2</i>");
+      .replace(/(^|[^*])\*([^*\s][^*]*)\*/g, "$1<i>$2</i>")
+      .replace(/\u0001(\d+)\u0002/g, (m, n) => tags[+n]);
+  };
   const il = (s) =>
     s
       .split(/(`[^`]+`)/)
@@ -588,18 +597,23 @@ function editorHtml(n) {
 <div class="edfoot"><span id="edst" role="status">${esc(ed.status)}</span>${n.agent && !ed.convertTidy ? "<span>Becomes a written page when you finish.</span>" : ""}<span class="sp"></span><a href="#" data-act="hist" id="histlink" style="color:var(--green)"${detail.hasHistory || ed.saved ? "" : " hidden"}>History</a><button class="primary" data-act="done">Done</button></div><div id="hist"></div></div>`;
 }
 
-function setStatus(text, isError, reload) {
+function setStatus(text, isError, choices) {
   if (!ed) return;
   ed.status = text;
   const st = $("#edst");
   if (!st) return;
   st.textContent = text;
   st.className = isError ? "edst-err" : "";
-  if (reload) {
-    const b = document.createElement("button");
-    b.textContent = "Reload";
-    b.dataset.act = "reload";
-    st.append(" ", b);
+  if (choices) {
+    for (const [label, act] of [
+      ["Keep mine", "keepmine"],
+      ["Load theirs", "loadtheirs"],
+    ]) {
+      const b = document.createElement("button");
+      b.textContent = label;
+      b.dataset.act = act;
+      st.append(" ", b);
+    }
   }
 }
 
@@ -701,6 +715,7 @@ async function flush(e) {
         const r = await api(`/api/v2/space/${e.id}/body`, {
           method: "PUT",
           body: JSON.stringify({ body_md: text, base_updated_at: e.base }),
+          keepalive: text.length < 20000,
         });
         e.base = r.updated_at;
         e.saved = true;
@@ -717,12 +732,8 @@ async function flush(e) {
       } catch (error) {
         e.dirty = true;
         if (error.status === 409) {
-          e.conflict = true;
-          setStatus(
-            "This page changed somewhere else. Reload to see it.",
-            true,
-            true,
-          );
+          if (await settleConflict(e, text, error)) continue;
+          break;
         } else if (error.status === 403)
           setStatus("Unlock changes on Daily, then try again.", true);
         else if (error.status === 401) {
@@ -740,6 +751,137 @@ async function flush(e) {
   });
   return e.saving;
 }
+
+// A 409 on save can be a lost response: the save landed but the answer never
+// came back. Look at the page before calling it a conflict.
+async function settleConflict(e, text, error) {
+  let theirs;
+  try {
+    theirs = (await api(`/api/v2/space/${e.id}`)).node;
+  } catch {
+    setStatus("Not saved. Log Inbox could not be reached.", true);
+    return false;
+  }
+  if (
+    (theirs.body_md || "") === text &&
+    (e.adopted = (e.adopted || 0) + 1) < 3
+  ) {
+    // Same text on the server: only our stamp was behind. Carry on.
+    e.base = theirs.updated_at;
+    e.dirty = e.text !== text;
+    if (detail && detail.key === String(e.id)) {
+      detail.body = text;
+      detail.updatedAt = theirs.updated_at;
+    }
+    if (!e.dirty && ed === e) setStatus("Saved");
+    return true;
+  }
+  e.adopted = 0;
+  e.conflict = true;
+  e.theirs = { body: theirs.body_md || "", updatedAt: theirs.updated_at };
+  if (/changed somewhere else/.test(error.message))
+    setStatus("This page changed somewhere else.", true, true);
+  else setStatus(`${error.message} Your text is still here.`, true);
+  return false;
+}
+
+async function keepCopy(e, body, reason) {
+  await api(`/api/v2/space/${e.id}/body`, {
+    method: "PUT",
+    body: JSON.stringify({
+      body_md: body,
+      base_updated_at: e.base,
+      reason,
+    }),
+  });
+}
+
+// "Keep mine": their version goes to history, then ours is saved over it.
+async function keepMine() {
+  const e = ed;
+  if (!e || !e.conflict) return;
+  try {
+    const now = (await api(`/api/v2/space/${e.id}`)).node;
+    if ((now.body_md || "").trim())
+      await keepCopy(e, now.body_md, "other version");
+    e.base = now.updated_at;
+    e.conflict = false;
+    e.dirty = true;
+    setStatus("Saving…");
+    await flush(e);
+  } catch (error) {
+    setStatus(error.message, true, e.conflict);
+  }
+}
+
+// "Load theirs": our text goes to history first, then their page is shown.
+async function loadTheirs() {
+  const e = ed;
+  if (!e || !e.conflict) return;
+  try {
+    const now = (await api(`/api/v2/space/${e.id}`)).node;
+    await keepCopy(e, e.text, "unsaved copy");
+    e.text = now.body_md || "";
+    e.base = now.updated_at;
+    e.conflict = false;
+    e.dirty = false;
+    if (detail && detail.key === String(e.id)) {
+      detail.body = e.text;
+      detail.updatedAt = now.updated_at;
+    }
+    const ta = $("#edta");
+    if (ta) ta.value = e.text;
+    pv();
+    const h = $("#histlink");
+    if (h) h.hidden = false;
+    setStatus("Showing the other version. Your text is in History.");
+  } catch (error) {
+    setStatus(error.message, true, e.conflict);
+  }
+}
+
+// Leaving the page: warn while text is unsaved, and send what we have.
+function unsaved() {
+  return Boolean(ed && (ed.dirty || ed.saving));
+}
+
+window.addEventListener("beforeunload", (event) => {
+  if (!unsaved()) return;
+  event.preventDefault();
+  event.returnValue = "";
+});
+
+function flushOnLeave() {
+  const e = ed;
+  if (!e || !e.dirty || e.saving || e.text.length >= 20000) return;
+  clearTimeout(e.t);
+  const text = e.text;
+  const headers = { "Content-Type": "application/json" };
+  if (csrf) headers["X-CSRF-Token"] = csrf;
+  const body = { body_md: text, base_updated_at: e.base };
+  if (e.conflict) body.reason = "unsaved copy";
+  fetch(`/api/v2/space/${e.id}/body`, {
+    method: "PUT",
+    headers,
+    body: JSON.stringify(body),
+    keepalive: true,
+  })
+    .then((r) => (r.ok ? r.json() : null))
+    .then((r) => {
+      if (!r || e.conflict) return;
+      e.base = r.updated_at;
+      if (e.text === text) {
+        e.dirty = false;
+        if (ed === e) setStatus("Saved");
+      }
+    })
+    .catch(() => {});
+}
+
+window.addEventListener("pagehide", flushOnLeave);
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "hidden") flushOnLeave();
+});
 
 async function done() {
   const e = ed;
@@ -873,7 +1015,7 @@ async function showHistory() {
         ? h
             .map(
               (x) =>
-                `<div class="hv"><span><b>${esc(new Date(x.created_at).toLocaleString(undefined, { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" }))}</b> <small>${x.chars} characters · ${esc(x.preview)}</small></span><button data-restore="${x.id}">Restore</button></div>`,
+                `<div class="hv"><span><b>${esc(new Date(x.created_at).toLocaleString(undefined, { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" }))}</b> <small>${x.reason && x.reason !== "edit" ? `${esc(x.reason)} · ` : ""}${x.chars} characters · ${esc(x.preview)}</small></span><button data-restore="${x.id}">Restore</button></div>`,
             )
             .join("")
         : '<p class="empty" style="margin:0">No earlier versions yet.</p>'
@@ -891,7 +1033,7 @@ async function restore(rev) {
   try {
     const r = await api(`/api/v2/space/${e.id}/history/${rev}/restore`, {
       method: "POST",
-      body: "{}",
+      body: JSON.stringify({ base_updated_at: e.base }),
     });
     e.text = r.body_md;
     e.base = r.updated_at;
@@ -943,7 +1085,9 @@ function toast(msg, tidyId, restoreRev) {
       else
         await api(`/api/v2/space/${sel}/history/${restoreRev}/restore`, {
           method: "POST",
-          body: "{}",
+          body: JSON.stringify({
+            base_updated_at: detail ? detail.updatedAt : undefined,
+          }),
         });
       await reload();
       if (tidyId || !ed) toast("Undone.");
@@ -1466,7 +1610,8 @@ document.addEventListener("click", (e) => {
     void importNotes();
   } else if (k === "edit") startEdit(sel);
   else if (k === "done") void done();
-  else if (k === "reload") location.reload();
+  else if (k === "keepmine") void keepMine();
+  else if (k === "loadtheirs") void loadTheirs();
   else if (k === "hist") {
     e.preventDefault();
     void showHistory();
@@ -1496,7 +1641,7 @@ function startEditKeep(n, text) {
     `<div class="pg wide">${browseBtn}<nav class="crumb" aria-label="Breadcrumb">${crumbs.join("<i>›</i>")}</nav><div class="hrow"><h1>${esc(n.name)}</h1></div>${meta ? `<p class="meta">${esc(meta)}</p>` : ""}${editorHtml(n)}</div>`;
   e.text = text;
   bindEd();
-  if (e.conflict) setStatus(e.status, true, true);
+  if (e.conflict) setStatus(e.status, true, !e.status.includes("still here"));
 }
 
 async function dismiss(t) {

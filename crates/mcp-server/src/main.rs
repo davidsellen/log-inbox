@@ -1529,6 +1529,14 @@ async fn refocus_space_create(
 struct SpaceBodyRequest {
     body_md: String,
     base_updated_at: String,
+    /// `unsaved copy` or `other version`: keep the text as a history entry and leave the page as
+    /// it is (used when the page changed elsewhere and the owner takes theirs).
+    reason: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct SpaceRestoreRequest {
+    base_updated_at: Option<String>,
 }
 
 fn space_saved_json(saved: &log_inbox_core::space::BodySaved) -> Value {
@@ -1548,6 +1556,19 @@ async fn refocus_space_save_body(
     let profile = active_refocus_workspace(&state)?;
     let store = state.store.clone();
     let saved = tokio::task::spawn_blocking(move || {
+        if let Some(reason) = input
+            .reason
+            .as_deref()
+            .filter(|r| matches!(*r, "unsaved copy" | "other version"))
+        {
+            log_inbox_core::space::keep_copy(&store, &profile.id, id, &input.body_md, reason)?;
+            return Ok(log_inbox_core::space::BodySaved {
+                updated_at: log_inbox_core::space::node_stamp(&store, &profile.id, id)?,
+                changed: false,
+                converted: false,
+                tidy_id: None,
+            });
+        }
         log_inbox_core::space::save_body(
             &store,
             &profile.id,
@@ -1595,12 +1616,14 @@ async fn refocus_space_restore(
     State(state): State<AppState>,
     headers: HeaderMap,
     AxumPath((id, revision)): AxumPath<(i64, i64)>,
+    input: Option<Json<SpaceRestoreRequest>>,
 ) -> Result<Json<Value>, ApiError> {
+    let base = input.and_then(|Json(i)| i.base_updated_at);
     authorize_refocus(&state, &headers, "settings:write", true)?;
     let profile = active_refocus_workspace(&state)?;
     let store = state.store.clone();
     let (body, saved) = tokio::task::spawn_blocking(move || {
-        log_inbox_core::space::restore_revision(&store, &profile.id, id, revision)
+        log_inbox_core::space::restore_revision(&store, &profile.id, id, revision, base.as_deref())
     })
     .await
     .map_err(|error| ApiError::internal(error.to_string()))?

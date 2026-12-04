@@ -480,6 +480,34 @@ fn node_row(conn: &Connection, workspace: &str, id: i64) -> Result<(String, Opti
     .with_context(|| format!("space node {id} not found"))
 }
 
+fn sha256_hex(text: &str) -> String {
+    use sha2::{Digest, Sha256};
+    format!("{:x}", Sha256::digest(text.as_bytes()))
+}
+
+const ARCHIVED_MESSAGE: &str = "This page was merged or archived.";
+
+/// Fail with a conflict when the node was merged away or archived.
+fn ensure_live(conn: &Connection, id: i64) -> Result<()> {
+    let archived: bool = conn.query_row(
+        "SELECT archived_at IS NOT NULL FROM space_nodes WHERE id=?1",
+        params![id],
+        |r| r.get(0),
+    )?;
+    if archived {
+        return conflict(ARCHIVED_MESSAGE);
+    }
+    Ok(())
+}
+
+fn body_of(conn: &Connection, id: i64) -> Result<String> {
+    Ok(conn.query_row(
+        "SELECT COALESCE(body_md,'') FROM space_nodes WHERE id=?1",
+        params![id],
+        |r| r.get(0),
+    )?)
+}
+
 fn ids(v: &Value, key: &str) -> Vec<i64> {
     v[key]
         .as_array()
@@ -543,8 +571,9 @@ pub fn rename(store: &Store, workspace: &str, node_id: i64, new_name: &str) -> R
         "node name must not be empty"
     );
     let mut conn = store.connect()?;
-    let tx = conn.transaction()?;
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let (old, parent, kind) = node_row(&tx, workspace, node_id)?;
+    ensure_live(&tx, node_id)?;
     let display = new_name.split_whitespace().collect::<Vec<_>>().join(" ");
     ensure_name_free(&tx, workspace, parent, &display, node_id)?;
     tx.execute(
@@ -622,6 +651,41 @@ fn merge_in_tx(
         "can only merge nodes of the same kind"
     );
 
+    // The source's text is kept: it moves to the end of the target's page.
+    let source_body = body_of(conn, source)?;
+    let mut body_merge = Value::Null;
+    if !source_body.trim().is_empty() {
+        let target_body = body_of(conn, target)?;
+        let revision_id = if target_body.trim().is_empty() {
+            None
+        } else {
+            Some(add_revision(conn, target, &target_body, "before merge")?)
+        };
+        let merged = if target_body.trim().is_empty() {
+            format!("## From {src_name}\n\n{}", source_body.trim_end())
+        } else {
+            format!(
+                "{}\n\n## From {src_name}\n\n{}",
+                target_body.trim_end(),
+                source_body.trim_end()
+            )
+        };
+        let old_origin: String = conn.query_row(
+            "SELECT origin FROM space_nodes WHERE id=?1",
+            params![target],
+            |r| r.get(0),
+        )?;
+        conn.execute(
+            "UPDATE space_nodes SET body_md=?1,body_updated_at=?2,
+               origin=CASE WHEN origin='agent' THEN 'written' ELSE origin END WHERE id=?3",
+            params![merged, now(), target],
+        )?;
+        body_merge = json!({
+            "revision_id": revision_id, "merged_digest": sha256_hex(&merged),
+            "old_origin": old_origin,
+        });
+    }
+
     let target_children = live_children(conn, target)?;
     let mut nested = Vec::new();
     for (child, norm) in live_children(conn, source)? {
@@ -672,6 +736,7 @@ fn merge_in_tx(
         "source_id": source, "target_id": target, "source_parent_id": src_parent,
         "alias_id": alias_id, "moved_children": children,
         "moved_aliases": aliases, "moved_rules": rules, "nested": nested,
+        "body_merge": body_merge,
     }))
 }
 
@@ -680,7 +745,7 @@ fn merge_in_tx(
 pub fn merge(store: &Store, workspace: &str, source: i64, target: i64) -> Result<i64> {
     anyhow::ensure!(source != target, "cannot merge a node into itself");
     let mut conn = store.connect()?;
-    let tx = conn.transaction()?;
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let payload = merge_in_tx(&tx, workspace, source, target, true)?;
     let id = log_tidy(&tx, workspace, "merge", Some(source), &payload)?;
     tx.commit()?;
@@ -731,6 +796,7 @@ pub fn move_node(
     let mut conn = store.connect()?;
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let (name, old_parent, kind) = node_row(&tx, workspace, node_id)?;
+    ensure_live(&tx, node_id)?;
     anyhow::ensure!(kind != "group", "groups stay where they are");
     if let Some(p) = new_parent {
         node_row(&tx, workspace, p)?;
@@ -907,6 +973,46 @@ fn undo_merge(conn: &Connection, workspace: &str, p: &Value, ts: &str) -> Result
             undo_merge(conn, workspace, n, ts)?;
         }
     }
+    undo_body_merge(conn, p)?;
+    Ok(())
+}
+
+/// Take the merged-in text back out of the target, but only when the target
+/// still holds exactly what the merge wrote. Otherwise it was edited since
+/// and keeps its text.
+fn undo_body_merge(conn: &Connection, p: &Value) -> Result<()> {
+    let bm = &p["body_merge"];
+    let (Some(digest), Some(target)) = (bm["merged_digest"].as_str(), p["target_id"].as_i64())
+    else {
+        return Ok(());
+    };
+    let current = body_of(conn, target)?;
+    if sha256_hex(&current) != digest {
+        return Ok(());
+    }
+    let before: Option<String> = match bm["revision_id"].as_i64() {
+        Some(rev) => conn
+            .query_row(
+                "SELECT body_md FROM space_node_revisions WHERE id=?1",
+                params![rev],
+                |r| r.get(0),
+            )
+            .optional()?,
+        None => None,
+    };
+    if bm["revision_id"].as_i64().is_some() && before.is_none() {
+        return Ok(()); // the earlier text is gone from history: keep the merged text
+    }
+    add_revision(conn, target, &current, "before undo merge")?;
+    conn.execute(
+        "UPDATE space_nodes SET body_md=?1,body_updated_at=?2,origin=?3 WHERE id=?4",
+        params![
+            before,
+            now(),
+            bm["old_origin"].as_str().unwrap_or("written"),
+            target
+        ],
+    )?;
     Ok(())
 }
 
@@ -914,7 +1020,7 @@ fn undo_merge(conn: &Connection, workspace: &str, p: &Value, ts: &str) -> Result
 /// that is still in effect touched the same nodes.
 pub fn undo(store: &Store, tidy_id: i64) -> Result<()> {
     let mut conn = store.connect()?;
-    let tx = conn.transaction()?;
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let (workspace, action, node_id, payload, undone): (
         String,
         String,
@@ -999,6 +1105,9 @@ pub fn undo(store: &Store, tidy_id: i64) -> Result<()> {
             let id = node_id.context("node_id")?;
             if !live_children(&tx, id)?.is_empty() {
                 return conflict("Move the pages inside it out first.");
+            }
+            if !body_of(&tx, id)?.trim().is_empty() {
+                return conflict("This page has text. Delete its text first, or keep it.");
             }
             tx.execute(
                 "UPDATE space_nodes SET archived_at=?1 WHERE id=?2",
@@ -1521,17 +1630,18 @@ fn convert_if_agent(
     )?))
 }
 
-fn add_revision(conn: &Connection, node: i64, body: &str, reason: &str) -> Result<()> {
+fn add_revision(conn: &Connection, node: i64, body: &str, reason: &str) -> Result<i64> {
     conn.execute(
         "INSERT INTO space_node_revisions(node_id,body_md,created_at,reason) VALUES(?1,?2,?3,?4)",
         params![node, body, now(), reason],
     )?;
+    let revision = conn.last_insert_rowid();
     conn.execute(
         "DELETE FROM space_node_revisions WHERE node_id=?1 AND id NOT IN
            (SELECT id FROM space_node_revisions WHERE node_id=?1 ORDER BY id DESC LIMIT ?2)",
         params![node, REVISION_KEEP],
     )?;
-    Ok(())
+    Ok(revision)
 }
 
 /// Save a page body. Fails with a conflict when `base_updated_at` is not the
@@ -1553,6 +1663,7 @@ pub fn save_body(
     let mut conn = store.connect()?;
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let (_, _, kind) = node_row(&tx, workspace, id)?;
+    ensure_live(&tx, id)?;
     anyhow::ensure!(kind != "group", "A group has no page to write.");
     let current_stamp = body_stamp(&tx, id)?;
     if current_stamp != base_updated_at {
@@ -1572,15 +1683,18 @@ pub fn save_body(
         });
     }
     if !previous.trim().is_empty() {
-        let latest: Option<String> = tx
+        let latest: Option<(String, String)> = tx
             .query_row(
-                "SELECT created_at FROM space_node_revisions WHERE node_id=?1 ORDER BY id DESC LIMIT 1",
+                "SELECT created_at,reason FROM space_node_revisions WHERE node_id=?1 ORDER BY id DESC LIMIT 1",
                 params![id],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;
+        // Only a plain autosave entry absorbs the next save; entries made for
+        // a reason (restore, merge, import, kept copy) always stay.
         let recent = latest
-            .and_then(|t| DateTime::parse_from_rfc3339(&t).ok())
+            .filter(|(_, reason)| reason == "edit")
+            .and_then(|(t, _)| DateTime::parse_from_rfc3339(&t).ok())
             .is_some_and(|t| {
                 Utc::now() - t.with_timezone(&Utc) < Duration::seconds(REVISION_COALESCE_SECS)
             });
@@ -1601,6 +1715,23 @@ pub fn save_body(
         converted: tidy_id.is_some(),
         tidy_id,
     })
+}
+
+/// Keep a copy of text that could not be saved (the page changed elsewhere)
+/// as a history entry, without touching the page body.
+pub fn keep_copy(store: &Store, workspace: &str, id: i64, body: &str, reason: &str) -> Result<()> {
+    anyhow::ensure!(
+        body.len() <= BODY_CAP,
+        "That page is too long. The limit is 200 KB."
+    );
+    let mut conn = store.connect()?;
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    node_row(&tx, workspace, id)?;
+    if !body.trim().is_empty() {
+        add_revision(&tx, id, body, reason)?;
+    }
+    tx.commit()?;
+    Ok(())
 }
 
 /// The latest `limit` history entries of a page, newest first.
@@ -1639,10 +1770,17 @@ pub fn restore_revision(
     workspace: &str,
     id: i64,
     revision: i64,
+    base_updated_at: Option<&str>,
 ) -> Result<(String, BodySaved)> {
     let mut conn = store.connect()?;
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     node_row(&tx, workspace, id)?;
+    ensure_live(&tx, id)?;
+    if let Some(base) = base_updated_at
+        && base != body_stamp(&tx, id)?
+    {
+        return conflict("This page changed somewhere else. Reload to see it.");
+    }
     let restored: String = tx
         .query_row(
             "SELECT body_md FROM space_node_revisions WHERE id=?1 AND node_id=?2",
@@ -1848,6 +1986,8 @@ pub struct ImportSummary {
     /// Existing nodes (for example grown from events) that were reused.
     pub nodes_reused: usize,
     pub bodies_updated: usize,
+    /// Pages whose text was edited in Log Inbox: left as they are.
+    pub skipped_edited: usize,
     pub aliases_added: usize,
     pub skipped: Vec<String>,
     pub missing_roots: Vec<String>,
@@ -1858,7 +1998,8 @@ impl ImportSummary {
         json!({
             "run_id": self.run_id, "tidy_id": self.tidy_id, "notes": self.notes,
             "nodes_created": self.nodes_created, "nodes_reused": self.nodes_reused,
-            "bodies_updated": self.bodies_updated, "aliases_added": self.aliases_added,
+            "bodies_updated": self.bodies_updated, "skipped_edited": self.skipped_edited,
+            "aliases_added": self.aliases_added,
             "skipped": self.skipped, "missing_roots": self.missing_roots,
         })
     }
@@ -2069,7 +2210,8 @@ fn import_node(
     if let Some(id) = found {
         log.summary.nodes_reused += 1;
         let linked = tx.execute(
-            "UPDATE space_nodes SET source_note_path=?1,origin='imported'
+            "UPDATE space_nodes SET source_note_path=?1,
+               origin=CASE WHEN origin='written' THEN origin ELSE 'imported' END
              WHERE id=?2 AND source_note_path IS NULL",
             params![source_path, id],
         )?;
@@ -2089,6 +2231,19 @@ fn import_node(
     Ok(id)
 }
 
+/// True when the page text is not what the last import wrote: it was written
+/// or edited in Log Inbox (or its origin cannot be proven), so it is not ours
+/// to overwrite or remove.
+fn body_edited_since_import(origin: &str, body: &str, imported_digest: Option<&str>) -> bool {
+    if origin == "written" {
+        return true;
+    }
+    if body.trim().is_empty() {
+        return false;
+    }
+    imported_digest != Some(sha256_hex(body).as_str())
+}
+
 /// Store a note's body, tags and aliases on its node. Updates only when the
 /// digest changed (or no body was stored yet).
 fn apply_note(
@@ -2099,21 +2254,39 @@ fn apply_note(
     kind: &str,
     note: &ParsedNote,
 ) -> Result<()> {
-    let old: Option<String> = tx.query_row(
-        "SELECT source_digest FROM space_nodes WHERE id=?1",
+    let (old, origin, imported_digest): (Option<String>, String, Option<String>) = tx.query_row(
+        "SELECT source_digest,origin,imported_body_digest FROM space_nodes WHERE id=?1",
         params![node],
-        |r| r.get(0),
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
     )?;
     if old.as_deref() != Some(note.digest.as_str()) {
-        let tags = serde_json::to_string(&note.tags)?;
-        tx.execute(
-            "UPDATE space_nodes SET body_md=?1,source_digest=?2,tags_json=?3,body_updated_at=?6,
-               source_note_path=CASE WHEN source_note_path IS NULL OR source_note_path LIKE '%/'
-                 THEN ?4 ELSE source_note_path END
-             WHERE id=?5",
-            params![note.body, note.digest, tags, note.path, node, now()],
-        )?;
-        log.summary.bodies_updated += 1;
+        let current = body_of(tx, node)?;
+        if body_edited_since_import(&origin, &current, imported_digest.as_deref()) {
+            // The text was written in Log Inbox: the note never replaces it.
+            log.summary.skipped_edited += 1;
+        } else {
+            if !current.trim().is_empty() && current != note.body {
+                add_revision(tx, node, &current, "before import")?;
+            }
+            let tags = serde_json::to_string(&note.tags)?;
+            tx.execute(
+                "UPDATE space_nodes SET body_md=?1,source_digest=?2,tags_json=?3,body_updated_at=?6,
+                   imported_body_digest=?7,
+                   source_note_path=CASE WHEN source_note_path IS NULL OR source_note_path LIKE '%/'
+                     THEN ?4 ELSE source_note_path END
+                 WHERE id=?5",
+                params![
+                    note.body,
+                    note.digest,
+                    tags,
+                    note.path,
+                    node,
+                    now(),
+                    sha256_hex(&note.body)
+                ],
+            )?;
+            log.summary.bodies_updated += 1;
+        }
     }
     let name_norm: String = tx.query_row(
         "SELECT name_norm FROM space_nodes WHERE id=?1",
@@ -2333,6 +2506,17 @@ pub fn node_note(
     )?)
 }
 
+/// Whether a node holds text that the import did not write.
+fn node_text_edited(conn: &Connection, id: i64) -> Result<bool> {
+    let (origin, digest): (String, Option<String>) = conn.query_row(
+        "SELECT origin,imported_body_digest FROM space_nodes WHERE id=?1",
+        params![id],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    let body = body_of(conn, id)?;
+    Ok(!body.trim().is_empty() && body_edited_since_import(&origin, &body, digest.as_deref()))
+}
+
 fn undo_import(conn: &Connection, workspace: &str, p: &Value, ts: &str) -> Result<()> {
     for entry in p["reparented"].as_array().into_iter().flatten() {
         let id = entry["id"].as_i64().context("id")?;
@@ -2344,10 +2528,49 @@ fn undo_import(conn: &Connection, workspace: &str, p: &Value, ts: &str) -> Resul
             params![old, id],
         )?;
     }
-    let created = ids(p, "created_ids");
+    let all_created = ids(p, "created_ids");
+    // A created page whose text was edited stays; it is never archived away.
+    let mut kept = Vec::new();
+    for id in &all_created {
+        if node_text_edited(conn, *id)? {
+            kept.push(*id);
+        }
+    }
+    let created: Vec<i64> = all_created
+        .iter()
+        .copied()
+        .filter(|id| !kept.contains(id))
+        .collect();
+    let surviving_parent = |start: Option<i64>| -> Result<Option<i64>> {
+        let mut cur = start;
+        for _ in 0..256 {
+            match cur {
+                Some(c) if created.contains(&c) => cur = node_row(conn, workspace, c)?.1,
+                _ => break,
+            }
+        }
+        Ok(cur)
+    };
+    for id in all_created.iter().filter(|id| kept.contains(id)) {
+        let (name, parent, _) = node_row(conn, workspace, *id)?;
+        let target = surviving_parent(parent)?;
+        if target != parent {
+            ensure_name_free(conn, workspace, target, &name, *id)?;
+            conn.execute(
+                "UPDATE space_nodes SET parent_id=?1 WHERE id=?2",
+                params![target, id],
+            )?;
+        }
+        conn.execute(
+            "UPDATE space_nodes SET source_note_path=NULL,source_digest=NULL,
+               imported_body_digest=NULL,origin='written' WHERE id=?1",
+            params![id],
+        )?;
+    }
     for id in &created {
         // Anything the owner placed under an imported node stays reachable.
         let (_, parent, _) = node_row(conn, workspace, *id)?;
+        let target = surviving_parent(parent)?;
         let mut stmt = conn.prepare(
             "SELECT id,name FROM space_nodes WHERE parent_id=?1 AND archived_at IS NULL",
         )?;
@@ -2361,24 +2584,41 @@ fn undo_import(conn: &Connection, workspace: &str, p: &Value, ts: &str) -> Resul
             if created.contains(&kid) {
                 continue;
             }
-            ensure_name_free(conn, workspace, parent, &name, kid)?;
+            ensure_name_free(conn, workspace, target, &name, kid)?;
             conn.execute(
                 "UPDATE space_nodes SET parent_id=?1 WHERE id=?2",
-                params![parent, kid],
+                params![target, kid],
             )?;
         }
     }
     for id in &created {
+        let body = body_of(conn, *id)?;
+        if !body.trim().is_empty() {
+            add_revision(conn, *id, &body, "before undo import")?;
+        }
         conn.execute(
             "UPDATE space_nodes SET archived_at=?1 WHERE id=?2",
             params![ts, id],
         )?;
     }
     for id in ids(p, "linked_ids") {
+        if node_text_edited(conn, id)? {
+            // Edited since the import: the text stays, only the link goes.
+            conn.execute(
+                "UPDATE space_nodes SET source_note_path=NULL,source_digest=NULL,
+                   imported_body_digest=NULL,origin='written' WHERE id=?1",
+                params![id],
+            )?;
+            continue;
+        }
+        let body = body_of(conn, id)?;
+        if !body.trim().is_empty() {
+            add_revision(conn, id, &body, "before undo import")?;
+        }
         conn.execute(
             "UPDATE space_nodes SET source_note_path=NULL,source_digest=NULL,body_md=NULL,tags_json=NULL,
-               origin='agent' WHERE id=?1",
-            params![id],
+               imported_body_digest=NULL,body_updated_at=?2,origin='agent' WHERE id=?1",
+            params![id, ts],
         )?;
     }
     for id in ids(p, "alias_ids") {
@@ -3195,7 +3435,7 @@ mod tests {
         save_body(&store, &ws, n, "second", &a.updated_at).unwrap();
         let first = history(&store, &ws, n, 5).unwrap()[0].clone();
         assert_eq!(first.preview, "first");
-        let (body, saved) = restore_revision(&store, &ws, n, first.id).unwrap();
+        let (body, saved) = restore_revision(&store, &ws, n, first.id, None).unwrap();
         assert_eq!(body, "first");
         assert!(saved.changed);
         let h = history(&store, &ws, n, 5).unwrap();
@@ -3207,7 +3447,7 @@ mod tests {
             node_note(&store, &ws, n).unwrap().0.as_deref(),
             Some("first")
         );
-        assert!(restore_revision(&store, &ws, n, 9999).is_err());
+        assert!(restore_revision(&store, &ws, n, 9999, None).is_err());
     }
 
     #[test]
@@ -3380,5 +3620,221 @@ mod tests {
         assert_eq!(linked_from(&store, &ws, &snap, c).unwrap(), vec![a]);
         assert!(linked_from(&store, &ws, &snap, a).unwrap().is_empty());
         assert_eq!(wikilink_targets("[[A b|x]] [[ ]] [[broken"), vec!["a b"]);
+    }
+
+    fn body(store: &Store, ws: &str, id: i64) -> String {
+        node_note(store, ws, id).unwrap().0.unwrap_or_default()
+    }
+
+    fn reasons(store: &Store, ws: &str, id: i64) -> Vec<String> {
+        history(store, ws, id, 30)
+            .unwrap()
+            .into_iter()
+            .map(|r| r.reason)
+            .collect()
+    }
+
+    #[test]
+    fn reimport_never_overwrites_edited_text() {
+        let (store, ws) = setup();
+        let vault = fixture_vault();
+        import_vault(&store, &ws, &vault, &[]).unwrap();
+        let snap = snapshot(&store, &ws).unwrap();
+        let (edited, plain) = (find(&snap, "Accessibility"), find(&snap, "E-signing"));
+        save_body(
+            &store,
+            &ws,
+            edited,
+            "My own words",
+            &stamp(&store, &ws, edited),
+        )
+        .unwrap();
+        let forms = vault.join("03 Products/Sweet Forms");
+        std::fs::write(forms.join("Accessibility.md"), "Changed in the vault\n").unwrap();
+        std::fs::write(forms.join("E-signing.md"), "Sign it differently\n").unwrap();
+        let s = import_vault(&store, &ws, &vault, &[]).unwrap();
+        assert_eq!(s.skipped_edited, 1);
+        assert_eq!(s.bodies_updated, 1);
+        assert_eq!(body(&store, &ws, edited), "My own words");
+        assert!(body(&store, &ws, plain).starts_with("Sign it differently"));
+        assert!(reasons(&store, &ws, plain).contains(&"before import".to_owned()));
+
+        // A written page is skipped even when its text was never imported.
+        let (w, _, _) = create_note(&store, &ws, None, "Written").unwrap();
+        assert_eq!(node_origin(&store, w), "written");
+        assert!(body_edited_since_import("written", "", None));
+        let _ = std::fs::remove_dir_all(vault);
+    }
+
+    #[test]
+    fn undoing_an_import_keeps_later_edits() {
+        let (store, ws) = setup();
+        ensure_nodes(&store, &ws, &json!({"product":"SweetNext"})).unwrap();
+        let vault = fixture_vault();
+        let s = import_vault(&store, &ws, &vault, &[]).unwrap();
+        let snap = snapshot(&store, &ws).unwrap();
+        let next = find(&snap, "SweetNext");
+        let created_edit = find(&snap, "Accessibility");
+        assert!(body(&store, &ws, next).starts_with("Next"));
+        save_body(&store, &ws, next, "Mine", &stamp(&store, &ws, next)).unwrap();
+        save_body(
+            &store,
+            &ws,
+            created_edit,
+            "Also mine",
+            &stamp(&store, &ws, created_edit),
+        )
+        .unwrap();
+        undo(&store, s.tidy_id.unwrap()).unwrap();
+        assert_eq!(body(&store, &ws, next), "Mine");
+        assert_eq!(node_origin(&store, next), "written");
+        // An edited page that the import created stays visible.
+        let snap = snapshot(&store, &ws).unwrap();
+        assert_eq!(body(&store, &ws, created_edit), "Also mine");
+        assert!(snap.node(created_edit).is_some());
+        let _ = std::fs::remove_dir_all(vault);
+
+        // Untouched imported text is removed but stays in history.
+        let (store, ws) = setup();
+        ensure_nodes(&store, &ws, &json!({"product":"SweetNext"})).unwrap();
+        let vault = fixture_vault();
+        let s = import_vault(&store, &ws, &vault, &[]).unwrap();
+        let next = find(&snapshot(&store, &ws).unwrap(), "SweetNext");
+        undo(&store, s.tidy_id.unwrap()).unwrap();
+        assert_eq!(body(&store, &ws, next), "");
+        assert!(reasons(&store, &ws, next).contains(&"before undo import".to_owned()));
+        let _ = std::fs::remove_dir_all(vault);
+    }
+
+    #[test]
+    fn undoing_a_create_with_text_is_refused() {
+        let (store, ws) = setup();
+        let (n, _, tidy) = create_note(&store, &ws, None, "Doc").unwrap();
+        save_body(&store, &ws, n, "Words", &stamp(&store, &ws, n)).unwrap();
+        let err = undo(&store, tidy).unwrap_err();
+        assert_eq!(
+            conflict_message(&err),
+            Some("This page has text. Delete its text first, or keep it.")
+        );
+        let (m, _, tidy) = create_note(&store, &ws, None, "Empty").unwrap();
+        undo(&store, tidy).unwrap();
+        assert!(snapshot(&store, &ws).unwrap().node(m).is_none());
+    }
+
+    #[test]
+    fn merge_appends_the_source_text_and_undo_takes_it_back() {
+        let (store, ws) = setup();
+        let (src, _, _) = create_note(&store, &ws, None, "Source").unwrap();
+        let (dst, _, _) = create_note(&store, &ws, None, "Target").unwrap();
+        save_body(
+            &store,
+            &ws,
+            src,
+            "From the source",
+            &stamp(&store, &ws, src),
+        )
+        .unwrap();
+        save_body(&store, &ws, dst, "Target text", &stamp(&store, &ws, dst)).unwrap();
+        let tidy = merge(&store, &ws, src, dst).unwrap();
+        assert_eq!(
+            body(&store, &ws, dst),
+            "Target text\n\n## From Source\n\nFrom the source"
+        );
+        assert!(reasons(&store, &ws, dst).contains(&"before merge".to_owned()));
+        undo(&store, tidy).unwrap();
+        assert_eq!(body(&store, &ws, dst), "Target text");
+
+        // Edited after the merge: undo keeps the target text.
+        let tidy = merge(&store, &ws, src, dst).unwrap();
+        let at = stamp(&store, &ws, dst);
+        save_body(&store, &ws, dst, "Edited after merge", &at).unwrap();
+        undo(&store, tidy).unwrap();
+        assert_eq!(body(&store, &ws, dst), "Edited after merge");
+        assert!(snapshot(&store, &ws).unwrap().node(src).is_some());
+    }
+
+    #[test]
+    fn fold_carries_the_text_into_the_parent() {
+        let (store, ws) = setup();
+        let (parent, _, _) = create_note(&store, &ws, None, "Parent").unwrap();
+        let (child, _, _) = create_note(&store, &ws, Some(parent), "Child").unwrap();
+        save_body(&store, &ws, child, "Child text", &stamp(&store, &ws, child)).unwrap();
+        let tidy = fold(&store, &ws, child).unwrap();
+        assert_eq!(body(&store, &ws, parent), "## From Child\n\nChild text");
+        undo(&store, tidy).unwrap();
+        assert_eq!(body(&store, &ws, parent), "");
+    }
+
+    #[test]
+    fn archived_pages_refuse_writes() {
+        let (store, ws) = setup();
+        let (src, _, _) = create_note(&store, &ws, None, "Source").unwrap();
+        let (dst, _, _) = create_note(&store, &ws, None, "Target").unwrap();
+        let at = stamp(&store, &ws, src);
+        save_body(&store, &ws, src, "x", &at).unwrap();
+        let rev_at = stamp(&store, &ws, src);
+        save_body(&store, &ws, src, "y", &rev_at).unwrap();
+        let rev = history(&store, &ws, src, 1).unwrap()[0].id;
+        merge(&store, &ws, src, dst).unwrap();
+        let at = stamp(&store, &ws, src);
+        let msg = Some("This page was merged or archived.");
+        assert_eq!(
+            conflict_message(&save_body(&store, &ws, src, "z", &at).unwrap_err()),
+            msg
+        );
+        assert_eq!(
+            conflict_message(&restore_revision(&store, &ws, src, rev, None).unwrap_err()),
+            msg
+        );
+        assert_eq!(
+            conflict_message(&move_node(&store, &ws, src, Some(dst)).unwrap_err()),
+            msg
+        );
+        assert_eq!(
+            conflict_message(&rename(&store, &ws, src, "Else").unwrap_err()),
+            msg
+        );
+    }
+
+    #[test]
+    fn restore_checks_the_base_stamp() {
+        let (store, ws) = setup();
+        let (n, _, _) = create_note(&store, &ws, None, "Doc").unwrap();
+        let a = save_body(&store, &ws, n, "first", &stamp(&store, &ws, n)).unwrap();
+        let b = save_body(&store, &ws, n, "second", &a.updated_at).unwrap();
+        let rev = history(&store, &ws, n, 1).unwrap()[0].id;
+        let err = restore_revision(&store, &ws, n, rev, Some(&a.updated_at)).unwrap_err();
+        assert!(conflict_message(&err).is_some());
+        assert_eq!(body(&store, &ws, n), "second");
+        let (restored, _) = restore_revision(&store, &ws, n, rev, Some(&b.updated_at)).unwrap();
+        assert_eq!(restored, "first");
+    }
+
+    #[test]
+    fn only_plain_edit_entries_absorb_the_next_save() {
+        let (store, ws) = setup();
+        let (n, _, _) = create_note(&store, &ws, None, "Doc").unwrap();
+        let a = save_body(&store, &ws, n, "one", &stamp(&store, &ws, n)).unwrap();
+        let b = save_body(&store, &ws, n, "two", &a.updated_at).unwrap();
+        let rev = history(&store, &ws, n, 1).unwrap()[0].id;
+        let (_, r) = restore_revision(&store, &ws, n, rev, None).unwrap();
+        // The newest entry is "before restore": a new edit must not hide it.
+        assert_eq!(reasons(&store, &ws, n)[0], "before restore");
+        save_body(&store, &ws, n, "three", &r.updated_at).unwrap();
+        let reasons = reasons(&store, &ws, n);
+        assert_eq!(reasons[0], "edit");
+        assert!(reasons.contains(&"before restore".to_owned()));
+        let _ = b;
+    }
+
+    #[test]
+    fn keep_copy_saves_text_without_touching_the_page() {
+        let (store, ws) = setup();
+        let (n, _, _) = create_note(&store, &ws, None, "Doc").unwrap();
+        let a = save_body(&store, &ws, n, "theirs", &stamp(&store, &ws, n)).unwrap();
+        keep_copy(&store, &ws, n, "mine", "unsaved copy").unwrap();
+        assert_eq!(body(&store, &ws, n), "theirs");
+        assert_eq!(stamp(&store, &ws, n), a.updated_at);
+        assert_eq!(reasons(&store, &ws, n)[0], "unsaved copy");
     }
 }

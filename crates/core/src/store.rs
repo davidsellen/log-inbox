@@ -1322,8 +1322,11 @@ impl Store {
             result?;
         }
         if current < 34 {
-            let transaction = conn.transaction()?;
-            transaction.execute_batch(
+            // Same rebuild pattern as 33: foreign keys off, verify, then on.
+            conn.pragma_update(None, "foreign_keys", "OFF")?;
+            let result = (|| -> Result<()> {
+                let transaction = conn.transaction()?;
+                transaction.execute_batch(
                 "ALTER TABLE space_nodes ADD COLUMN origin TEXT NOT NULL DEFAULT 'agent'
                     CHECK(origin IN ('agent','written','imported'));
                 ALTER TABLE space_nodes ADD COLUMN body_updated_at TEXT;
@@ -1355,8 +1358,36 @@ impl Store {
                     SELECT id,workspace_id,action,node_id,payload_json,created_at,undone_at FROM space_tidy_log;
                 DROP TABLE space_tidy_log;
                 ALTER TABLE space_tidy_log_new RENAME TO space_tidy_log;",
-            )?;
-            transaction.execute("INSERT INTO schema_migrations(version,name,applied_at) VALUES(34,'space origin, revisions and page actions',?1)", params![Utc::now().to_rfc3339()])?;
+                )?;
+                ensure_foreign_key_integrity(&transaction)?;
+                transaction.execute("INSERT INTO schema_migrations(version,name,applied_at) VALUES(34,'space origin, revisions and page actions',?1)", params![Utc::now().to_rfc3339()])?;
+                transaction.commit()?;
+                Ok(())
+            })();
+            conn.pragma_update(None, "foreign_keys", "ON")?;
+            result?;
+        }
+        if current < 35 {
+            use sha2::Digest;
+            let transaction = conn.transaction()?;
+            transaction
+                .execute_batch("ALTER TABLE space_nodes ADD COLUMN imported_body_digest TEXT;")?;
+            // Pages imported before this column existed: what they hold now
+            // is the best record of what the import wrote.
+            let rows = {
+                let mut stmt = transaction.prepare(
+                    "SELECT id,body_md FROM space_nodes WHERE source_digest IS NOT NULL AND body_md IS NOT NULL",
+                )?;
+                stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?
+            };
+            for (id, body) in rows {
+                transaction.execute(
+                    "UPDATE space_nodes SET imported_body_digest=?1 WHERE id=?2",
+                    params![format!("{:x}", sha2::Sha256::digest(body.as_bytes())), id],
+                )?;
+            }
+            transaction.execute("INSERT INTO schema_migrations(version,name,applied_at) VALUES(35,'space imported body digest',?1)", params![Utc::now().to_rfc3339()])?;
             transaction.commit()?;
         }
         ensure_foreign_key_integrity(&conn)?;
@@ -2919,10 +2950,10 @@ mod tests {
     #[test]
     fn applies_versioned_schema_migrations_idempotently() {
         let store = temp_store();
-        assert_eq!(store.schema_version().expect("version reads"), 34);
+        assert_eq!(store.schema_version().expect("version reads"), 35);
 
         store.initialize().expect("reinitialization succeeds");
-        assert_eq!(store.schema_version().expect("version remains"), 34);
+        assert_eq!(store.schema_version().expect("version remains"), 35);
     }
 
     #[test]
@@ -2990,7 +3021,7 @@ mod tests {
         let verification = store
             .create_verified_backup(&backup_path)
             .expect("backup succeeds");
-        assert_eq!(verification.schema_version, 34);
+        assert_eq!(verification.schema_version, 35);
         assert_eq!(verification.event_count, 1);
         assert_eq!(verification.integrity_check, "ok");
         assert!(store.create_verified_backup(&backup_path).is_err());

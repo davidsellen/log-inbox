@@ -1449,7 +1449,7 @@ mod tests {
         drop(conn);
         assert_eq!(store.schema_version().unwrap(), 27);
         let upgraded = Store::open(store.database_path().to_owned()).unwrap();
-        assert_eq!(upgraded.schema_version().unwrap(), 34);
+        assert_eq!(upgraded.schema_version().unwrap(), 35);
         assert_eq!(
             event(&upgraded.connect().unwrap(), &e.id)
                 .unwrap()

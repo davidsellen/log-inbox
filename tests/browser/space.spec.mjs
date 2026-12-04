@@ -70,6 +70,8 @@ async function mockSpace(page, options = {}) {
       { kind: "move", src_id: 6, dst_id: 5 },
     ],
     putFail: putStatus,
+    lostResponse: false,
+    copies: [],
   };
   const files = {
     "/space": ["text/html", await asset("space.html")],
@@ -163,7 +165,25 @@ async function mockSpace(page, options = {}) {
       return route.fulfill({ json: { undone: Number(m[1]) } });
     }
     m = p.match(/^\/api\/v2\/space\/(\d+)\/body$/);
+    if (m && method === "PUT" && body.reason) {
+      state.copies.push(body);
+      return route.fulfill({
+        json: { updated_at: `u${state.stamp}`, changed: false },
+      });
+    }
     if (m && method === "PUT") {
+      if (state.lostResponse) {
+        // The save lands, but the answer is lost: the client sees a 409.
+        state.lostResponse = false;
+        state.bodies[m[1]] = body.body_md;
+        state.stamp++;
+        return route.fulfill({
+          status: 409,
+          json: {
+            error: "This page changed somewhere else. Reload to see it.",
+          },
+        });
+      }
       if (state.putFail !== 200)
         return route.fulfill({
           status: state.putFail,
@@ -449,7 +469,65 @@ test("Editing autosaves, previews safely and converts an agent page", async ({
   expect(calls.some((c) => c.path === "/api/v2/space/tidy/77/undo")).toBe(true);
 });
 
-test("A stale save keeps the text and says the page changed elsewhere", async ({
+test("A lost response is not a conflict when the server has the same text", async ({
+  page,
+}) => {
+  const { state, calls } = await open(page);
+  await row(page, 3).click();
+  await ready(page);
+  await page.keyboard.press("e");
+  state.lostResponse = true;
+  await page.locator("#edta").fill("Typed and saved");
+  await expect(page.locator("#edst")).toHaveText("Saved");
+  await expect(page.locator("#edst button")).toHaveCount(0);
+  // The next save uses the server's stamp.
+  await page.locator("#edta").pressSequentially("!");
+  await expect(page.locator("#edst")).toHaveText("Saved");
+  expect(calls.filter((c) => c.method === "PUT").at(-1).body).toEqual({
+    body_md: "Typed and saved!",
+    base_updated_at: "u2",
+  });
+});
+
+test("A real conflict keeps the text and offers Keep mine and Load theirs", async ({
+  page,
+}) => {
+  const { state, calls } = await open(page);
+  await row(page, 3).click();
+  await ready(page);
+  await page.keyboard.press("e");
+  state.putFail = 409;
+  await page.locator("#edta").fill("My unsaved words");
+  await expect(page.locator("#edst")).toContainText(
+    "This page changed somewhere else.",
+  );
+  await expect(page.locator("#edst")).not.toContainText("Reload");
+  await expect(page.getByRole("button", { name: "Reload" })).toHaveCount(0);
+  await expect(page.locator("#edta")).toHaveValue("My unsaved words");
+  await expect(page.locator("#edst button")).toHaveText([
+    "Keep mine",
+    "Load theirs",
+  ]);
+  // Done does not throw the text away.
+  await page.getByRole("button", { name: "Done" }).click();
+  await expect(page.locator("#edta")).toHaveValue("My unsaved words");
+
+  // Keep mine: their version goes to history, ours is saved.
+  state.putFail = 200;
+  await page.getByRole("button", { name: "Keep mine" }).click();
+  await expect(page.locator("#edst")).toHaveText("Saved");
+  expect(state.copies.at(-1)).toMatchObject({
+    reason: "other version",
+    body_md: BODIES[3],
+  });
+  expect(state.bodies[3]).toBe("My unsaved words");
+  expect(calls.filter((c) => c.method === "PUT").at(-1).body).toEqual({
+    body_md: "My unsaved words",
+    base_updated_at: "u1",
+  });
+});
+
+test("Load theirs saves the typed text to history before showing theirs", async ({
   page,
 }) => {
   const { state } = await open(page);
@@ -457,14 +535,69 @@ test("A stale save keeps the text and says the page changed elsewhere", async ({
   await ready(page);
   await page.keyboard.press("e");
   state.putFail = 409;
-  await page.locator("#edta").fill("My unsaved words");
-  await expect(page.locator("#edst")).toContainText(
-    "This page changed somewhere else. Reload to see it.",
+  await page.locator("#edta").fill("Mine, not saved");
+  await expect(page.locator("#edst button")).toHaveCount(2);
+  await page.getByRole("button", { name: "Load theirs" }).click();
+  await expect(page.locator("#edta")).toHaveValue(BODIES[3]);
+  expect(state.copies).toHaveLength(1);
+  expect(state.copies[0]).toMatchObject({
+    reason: "unsaved copy",
+    body_md: "Mine, not saved",
+  });
+  await expect(page.locator("#edst")).toContainText("Your text is in History");
+});
+
+test("Leaving the page warns about unsaved text and flushes it", async ({
+  page,
+}) => {
+  const { state, calls } = await open(page);
+  await row(page, 3).click();
+  await ready(page);
+  await page.keyboard.press("e");
+  // Hiding the page sends the text without waiting for the autosave delay.
+  await page.locator("#edta").fill("Typed just before leaving");
+  await page.evaluate(() => {
+    Object.defineProperty(document, "visibilityState", {
+      value: "hidden",
+      configurable: true,
+    });
+    document.dispatchEvent(new Event("visibilitychange"));
+  });
+  await expect
+    .poll(() => calls.filter((c) => c.method === "PUT").length, {
+      timeout: 600,
+    })
+    .toBe(1);
+  expect(calls.find((c) => c.method === "PUT").body.body_md).toBe(
+    "Typed just before leaving",
   );
-  await expect(page.locator("#edta")).toHaveValue("My unsaved words");
-  // Done does not throw the text away.
-  await page.getByRole("button", { name: "Done" }).click();
-  await expect(page.locator("#edta")).toHaveValue("My unsaved words");
+  await expect(page.locator("#edst")).toHaveText("Saved");
+
+  // Unsaved text makes the browser ask before the tab closes.
+  state.putFail = 409;
+  await page.locator("#edta").fill("Now it cannot be saved");
+  await expect(page.locator("#edst button")).toHaveCount(2);
+  const dialog = page.waitForEvent("dialog");
+  const closing = page.close({ runBeforeUnload: true });
+  expect((await dialog).type()).toBe("beforeunload");
+  await (await dialog).dismiss();
+  await closing;
+  expect(page.isClosed()).toBe(false);
+});
+
+test("Saved text lets the page close without a warning", async ({ page }) => {
+  await open(page);
+  await row(page, 3).click();
+  await ready(page);
+  await page.keyboard.press("e");
+  await page.locator("#edta").fill("All saved");
+  await expect(page.locator("#edst")).toHaveText("Saved");
+  let asked = false;
+  page.on("dialog", () => (asked = true));
+  const closed = page.waitForEvent("close");
+  await page.close({ runBeforeUnload: true });
+  await closed;
+  expect(asked).toBe(false);
 });
 
 test("Escape finishes editing and History restores an earlier version", async ({
