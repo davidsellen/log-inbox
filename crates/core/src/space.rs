@@ -479,6 +479,53 @@ fn load_ignored(conn: &Connection, workspace: &str) -> Result<Vec<(Option<i64>, 
     Ok(rows)
 }
 
+/// Find or create the chain of pages `path` (product first, then one page per
+/// level below it) for an entry the owner added by hand. Idempotent. Returns
+/// the ids of pages created by this call.
+pub fn ensure_path(store: &Store, workspace: &str, path: &[String]) -> Result<Vec<i64>> {
+    let mut conn = store.connect()?;
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let snap = load_snapshot(&tx, workspace)?;
+    let mut created = Vec::new();
+    let mut parent: Option<i64> = None;
+    let mut creating = false;
+    for (depth, name) in path.iter().enumerate() {
+        let raw = normalize(name);
+        let found = if creating {
+            None
+        } else if depth == 0 {
+            snap.by_name("product", None, &raw)
+                .or_else(|| snap.by_alias("product", "product", &raw))
+                .map(|n| n.id)
+        } else {
+            snap.nodes
+                .iter()
+                .find(|n| n.parent_id == parent && n.name_norm == raw && n.kind != "group")
+                .or_else(|| {
+                    snap.aliases
+                        .iter()
+                        .filter(|a| a.raw_field == "feature" && a.raw_value_norm == raw)
+                        .filter_map(|a| snap.node(a.node_id))
+                        .find(|n| n.kind != "group" && n.parent_id == parent)
+                })
+                .map(|n| n.id)
+        };
+        let id = match found {
+            Some(id) => id,
+            None => {
+                creating = true;
+                let kind = if depth == 0 { "product" } else { "feature" };
+                let id = insert_node(&tx, workspace, parent, kind, name)?;
+                created.push(id);
+                id
+            }
+        };
+        parent = Some(id);
+    }
+    tx.commit()?;
+    Ok(created)
+}
+
 fn log_tidy(
     conn: &Connection,
     workspace: &str,

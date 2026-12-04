@@ -63,6 +63,8 @@ pub struct TimeReportRow {
     pub flags: Vec<&'static str>,
     pub override_minutes: Option<i64>,
     pub override_description: Option<String>,
+    /// Added by the owner by hand (`owner/manual`): fixed minutes, not observed.
+    pub manual: bool,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -102,6 +104,9 @@ pub fn event_project(event: &StoredLogEvent) -> String {
         .into_iter()
         .find_map(|field| text_field(event, field))
         .or_else(|| {
+            if is_manual(event) {
+                return None;
+            }
             event
                 .source
                 .split('/')
@@ -111,6 +116,66 @@ pub fn event_project(event: &StoredLogEvent) -> String {
         })
         .unwrap_or(UNASSIGNED)
         .to_owned()
+}
+
+/// An entry the owner added by hand with quick add.
+pub fn is_manual(event: &StoredLogEvent) -> bool {
+    event.source == crate::manual_entry::MANUAL_SOURCE
+}
+
+fn is_deleted_manual(event: &StoredLogEvent) -> bool {
+    is_manual(event)
+        && event
+            .metadata
+            .get("manual_entry_deleted")
+            .and_then(Value::as_bool)
+            == Some(true)
+}
+
+fn manual_minutes(event: &StoredLogEvent) -> i64 {
+    event
+        .metadata
+        .get("manual_minutes")
+        .and_then(Value::as_i64)
+        .unwrap_or(0)
+        .clamp(0, crate::manual_entry::MAX_MINUTES)
+}
+
+fn manual_row(date: NaiveDate, event: &StoredLogEvent) -> TimeReportRow {
+    let project = event_project(event);
+    let path = event
+        .metadata
+        .get("space_path")
+        .and_then(Value::as_array)
+        .map(|names| {
+            names
+                .iter()
+                .filter_map(Value::as_str)
+                .skip(1)
+                .collect::<Vec<_>>()
+                .join(" › ")
+        })
+        .filter(|label| !label.is_empty());
+    TimeReportRow {
+        key: format!(
+            "{project}\u{1f}{}\u{1f}manual:{}",
+            path.as_deref().unwrap_or(""),
+            event.id
+        ),
+        date,
+        project,
+        work_item: path,
+        description: event.message.clone(),
+        description_source: "manual",
+        observed_minutes: Some(manual_minutes(event)),
+        first_seen: event.timestamp,
+        last_seen: event.timestamp,
+        event_ids: vec![event.id.clone()],
+        flags: vec!["manual"],
+        override_minutes: None,
+        override_description: None,
+        manual: true,
+    }
 }
 
 fn event_work_item(event: &StoredLogEvent) -> Option<String> {
@@ -291,11 +356,20 @@ pub fn build_day(
     filters: &PeriodFilters,
     truncated: bool,
 ) -> TimeReportDay {
-    let included = events
+    let visible = events
         .iter()
-        .filter(|event| !filters.excludes(event))
+        .filter(|event| !is_deleted_manual(event))
         .collect::<Vec<_>>();
-    let excluded_events = events.len() - included.len();
+    let (manual_events, included): (Vec<&StoredLogEvent>, Vec<&StoredLogEvent>) = visible
+        .iter()
+        .copied()
+        .filter(|event| !filters.excludes(event))
+        .partition(|event| is_manual(event));
+    let excluded_events = visible.len() - included.len() - manual_events.len();
+    let manual_rows = manual_events
+        .iter()
+        .map(|event| manual_row(date, event))
+        .collect::<Vec<_>>();
     let filtered = excluded_events > 0;
 
     let mut groups: BTreeMap<String, Vec<&StoredLogEvent>> = BTreeMap::new();
@@ -341,7 +415,7 @@ pub fn build_day(
         .map(|event| event.id.as_str())
         .collect::<BTreeSet<_>>();
 
-    let rows = groups
+    let mut rows: Vec<TimeReportRow> = groups
         .into_iter()
         .map(|(key, mut events)| {
             events.sort_by_key(|event| event.timestamp);
@@ -394,9 +468,11 @@ pub fn build_day(
                 flags,
                 override_minutes: None,
                 override_description: None,
+                manual: false,
             }
         })
         .collect();
+    rows.extend(manual_rows);
     TimeReportDay {
         date,
         rows,
@@ -481,6 +557,7 @@ impl Store {
                             flags: vec!["orphaned"],
                             override_minutes: minutes,
                             override_description: description,
+                            manual: false,
                         });
                     }
                 }
@@ -562,6 +639,7 @@ pub fn to_csv(report: &TimeReport) -> String {
         {
             let (minutes, source) = match (row.override_minutes, row.observed_minutes) {
                 (Some(minutes), _) => (Some(minutes), "owner"),
+                (None, Some(minutes)) if row.manual => (Some(minutes), "manual"),
                 (None, Some(minutes)) => (Some(minutes), "estimate"),
                 (None, None) => (None, "none"),
             };
@@ -851,5 +929,62 @@ mod tests {
             csv.contains("2026-11-04,app,,0.75,owner,\"Done, \"\"quoted\"\". =cmd.\""),
             "{csv}"
         );
+    }
+
+    #[test]
+    fn manual_entries_count_fixed_minutes_outside_agent_spans() {
+        let events = vec![
+            event(
+                "a1",
+                "2026-11-04T08:00:00Z",
+                "codex/a",
+                "Started",
+                json!({"session_id": "s1", "product": "Sweet CRM"}),
+            ),
+            event(
+                "a2",
+                "2026-11-04T08:20:00Z",
+                "codex/a",
+                "Fixed it",
+                json!({"session_id": "s1", "product": "Sweet CRM"}),
+            ),
+            event(
+                "m1",
+                "2026-11-04T11:00:00Z",
+                "owner/manual",
+                "customer call",
+                json!({"product": "Sweet CRM", "feature": "Onboarding", "space_path": ["Sweet CRM", "Onboarding"], "manual_minutes": 45, "event_type": "manual"}),
+            ),
+            event(
+                "m2",
+                "2026-11-04T11:00:00Z",
+                "owner/manual",
+                "undone",
+                json!({"product": "Sweet CRM", "manual_minutes": 99, "manual_entry_deleted": true}),
+            ),
+        ];
+        let day = build_day(date(), &events, None, &PeriodFilters::default(), false);
+        assert_eq!(day.observed_minutes, 20, "manual time is not agent time");
+        assert_eq!(day.rows.len(), 2);
+        let manual = day.rows.iter().find(|row| row.manual).unwrap();
+        assert_eq!(manual.observed_minutes, Some(45));
+        assert_eq!(manual.work_item.as_deref(), Some("Onboarding"));
+        assert_eq!(manual.flags, vec!["manual"]);
+        let agent = day.rows.iter().find(|row| !row.manual).unwrap();
+        assert_eq!(agent.observed_minutes, Some(20));
+        let report = TimeReport {
+            from: date(),
+            to: date(),
+            timezone: "UTC".to_owned(),
+            filters: PeriodFilters::default(),
+            idle_gap_minutes: IDLE_GAP_MINUTES,
+            days: vec![day],
+        };
+        let csv = to_csv(&report);
+        assert!(
+            csv.contains("Sweet CRM,Onboarding,0.75,manual,customer call"),
+            "{csv}"
+        );
+        assert!(csv.contains(",estimate,"), "{csv}");
     }
 }

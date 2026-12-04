@@ -39,6 +39,49 @@
         Log Inbox could not be reached.
         <button id="tr-retry" type="button">Try again</button>
       </div>
+      <section id="qa-card" class="card" aria-labelledby="qa-title" hidden>
+        <h2 id="qa-title">Quick add</h2>
+        <p class="subtle qa-help">
+          Missing something? Type <code>[</code> to pick a product, then a
+          duration, like <code>45m</code>. A day word is optional. It is stored
+          as an event and counted in the report.
+        </p>
+        <div class="qa">
+          <div class="qa-combo">
+            <input
+              id="qa-input"
+              type="text"
+              role="combobox"
+              aria-expanded="false"
+              aria-controls="qa-options"
+              aria-autocomplete="list"
+              aria-haspopup="listbox"
+              aria-describedby="qa-preview"
+              aria-label="Manual entry"
+              autocomplete="off"
+              spellcheck="false"
+              placeholder="[Sweet CRM › Onboarding] customer call 45m yesterday"
+            />
+            <ul
+              id="qa-options"
+              class="qa-options"
+              role="listbox"
+              aria-label="Suggestions"
+              hidden
+            ></ul>
+          </div>
+          <button id="qa-add" class="primary" type="button">Add</button>
+        </div>
+        <div id="qa-preview" class="qa-preview" aria-live="polite"></div>
+        <p id="qa-error" class="qa-error" role="alert" hidden></p>
+        <p id="qa-live" class="subtle qa-live" role="status"></p>
+        <p id="qa-locked" class="subtle" hidden>
+          Editing is locked. <a href="/">Unlock changes on Daily</a> to add
+          time.
+        </p>
+        <h3 class="qa-added-title">Added by you</h3>
+        <div id="qa-added"></div>
+      </section>
       <form id="tr-controls" class="card tr-controls" novalidate>
         <div class="tr-presets" role="group" aria-label="Period">
           <button type="button" data-preset="this-week" aria-pressed="false">
