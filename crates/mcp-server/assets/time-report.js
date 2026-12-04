@@ -100,6 +100,7 @@ const dayLabel = (date) =>
   });
 
 function rowSource(row) {
+  if (row.manual) return ["owner", "added by you"];
   if (row.flags.includes("orphaned")) return ["owner", "your entry"];
   if (state.aiWritten.has(rowId(row)) && row.override_minutes == null)
     return ["ai", "AI-written text"];
@@ -268,7 +269,7 @@ function renderRow(row) {
   head.append(el("strong", "", row.project));
   if (row.work_item) head.append(el("span", "tr-tag", `#${row.work_item}`));
   head.append(el("span", "tr-source", sourceLabel));
-  if (row.event_ids.length) {
+  if (row.event_ids.length && !row.manual) {
     const evidence = el(
       "a",
       "tr-evidence",
@@ -314,6 +315,7 @@ function renderRow(row) {
   const rewriteButton = button("Rewrite with AI", "quiet");
   rewriteButton.disabled =
     !state.csrf ||
+    row.manual ||
     !row.event_ids.length ||
     row.flags.includes("lifecycle_only");
   rewriteButton.setAttribute(
@@ -331,6 +333,20 @@ function renderRow(row) {
     void rewrite(row.date, [row.key], rewriteButton, status, own);
   });
   actions.append(rewriteButton);
+  if (row.manual) {
+    const undo = button("Undo", "link-button");
+    undo.disabled = !state.csrf;
+    undo.setAttribute("aria-label", `Undo the entry added by you: ${name}`);
+    undo.addEventListener("click", async () => {
+      try {
+        await removeManual(row.event_ids[0]);
+        await load();
+      } catch (error) {
+        flash(status, `Not removed: ${error.message}`, true);
+      }
+    });
+    actions.append(undo);
+  }
   if (row.override_minutes != null && row.observed_minutes != null) {
     const resetHours = button("Use estimated hours", "link-button");
     resetHours.disabled = !state.csrf;
@@ -511,6 +527,7 @@ async function load(event) {
 }
 
 function signedOut() {
+  $("qa-card").hidden = true;
   $("tr-signin").hidden = false;
   $("tr-controls").hidden = true;
   $("tr-summary").hidden = true;
@@ -546,6 +563,584 @@ async function copyTable() {
 
 function downloadCsv() {
   window.location.assign(`/api/v2/time-report?${state.loadedQuery}&format=csv`);
+}
+
+// ---- Quick add: a line such as "[Sweet CRM › Onboarding] customer call 45m" ----
+
+const qa = {
+  nodes: [],
+  opts: [],
+  active: -1,
+  dismissed: false,
+  ctx: null,
+  added: [],
+  busy: false,
+};
+const WEEKDAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+const MONTHS = [
+  "Jan",
+  "Feb",
+  "Mar",
+  "Apr",
+  "May",
+  "Jun",
+  "Jul",
+  "Aug",
+  "Sep",
+  "Oct",
+  "Nov",
+  "Dec",
+];
+const DURATION_RE =
+  /(?<![\w.,])(?:(\d+(?:[.,]\d+)?)\s*(?:timmar|tim|hours?|hrs?|h)(?![a-z])(?:(\d{1,2})(?!\d)|\s(\d{1,2})\s?m(?:in)?(?![a-z]))?|(\d+)\s*(?:minutes?|mins?|m)(?![a-z]))/gi;
+const DAY_RE =
+  /(?<![\w])(yesterday|today|mon(?:day)?|tue(?:s|sday)?|wed(?:nesday)?|thu(?:r|rs|rsday)?|fri(?:day)?|sat(?:urday)?|sun(?:day)?)(?![\w])/i;
+const low = (text) => text.toLowerCase();
+const midday = (date = new Date()) =>
+  new Date(date.getFullYear(), date.getMonth(), date.getDate(), 12);
+const fmtDay = (date) =>
+  `${WEEKDAYS[date.getDay()]} ${date.getDate()} ${MONTHS[date.getMonth()]}`;
+const fmtHours = (minutes) => `${Math.round((minutes / 60) * 100) / 100} h`;
+
+function parseDurations(text) {
+  return [...text.matchAll(DURATION_RE)].map((match) => {
+    const minutes =
+      match[4] != null
+        ? Number(match[4])
+        : parseFloat(match[1].replace(",", ".")) * 60 +
+          Number(match[2] || match[3] || 0);
+    return { text: match[0], minutes: Math.round(minutes), index: match.index };
+  });
+}
+
+function parseDay(text) {
+  const today = midday();
+  const match = text.match(DAY_RE);
+  if (!match) return { date: today, word: "", relative: "today" };
+  const word = low(match[1]);
+  const date = new Date(today);
+  if (word === "yesterday") {
+    date.setDate(date.getDate() - 1);
+    return { date, word: match[0], relative: "yesterday" };
+  }
+  if (word === "today") return { date, word: match[0], relative: "today" };
+  const target = WEEKDAYS.findIndex((day) => low(day) === word.slice(0, 3));
+  date.setDate(date.getDate() - ((today.getDay() - target + 7) % 7 || 7));
+  return { date, word: match[0], relative: "" };
+}
+
+// Space as a tree: products (any depth under groups), then any depth of pages.
+const products = () => qa.nodes.filter((node) => node.kind === "product");
+const children = (node) =>
+  qa.nodes.filter(
+    (item) => item.parent_id === node.id && item.kind !== "group",
+  );
+const hasName = (node, text) =>
+  low(node.name) === low(text.trim()) ||
+  (node.aliases || []).some((alias) => low(alias) === low(text.trim()));
+const origin = (node) => (node.origin === "agent" ? 1 : 0);
+const byRecent = (a, b) =>
+  (b.last_activity || "").localeCompare(a.last_activity || "") ||
+  origin(a) - origin(b) ||
+  a.name.localeCompare(b.name);
+
+function ago(node) {
+  if (!node.last_activity) return "";
+  const [y, m, d] = node.last_activity.split("-").map(Number);
+  const days = Math.round((midday() - new Date(y, m - 1, d, 12)) / 86400000);
+  if (days <= 0) return "active today";
+  return `${days}d ago`;
+}
+
+// Walk the typed names down the tree: [{name, node|null}], stopping being known
+// at the first name that is not there.
+function resolveChain(names) {
+  const chain = [];
+  let parent = null;
+  let known = true;
+  names.forEach((name, depth) => {
+    const pool = depth === 0 ? products() : parent ? children(parent) : [];
+    const node = known ? pool.find((item) => hasName(item, name)) : null;
+    if (!node) known = false;
+    chain.push({ name: node ? node.name : name, node: node || null });
+    parent = node || null;
+  });
+  return chain;
+}
+
+function parseLine(value) {
+  const tag = value.match(/\[([^\]]*)\]/);
+  const open = !tag && value.includes("[");
+  let rest = value;
+  let path = [];
+  if (tag) {
+    rest = value.replace(tag[0], " ");
+    const names = tag[1]
+      .split(/\s*[›/]\s*/)
+      .map((part) => part.trim())
+      .filter(Boolean);
+    path = resolveChain(names);
+  } else if (open) rest = value.slice(0, value.indexOf("["));
+  const durations = parseDurations(rest);
+  const day = parseDay(rest);
+  let description = rest;
+  if (durations.length === 1)
+    description = description.replace(durations[0].text, " ");
+  if (day.word) description = description.replace(day.word, " ");
+  return {
+    path,
+    open,
+    durations,
+    day,
+    description: description.replace(/\s+/g, " ").trim(),
+  };
+}
+
+function renderPreview() {
+  const input = $("qa-input");
+  const preview = $("qa-preview");
+  if (!input.value.trim()) {
+    preview.replaceChildren(
+      el("span", "subtle", "Your entry will be previewed here."),
+    );
+    return { ok: false };
+  }
+  const parsed = parseLine(input.value);
+  const parts = [];
+  const warn = (text) => el("span", "qa-warn", text);
+  let ok = false;
+  if (parsed.open) parts.push(warn("Close the product tag with ]"));
+  else if (parsed.durations.length > 1) {
+    parts.push(warn(`${parsed.durations.length} durations found, pick one `));
+    const chips = el("span", "qa-chips");
+    parsed.durations.forEach((found, index) => {
+      const chip = button(
+        `${found.text} = ${fmtHours(found.minutes)}`,
+        "qa-chip",
+      );
+      chip.dataset.pick = String(index);
+      chips.append(chip);
+    });
+    parts.push(chips);
+  } else if (!parsed.durations.length)
+    parts.push(warn("Add a duration like 45m"));
+  else if (
+    parsed.durations[0].minutes <= 0 ||
+    parsed.durations[0].minutes > 1440
+  )
+    parts.push(warn("A duration must be between 1 minute and 24 hours"));
+  else {
+    parts.push(el("b", "", `= ${fmtHours(parsed.durations[0].minutes)}`));
+    ok = true;
+  }
+  const where = parsed.path.length
+    ? parsed.path
+        .map((step) => step.name + (step.node ? "" : " (new)"))
+        .join(" › ")
+    : "no product";
+  const tail = ` · ${where} · ${fmtDay(parsed.day.date)}${parsed.day.relative ? ` (${parsed.day.relative})` : ""} · `;
+  const line = el("span");
+  line.append(tail);
+  parts.push(line);
+  parts.push(
+    parsed.description
+      ? document.createTextNode(parsed.description)
+      : el("span", "subtle", "no description"),
+  );
+  preview.replaceChildren(...parts);
+  return { ok, parsed };
+}
+
+// Where the caret is: inside [..] (product or deeper page), or right after digits.
+function caretContext() {
+  const input = $("qa-input");
+  const caret = input.selectionStart ?? input.value.length;
+  const before = input.value.slice(0, caret);
+  const start = before.lastIndexOf("[");
+  if (start > -1 && before.indexOf("]", start) < 0) {
+    const parts = before
+      .slice(start + 1)
+      .split(/\s*[›/]\s*/)
+      .map((part) => part.trim());
+    const query = parts.pop();
+    return {
+      kind: parts.length ? "page" : "product",
+      start,
+      caret,
+      parts,
+      query,
+    };
+  }
+  const digits = before.match(/(?<![\w.,])(\d+)$/);
+  return digits ? { kind: "duration", caret, digits: digits[1] } : null;
+}
+
+function buildOptions() {
+  const ctx = caretContext();
+  qa.ctx = ctx;
+  qa.opts = [];
+  if (!ctx) return;
+  if (ctx.kind === "product") {
+    const needle = low(ctx.query);
+    products()
+      .sort(byRecent)
+      .forEach((node) => {
+        const byName = low(node.name).includes(needle);
+        const alias = (node.aliases || []).find((a) => low(a).includes(needle));
+        if (byName || alias)
+          qa.opts.push({
+            label: node.name,
+            note: ago(node),
+            sub: !byName && alias ? `also called ${alias}` : "",
+            names: [node.name],
+            node,
+          });
+      });
+    if (ctx.query && !products().some((node) => hasName(node, ctx.query)))
+      qa.opts.push({
+        label: `Create product “${ctx.query}”`,
+        names: [ctx.query],
+        create: true,
+      });
+  } else if (ctx.kind === "page") {
+    const chain = resolveChain(ctx.parts);
+    const parent = chain.at(-1);
+    const names = chain.map((step) => step.name);
+    ctx.parentName = parent.name;
+    ctx.known = Boolean(parent.node);
+    const needle = low(ctx.query);
+    if (parent.node)
+      children(parent.node)
+        .filter(
+          (node) =>
+            low(node.name).includes(needle) ||
+            (node.aliases || []).some((a) => low(a).includes(needle)),
+        )
+        .sort(byRecent)
+        .forEach((node) =>
+          qa.opts.push({
+            label: node.name,
+            note: ago(node),
+            names: [...names, node.name],
+            node,
+          }),
+        );
+    const exact =
+      parent.node && children(parent.node).some((n) => hasName(n, ctx.query));
+    if (!exact)
+      qa.opts.push({
+        label: ctx.query
+          ? `Create “${ctx.query}” under ${parent.name}`
+          : `Create a new feature under ${parent.name}`,
+        note: ctx.query ? "" : "type a name",
+        names: ctx.query ? [...names, ctx.query] : null,
+        create: true,
+      });
+  } else {
+    qa.opts = [
+      { label: `${ctx.digits}m`, note: "minutes", text: `${ctx.digits}m ` },
+      {
+        label: `${ctx.digits} min`,
+        note: "minutes",
+        text: `${ctx.digits} min `,
+      },
+    ];
+  }
+  qa.active = ctx.kind === "duration" ? -1 : qa.opts.length ? 0 : -1;
+}
+
+function paintOptions() {
+  const input = $("qa-input");
+  const list = $("qa-options");
+  const open =
+    !qa.dismissed && qa.opts.length > 0 && document.activeElement === input;
+  input.setAttribute("aria-expanded", String(open));
+  list.hidden = !open;
+  if (!open) {
+    input.removeAttribute("aria-activedescendant");
+    return;
+  }
+  input.setAttribute(
+    "aria-activedescendant",
+    qa.active >= 0 ? `qa-o${qa.active}` : "",
+  );
+  const { ctx } = qa;
+  const head = el(
+    "li",
+    "qa-head",
+    ctx.kind === "product"
+      ? "Products, recent first"
+      : ctx.kind === "page"
+        ? `Inside ${ctx.parentName}`
+        : "Duration",
+  );
+  head.setAttribute("role", "presentation");
+  const items = qa.opts.map((opt, index) => {
+    const item = el("li");
+    item.id = `qa-o${index}`;
+    item.setAttribute("role", "option");
+    item.setAttribute("aria-selected", String(index === qa.active));
+    item.dataset.i = String(index);
+    item.append(
+      el("span", opt.create ? "qa-create" : "", opt.label),
+      el(
+        "span",
+        `qa-note${opt.sub ? " faint" : ""}`,
+        opt.sub || opt.note || "",
+      ),
+    );
+    return item;
+  });
+  list.replaceChildren(head, ...items);
+  $(`qa-o${qa.active}`)?.scrollIntoView?.({ block: "nearest" });
+}
+
+function updateQuickAdd() {
+  buildOptions();
+  paintOptions();
+  return renderPreview();
+}
+
+function acceptOption(index) {
+  const opt = qa.opts[index];
+  const input = $("qa-input");
+  const { ctx } = qa;
+  if (!opt || !ctx || (!opt.text && !opt.names)) return;
+  const value = input.value;
+  let before;
+  let insert;
+  let after = value.slice(ctx.caret);
+  if (ctx.kind === "duration") {
+    before = value.slice(0, ctx.caret - ctx.digits.length);
+    insert = opt.text;
+  } else {
+    before = value.slice(0, ctx.start + 1);
+    const deeper = opt.node ? children(opt.node).length > 0 : false;
+    const isProduct = ctx.kind === "product";
+    insert = opt.names.join(" › ");
+    if (isProduct || deeper) insert += " › ";
+    else {
+      insert += "] ";
+      after = after.replace(/^\]\s?/, "");
+    }
+  }
+  input.value = before + insert + after;
+  const caret = (before + insert).length;
+  input.setSelectionRange(caret, caret);
+  qa.dismissed = false;
+  updateQuickAdd();
+  input.focus();
+}
+
+function setLive(text, isError = false) {
+  $("qa-live").textContent = isError ? "" : text;
+  const error = $("qa-error");
+  error.textContent = isError ? text : "";
+  error.hidden = !isError;
+}
+
+function renderAdded() {
+  const target = $("qa-added");
+  if (!qa.added.length) {
+    target.replaceChildren(
+      el("p", "qa-empty", "Nothing added yet. Entries you add show up here."),
+    );
+    return;
+  }
+  target.replaceChildren(
+    ...qa.added.map((entry) => {
+      const item = el("div", "qa-added-row");
+      const what = el("span", "what", entry.description || "(no description)");
+      const sub = el("span", "sub");
+      sub.append(
+        `${entry.path.length ? entry.path.join(" › ") : "No product"} · ${entry.dayLabel} · `,
+        el("span", "tr-source", "added by you"),
+      );
+      what.append(sub);
+      const undo = button("Undo", "quiet");
+      undo.dataset.undo = entry.id;
+      undo.setAttribute(
+        "aria-label",
+        `Undo ${fmtHours(entry.minutes)} ${entry.description || "entry"}`,
+      );
+      item.append(el("span", "h", fmtHours(entry.minutes)), what, undo);
+      return item;
+    }),
+  );
+}
+
+async function removeManual(eventId) {
+  try {
+    await api(`/api/v2/manual-entries/${encodeURIComponent(eventId)}`, {
+      method: "DELETE",
+    });
+  } catch (error) {
+    if (error.status !== 404) throw error;
+  }
+  qa.added = qa.added.filter((entry) => entry.id !== eventId);
+  renderAdded();
+}
+
+function inLoadedPeriod(date) {
+  if (!state.loadedQuery) return false;
+  const query = new URLSearchParams(state.loadedQuery);
+  return date >= query.get("from") && date <= query.get("to");
+}
+
+async function addEntry() {
+  if (qa.busy || !state.csrf) return;
+  const input = $("qa-input");
+  const result = updateQuickAdd();
+  if (!result.ok) {
+    const parsed = result.parsed;
+    setLive(
+      parsed?.open
+        ? "Close the product tag with ] first."
+        : parsed?.durations.length > 1
+          ? "Pick one duration first."
+          : "Add a duration like 45m first.",
+      true,
+    );
+    return;
+  }
+  qa.busy = true;
+  $("qa-add").disabled = true;
+  try {
+    const saved = await api("/api/v2/manual-entries", {
+      method: "POST",
+      body: JSON.stringify({ line: input.value }),
+    });
+    const entry = saved.entry;
+    qa.added.unshift({
+      id: saved.event_id,
+      minutes: entry.minutes,
+      path: entry.path,
+      description: entry.description,
+      dayLabel: fmtDay(new Date(`${entry.date}T12:00:00`)),
+    });
+    input.value = "";
+    qa.dismissed = false;
+    updateQuickAdd();
+    renderAdded();
+    setLive("Added to the report.");
+    void loadSpaceNames();
+    if (inLoadedPeriod(entry.date)) await load();
+    else
+      $("tr-status").textContent =
+        `Added to ${entry.date}, which is outside the period shown.`;
+  } catch (error) {
+    if (error.status === 401) return signedOut();
+    setLive(
+      error.status === 0
+        ? "Log Inbox could not be reached. Your line is still here; try again."
+        : `Not added: ${error.message}`,
+      true,
+    );
+  } finally {
+    qa.busy = false;
+    $("qa-add").disabled = !state.csrf;
+  }
+}
+
+async function loadSpaceNames() {
+  try {
+    qa.nodes = (await api("/api/v2/space")).nodes || [];
+  } catch {
+    // Suggestions are a convenience; typing a full line still works.
+    qa.nodes = [];
+  }
+}
+
+function initQuickAdd() {
+  const input = $("qa-input");
+  const list = $("qa-options");
+  const locked = !state.csrf;
+  input.disabled = locked;
+  $("qa-add").disabled = locked;
+  $("qa-locked").hidden = !locked;
+  $("qa-card").hidden = false;
+  renderAdded();
+  renderPreview();
+  void loadSpaceNames();
+  const refresh = () => {
+    qa.dismissed = false;
+    updateQuickAdd();
+  };
+  input.addEventListener("input", () => {
+    setLive("");
+    refresh();
+  });
+  input.addEventListener("focus", refresh);
+  input.addEventListener("click", refresh);
+  input.addEventListener("blur", () => setTimeout(paintOptions, 0));
+  input.addEventListener("keydown", (event) => {
+    const open = input.getAttribute("aria-expanded") === "true";
+    if (open && (event.key === "ArrowDown" || event.key === "ArrowUp")) {
+      event.preventDefault();
+      const step = event.key === "ArrowDown" ? 1 : -1;
+      qa.active = (qa.active + step + qa.opts.length) % qa.opts.length;
+      paintOptions();
+    } else if (event.key === "Escape" && open) {
+      event.preventDefault();
+      qa.dismissed = true;
+      paintOptions();
+    } else if (event.key === "Enter") {
+      event.preventDefault();
+      const picked = qa.opts[qa.active];
+      if (open && picked && (picked.names || picked.text))
+        acceptOption(qa.active);
+      else void addEntry();
+    } else if (event.key === "Tab" && open && !event.shiftKey) {
+      const index = qa.active >= 0 ? qa.active : 0;
+      const picked = qa.opts[index];
+      if (picked && (picked.names || picked.text)) {
+        event.preventDefault();
+        acceptOption(index);
+      }
+    } else if (event.key === "ArrowDown" && !open) refresh();
+    else if (["]", "[", "›", "/"].includes(event.key)) setTimeout(refresh, 0);
+  });
+  input.addEventListener("keyup", (event) => {
+    if (event.key === "ArrowLeft" || event.key === "ArrowRight") refresh();
+  });
+  list.addEventListener("mousedown", (event) => event.preventDefault());
+  list.addEventListener("click", (event) => {
+    const item = event.target.closest("[role=option]");
+    if (item) acceptOption(Number(item.dataset.i));
+  });
+  $("qa-add").addEventListener("click", () => void addEntry());
+  $("qa-preview").addEventListener("click", (event) => {
+    const chip = event.target.closest("[data-pick]");
+    if (!chip) return;
+    const found = parseDurations(input.value);
+    const keep = found[Number(chip.dataset.pick)];
+    let text = input.value;
+    found
+      .map((item, index) => [item, index])
+      .filter(([, index]) => index !== Number(chip.dataset.pick))
+      .sort((a, b) => b[0].index - a[0].index)
+      .forEach(([item]) => {
+        text =
+          text.slice(0, item.index) + text.slice(item.index + item.text.length);
+      });
+    input.value = text.replace(/\s+/g, " ").trim();
+    updateQuickAdd();
+    setLive(`Kept ${keep.text}.`);
+  });
+  $("qa-added").addEventListener("click", async (event) => {
+    const undo = event.target.closest("[data-undo]");
+    if (!undo) return;
+    undo.disabled = true;
+    try {
+      await removeManual(undo.dataset.undo);
+      setLive("Entry removed.");
+      await load();
+      input.focus();
+    } catch (error) {
+      undo.disabled = false;
+      setLive(`Not removed: ${error.message}`, true);
+    }
+  });
 }
 
 async function boot() {
@@ -589,6 +1184,7 @@ async function boot() {
     return;
   }
   $("tr-controls").hidden = false;
+  initQuickAdd();
   await load();
 }
 

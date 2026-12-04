@@ -488,6 +488,14 @@ fn build_router(state: AppState) -> Router {
         )
         .route("/api/v2/time-report", get(refocus_time_report))
         .route(
+            "/api/v2/manual-entries",
+            axum::routing::post(refocus_add_quick_add),
+        )
+        .route(
+            "/api/v2/manual-entries/{event_id}",
+            axum::routing::delete(refocus_delete_quick_add),
+        )
+        .route(
             "/api/v2/time-report/rewrite",
             axum::routing::post(refocus_rewrite_time_report),
         )
@@ -978,6 +986,7 @@ async fn refocus_rewrite_time_report(
         .flat_map(|day| day.rows)
         .filter(|row| {
             !row.flags.contains(&"lifecycle_only")
+                && !row.manual
                 && !row.event_ids.is_empty()
                 && (input.keys.is_empty() || input.keys.contains(&row.key))
         })
@@ -1077,6 +1086,76 @@ async fn refocus_save_time_report_override(
         )
         .map_err(|error| ApiError::bad_request(error.to_string()))?;
     Ok(Json(json!({"saved": true})))
+}
+
+#[derive(Debug, Deserialize)]
+struct ManualEntryRequest {
+    /// A quick-add line such as `[Product › Feature] customer call 45m yesterday`.
+    line: Option<String>,
+    date: Option<NaiveDate>,
+    minutes: Option<i64>,
+    path: Option<Vec<String>>,
+    description: Option<String>,
+}
+
+/// Add time by hand. Stored as a normal `owner/manual` event.
+async fn refocus_add_quick_add(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(input): Json<ManualEntryRequest>,
+) -> Result<Json<Value>, ApiError> {
+    authorize_refocus(&state, &headers, "review:write", true)?;
+    let profile = active_refocus_workspace(&state)?;
+    let timezone: chrono_tz::Tz = profile
+        .timezone
+        .parse()
+        .map_err(|_| ApiError::internal("workspace timezone is invalid"))?;
+    let today = Utc::now().with_timezone(&timezone).date_naive();
+    let parsed = if let Some(line) = &input.line {
+        log_inbox_core::manual_entry::parse_line(line, today, input.date)
+    } else {
+        match (input.date, input.minutes) {
+            (Some(date), Some(minutes)) => log_inbox_core::manual_entry::parse_structured(
+                date,
+                minutes,
+                input.path.as_deref().unwrap_or_default(),
+                input.description.as_deref().unwrap_or_default(),
+                today,
+            ),
+            _ => Err(anyhow::anyhow!(
+                "Send a line, or a date, minutes, path and description"
+            )),
+        }
+    }
+    .map_err(|error| ApiError::bad_request(error.to_string()))?;
+    let store = state.store.clone();
+    let workspace = profile.id.clone();
+    let zone = profile.timezone.clone();
+    let entry = parsed.clone();
+    let event =
+        tokio::task::spawn_blocking(move || store.add_manual_entry(&workspace, &zone, &entry))
+            .await
+            .map_err(|error| ApiError::internal(error.to_string()))?
+            .map_err(|error| ApiError::internal(error.to_string()))?;
+    Ok(Json(json!({"event_id": event.id, "entry": parsed})))
+}
+
+/// Undo a manual entry. Other events cannot be removed here.
+async fn refocus_delete_quick_add(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxumPath(event_id): AxumPath<String>,
+) -> Result<Json<Value>, ApiError> {
+    authorize_refocus(&state, &headers, "review:write", true)?;
+    let store = state.store.clone();
+    let removed = tokio::task::spawn_blocking(move || store.delete_manual_entry(&event_id))
+        .await
+        .map_err(|error| ApiError::internal(error.to_string()))?
+        .map_err(|error| ApiError::bad_request(error.to_string()))?;
+    if !removed {
+        return Err(ApiError::not_found("That entry no longer exists"));
+    }
+    Ok(Json(json!({"deleted": true})))
 }
 
 // ---- Space: the product/feature tree grown from what agents report ----
@@ -10217,6 +10296,150 @@ mod knowledge_destination_tests {
         )
         .await;
         assert_eq!(unsafe_override.status(), StatusCode::FORBIDDEN);
+
+        // Quick add: needs CSRF, rejects unclear lines, counts in the report, undoes.
+        let line =
+            json!({"line": "[Sweet Quick › Onboarding › Calls] customer call 1h30 yesterday"});
+        let no_csrf = json_response(
+            app.clone(),
+            "POST",
+            "/api/v2/manual-entries",
+            line.clone(),
+            Some(&cookie),
+            None,
+        )
+        .await;
+        assert_eq!(no_csrf.status(), StatusCode::FORBIDDEN);
+        let unclear = json_response(
+            app.clone(),
+            "POST",
+            "/api/v2/manual-entries",
+            json!({"line": "sprint 5"}),
+            Some(&cookie),
+            Some(&credentials.csrf_token),
+        )
+        .await;
+        assert_eq!(unclear.status(), StatusCode::BAD_REQUEST);
+        let two = json_response(
+            app.clone(),
+            "POST",
+            "/api/v2/manual-entries",
+            json!({"line": "call 45m then 1h"}),
+            Some(&cookie),
+            Some(&credentials.csrf_token),
+        )
+        .await;
+        assert_eq!(two.status(), StatusCode::BAD_REQUEST);
+        let added = json_response(
+            app.clone(),
+            "POST",
+            "/api/v2/manual-entries",
+            line,
+            Some(&cookie),
+            Some(&credentials.csrf_token),
+        )
+        .await;
+        assert_eq!(added.status(), StatusCode::OK);
+        let added = response_json(added).await;
+        let event_id = added["event_id"].as_str().unwrap().to_owned();
+        assert_eq!(added["entry"]["minutes"], 90);
+        let entry_date = added["entry"]["date"].as_str().unwrap().to_owned();
+        let stored = state
+            .store
+            .get_events_by_ids(std::slice::from_ref(&event_id))
+            .unwrap();
+        assert_eq!(stored[0].source, "owner/manual");
+        assert_eq!(stored[0].metadata["product"], "Sweet Quick");
+        assert_eq!(stored[0].metadata["feature"], "Calls");
+        assert_eq!(stored[0].metadata["manual_minutes"], 90);
+        let day_path = format!("/api/v2/time-report?from={entry_date}&to={entry_date}");
+        let day = json_response(
+            app.clone(),
+            "GET",
+            &day_path,
+            json!({}),
+            Some(&cookie),
+            None,
+        )
+        .await;
+        let day = response_json(day).await;
+        let rows = day["days"][0]["rows"].as_array().unwrap();
+        let manual = rows.iter().find(|row| row["manual"] == true).unwrap();
+        assert_eq!(manual["observed_minutes"], 90);
+        assert_eq!(manual["project"], "Sweet Quick");
+        let csv_path = format!("{day_path}&format=csv");
+        let csv = json_response(
+            app.clone(),
+            "GET",
+            &csv_path,
+            json!({}),
+            Some(&cookie),
+            None,
+        )
+        .await;
+        let csv = String::from_utf8(
+            axum::body::to_bytes(csv.into_body(), usize::MAX)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(
+            csv.contains("Sweet Quick") && csv.contains(",1.50,manual,"),
+            "{csv}"
+        );
+        let undo_path = format!("/api/v2/manual-entries/{event_id}");
+        let denied = json_response(
+            app.clone(),
+            "DELETE",
+            &undo_path,
+            json!({}),
+            Some(&cookie),
+            None,
+        )
+        .await;
+        assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+        let undone = json_response(
+            app.clone(),
+            "DELETE",
+            &undo_path,
+            json!({}),
+            Some(&cookie),
+            Some(&credentials.csrf_token),
+        )
+        .await;
+        assert_eq!(undone.status(), StatusCode::OK);
+        let again = json_response(
+            app.clone(),
+            "DELETE",
+            &undo_path,
+            json!({}),
+            Some(&cookie),
+            Some(&credentials.csrf_token),
+        )
+        .await;
+        assert_eq!(again.status(), StatusCode::NOT_FOUND);
+        let day = json_response(
+            app.clone(),
+            "GET",
+            &day_path,
+            json!({}),
+            Some(&cookie),
+            None,
+        )
+        .await;
+        let day = response_json(day).await;
+        assert!(!day.to_string().contains("manual\":true"));
+        let agent_event = json_response(
+            app.clone(),
+            "DELETE",
+            &format!("/api/v2/manual-entries/{}", first.id),
+            json!({}),
+            Some(&cookie),
+            Some(&credentials.csrf_token),
+        )
+        .await;
+        assert_eq!(agent_event.status(), StatusCode::BAD_REQUEST);
         let agents = connections["agents"].as_array().unwrap();
         assert_eq!(
             agents

@@ -10,6 +10,7 @@ mod generation_store;
 pub mod history;
 pub mod knowledge_capture;
 pub mod knowledge_promotion;
+pub mod manual_entry;
 pub mod models;
 pub mod redaction;
 pub mod settings;
