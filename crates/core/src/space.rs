@@ -356,7 +356,9 @@ fn insert_node(
 /// yet. Idempotent. Returns the ids of nodes created by this call.
 pub fn ensure_nodes(store: &Store, workspace: &str, event_meta: &Value) -> Result<Vec<i64>> {
     let mut conn = store.connect()?;
-    let tx = conn.transaction()?;
+    // Take the write lock up front: a read-then-write deferred transaction fails
+    // at once with "database is locked" when another writer committed meanwhile.
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let mut created = Vec::new();
     let snap = load_snapshot(&tx, workspace)?;
 
@@ -929,6 +931,9 @@ pub fn backfill_if_needed(store: &Store, workspace: &str, days: i64) -> Result<u
 }
 
 fn backfill_versioned(store: &Store, workspace: &str, days: i64, version: i64) -> Result<usize> {
+    // One backfill at a time per process; concurrent page loads just wait.
+    static RUNNING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
     let conn = store.connect()?;
     let done: Option<i64> = conn
         .query_row(
