@@ -312,10 +312,27 @@ async function openDaily(page, date = "2026-09-08") {
   await expect(page.locator("#daily-app:visible, #settings-page:visible")).toHaveCount(1);
 }
 
+const settingsLink = page => page.locator("header").getByRole("link", { name: "Settings", exact: true });
+async function openOverview(page) {
+  await settingsLink(page).click();
+  await settingsSection(page, "overview");
+}
+const dailyLink = page => page.locator("header").getByRole("link", { name: "Daily", exact: true });
+const homeLink = page => page.locator("header").getByRole("link", { name: "Log Inbox", exact: true });
+// Reference notes left Settings; Space's rail links to them. The same in-app route opens here.
+const openReference = page => page.evaluate(() => {
+  history.pushState(null, "", "/?view=knowledge");
+  dispatchEvent(new PopStateEvent("popstate"));
+});
+const SECTION_NAMES = { general: "agents", generation: "draft", preparation: "draft", destination: "sync", dashboard: "overview" };
+
 async function settingsSection(page, section) {
-  if (await page.locator("#settings-section-select").isVisible())
-    await page.locator("#settings-section-select").selectOption(section);
-  else await page.locator(`[data-settings-link="${section}"]`).click();
+  section = SECTION_NAMES[section] || section;
+  const link = page.locator(`[data-settings-link="${section}"]`);
+  // Below 960px the sections live in the rail drawer.
+  if (page.viewportSize().width < 960)
+    await page.getByRole("button", { name: "Open navigation" }).click();
+  await link.click();
 }
 
 function emptyDay(date) {
@@ -378,7 +395,7 @@ test("Empty today receives activity automatically and intake stays in Settings",
   await expect(page.locator("#activity-card")).toBeVisible();
   await expect(page.locator("#evidence-count")).toContainText("1 work update");
   await expect(page.locator("#intake-status")).toBeHidden();
-  await page.locator("#settings").click();
+  await settingsLink(page).click();
   await expect(page.locator("#intake-status")).toBeVisible();
   await expect(page.locator("#intake-status")).toContainText("12 activities received today");
 });
@@ -386,7 +403,7 @@ test("Empty today receives activity automatically and intake stays in Settings",
 test("Settings shows source metadata gaps and lets an owner recommend another field", async ({ page }) => {
   const requests = await mockDaily(page);
   await openDaily(page);
-  await page.locator("#settings").click();
+  await settingsLink(page).click();
   await expect(page.locator("#agent-guidance-title")).toBeVisible();
   await expect(page.locator("#agent-guidance-coverage")).toContainText("1 recent events checked");
   await expect(page.locator("#agent-guidance-sources")).toContainText("codex/fedora");
@@ -428,20 +445,20 @@ for (const failure of ["network", "server"]) {
     await mockDaily(page);
     await openDaily(page);
     await expect(page.getByText("Service online")).toHaveCount(0);
-    await expect(page.locator("#connection-warning")).toBeHidden();
-    await expect(page.locator("#settings")).toHaveClass("header-link");
+    await expect(page.locator("#li-notices [data-notice='offline']")).toBeHidden();
+    await expect(settingsLink(page)).toHaveAttribute("href", "/settings");
     const fail = route => failure === "network"
       ? route.abort("failed")
       : route.fulfill({ status: 503, json: { error: "Unavailable" } });
     await page.route("**/api/**", fail);
     await page.locator("#previous-day").click();
-    await expect(page.locator("#connection-warning")).toBeVisible();
-    await page.locator("#retry-connection").click();
-    await expect(page.locator("#connection-warning")).toBeVisible();
-    await expect(page.locator("#retry-connection")).toBeEnabled();
+    await expect(page.locator("#li-notices [data-notice='offline']")).toBeVisible();
+    await page.locator("#li-retry").click();
+    await expect(page.locator("#li-notices [data-notice='offline']")).toBeVisible();
+    await expect(page.locator("#li-retry")).toBeEnabled();
     await page.unroute("**/api/**", fail);
-    await page.locator("#retry-connection").click();
-    await expect(page.locator("#connection-warning")).toBeHidden();
+    await page.locator("#li-retry").click();
+    await expect(page.locator("#li-notices [data-notice='offline']")).toBeHidden();
     await expect(page.locator("#day")).toHaveValue("2026-09-07");
     await page.locator("#retry-day-load").click();
     await expect(page.locator("#day-load-status")).toBeHidden();
@@ -524,9 +541,9 @@ test("Daily navigation works without a day list or its preference", async ({ pag
   await expect(page.locator("#day")).toHaveValue("2026-09-07");
   await page.locator("#next-day").click();
   await expect(page.locator("#day")).toHaveValue("2026-09-08");
-  await page.locator("#settings").click();
+  await settingsLink(page).click();
   await expect(page.locator("#recent-days-setting")).toHaveCount(0);
-  await expect(page.locator("#reference-settings")).toBeVisible();
+  await expect(page.locator("#reference-settings")).toHaveCount(0);
   expect(requests.filter(request => request.path === "/api/v2/settings/dashboard")).toHaveLength(0);
 });
 
@@ -677,7 +694,7 @@ test("Empty draft and interrupted Apply keep recovery visible without empty save
 test("Settings unchanged saves stay disabled except first policy activation", async ({ page }) => {
   await mockDaily(page);
   await openDaily(page);
-  await page.locator("#settings").click();
+  await settingsLink(page).click();
   await settingsSection(page, "preparation");
   await expect(page.locator("#save-automation")).toBeEnabled();
   await page.locator("#save-automation").click();
@@ -694,14 +711,14 @@ test("Brand navigation honors Settings discard and preserves Daily edits", async
   await openDaily(page);
   await page.locator("#edit-draft").click();
   await page.getByLabel("Workstream 1 title").fill("Keep my draft");
-  await page.locator("#settings").click();
+  await settingsLink(page).click();
   await settingsSection(page, "destination");
   await page.getByLabel("Daily folder").fill("Journal");
   page.once("dialog", dialog => dialog.dismiss());
-  await page.locator("#home-link").click();
+  await homeLink(page).click();
   await expect(page.locator("#settings-page")).toBeVisible();
   page.once("dialog", dialog => dialog.accept());
-  await page.locator("#home-link").click();
+  await homeLink(page).click();
   await expect(page.locator("#daily-panel")).toBeVisible();
   await expect(page.getByLabel("Workstream 1 title")).toHaveValue("Keep my draft");
   await expect(page.locator("#day")).toHaveValue("2026-09-08");
@@ -792,10 +809,10 @@ test("Settings Open day leaves the page and navigates back to Daily", async ({ p
   await mockDaily(page);
   await mockFailedAutomationRun(page);
   await openDaily(page);
-  await page.locator("#settings").click();
-  await page.locator("#reference-settings").click();
+  await settingsLink(page).click();
+  await openReference(page);
   await expect(page.locator("#knowledge-panel")).toBeVisible();
-  await page.locator("#settings").click();
+  await settingsLink(page).click();
   await settingsSection(page, "preparation");
   await page.locator("#automation-history > summary").click();
   await page.getByRole("button", { name: "Open day", exact: true }).click();
@@ -812,7 +829,7 @@ test("Settings Retry now does not generate after canceled dirty navigation", asy
   await openDaily(page);
   await page.locator("#edit-draft").click();
   await page.getByLabel("Workstream 1 title").fill("Keep my draft title");
-  await page.locator("#settings").click();
+  await settingsLink(page).click();
   await settingsSection(page, "preparation");
   await page.locator("#automation-history > summary").click();
   page.once("dialog", dialog => dialog.dismiss());
@@ -845,10 +862,10 @@ test("Reference notes has an explicit return to the same Daily draft and preserv
   await openDaily(page);
   await page.locator("#edit-draft").click();
   await page.getByLabel("Workstream 1 title").fill("Keep while browsing references");
-  await page.locator("#settings").click();
-  await page.locator("#reference-settings").click();
+  await settingsLink(page).click();
+  await openReference(page);
   await expect(page.locator("#knowledge-panel")).toBeVisible();
-  await page.locator("#back-to-daily").click();
+  await dailyLink(page).click();
   await expect(page.locator("#daily-panel")).toBeVisible();
   await expect(page.locator("#day")).toHaveValue("2026-09-08");
   await expect(page.getByLabel("Workstream 1 title")).toHaveValue("Keep while browsing references");
@@ -912,40 +929,40 @@ test("A failed day load blocks mutations until retry loads that day", async ({ p
 test("Browser Back closes Settings and returns focus without leaving Daily", async ({ page }) => {
   await mockDaily(page);
   await openDaily(page);
-  await page.locator("#settings").click();
+  await settingsLink(page).click();
   await expect(page.locator("#settings-page")).toBeVisible();
   await page.goBack();
   await expect(page.locator("#settings-page")).not.toBeVisible();
   await expect(page.locator("#daily-panel")).toBeVisible();
   await expect(page.locator("#day")).toHaveValue("2026-09-08");
-  await expect(page.locator("#settings")).toBeFocused();
+  await expect(settingsLink(page)).toBeFocused();
 });
 
 test("Dirty Settings cancel leaving while Escape does not leave a full page", async ({ page }) => {
   const requests = await mockDaily(page);
   await openDaily(page);
-  await page.locator("#settings").click();
+  await settingsLink(page).click();
   await settingsSection(page, "destination");
   await page.locator("#setting-daily-root").fill("Unsaved journal");
   page.once("dialog", dialog => dialog.dismiss());
-  await page.locator("#close-settings").click();
+  await dailyLink(page).click();
   await expect(page.locator("#settings-page")).toBeVisible();
   await expect(page.locator("#setting-daily-root")).toHaveValue("Unsaved journal");
   await page.keyboard.press("Escape");
   await expect(page.locator("#settings-page")).toBeVisible();
   await expect(page.locator("#setting-daily-root")).toHaveValue("Unsaved journal");
   page.once("dialog", dialog => dialog.accept());
-  await page.locator("#close-settings").click();
+  await dailyLink(page).click();
   await expect(page.locator("#settings-page")).not.toBeVisible();
-  await expect(page.locator("#settings")).toBeFocused();
+  await expect(settingsLink(page)).toBeFocused();
   expect(requests.filter(request => request.method === "PUT" && request.path === "/api/v2/settings/workspace")).toEqual([]);
 });
 
 test("Dirty collection cancel Close and Escape without losing folder choices", async ({ page }) => {
   const requests = await mockDaily(page);
   await openDaily(page);
-  await page.locator("#settings").click();
-  await page.locator("#reference-settings").click();
+  await settingsLink(page).click();
+  await openReference(page);
   await page.getByText("Saved links and setup", { exact: true }).click();
   await page.getByRole("button", { name: "New collection", exact: true }).click();
   await page.locator("#collection-folder").fill("Products/Unsaved");
@@ -970,12 +987,12 @@ test("Settings read-only controls become editable after unlocking", async ({ pag
   let locked = true;
   await page.route("**/api/v2/auth/session", route => route.fulfill({ json: { authenticated: true, csrf_token: locked ? null : "csrf_fixture" } }));
   await page.reload();
-  await page.locator("#settings").click();
+  await settingsLink(page).click();
   await expect(page.locator("#settings-readonly")).toBeVisible();
   await settingsSection(page, "destination");
   await expect(page.getByLabel("Daily folder")).toBeDisabled();
   locked = false;
-  await page.getByRole("button", { name: "Unlock changes" }).click();
+  await page.locator("#unlock").click();
   await page.getByLabel("Owner secret").fill("fixture owner secret");
   await page.getByRole("button", { name: "Sign in" }).click();
   await expect(page.locator("#settings-page")).toBeVisible();
@@ -989,17 +1006,17 @@ test("Settings read-only controls become editable after unlocking", async ({ pag
 test("Settings sections preserve independent edits and saves", async ({ page }) => {
   await mockDaily(page);
   await openDaily(page);
-  await page.locator("#settings").click();
+  await settingsLink(page).click();
   await settingsSection(page, "destination");
   await page.getByLabel("Daily folder").fill("Journal");
   await settingsSection(page, "preparation");
   await page.getByLabel("Preparation time").fill("06:45");
   await page.locator("#save-automation").click();
   await expect(page.locator("#automation-status")).toContainText("Saved");
-  await expect(page.locator('[data-settings-link="destination"]')).toContainText("Unsaved");
-  await expect(page.locator('[data-settings-link="preparation"]')).not.toContainText("Unsaved");
+  await expect(page.locator('[data-settings-link="sync"]')).toContainText("Unsaved");
+  await expect(page.locator('[data-settings-link="draft"]')).not.toContainText("Unsaved");
   page.once("dialog", dialog => dialog.dismiss());
-  await page.locator("#close-settings").click();
+  await dailyLink(page).click();
   await expect(page.locator("#settings-page")).toBeVisible();
   await settingsSection(page, "destination");
   await expect(page.getByLabel("Daily folder")).toHaveValue("Journal");
@@ -1007,27 +1024,27 @@ test("Settings sections preserve independent edits and saves", async ({ page }) 
   await page.locator("#save-settings").click();
   await expect(page.locator("#settings-preview")).toContainText("Destination saved");
   await expect(page.locator("#settings-preview")).toBeFocused();
-  await page.locator("#close-settings").click();
+  await dailyLink(page).click();
   await expect(page.locator("#daily-app")).toBeVisible();
 });
 
 test("Settings section routes reload and mobile selection keeps focus", async ({ page }, testInfo) => {
   await mockDaily(page);
   await openDaily(page);
-  await page.locator("#settings").click();
+  await settingsLink(page).click();
   await settingsSection(page, "destination");
-  await expect(page).toHaveURL(/view=settings&section=destination/);
+  await expect(page).toHaveURL(/settings\?section=sync/);
   await page.reload();
   await expect(page.locator("#settings-form")).toBeVisible();
   await expect(page.locator("#settings-title")).toBeFocused();
   await page.screenshot({ path: testInfo.outputPath("settings-desktop.png"), fullPage: true });
   await page.setViewportSize({ width: 390, height: 844 });
-  await page.locator("#settings-section-select").focus();
-  await settingsSection(page, "general");
-  await expect(page.locator("#settings-section-select")).toBeFocused();
-  await settingsSection(page, "destination");
+  await settingsSection(page, "agents");
+  await expect(page).toHaveURL(/settings\?section=agents/);
+  await settingsSection(page, "sync");
   await page.getByLabel("Daily folder").fill("Journal");
-  await expect(page.locator('#settings-section-select option[value="destination"]')).toContainText("Unsaved");
+  await page.getByRole("button", { name: "Open navigation" }).click();
+  await expect(page.locator('[data-settings-link="sync"]')).toContainText("Unsaved");
   await page.screenshot({ path: testInfo.outputPath("settings-mobile.png"), fullPage: true });
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
 });
@@ -1035,7 +1052,7 @@ test("Settings section routes reload and mobile selection keeps focus", async ({
 test("Settings destination edits invalidate preview without saving other sections", async ({ page }) => {
   const requests = await mockDaily(page);
   await openDaily(page);
-  await page.locator("#settings").click();
+  await settingsLink(page).click();
   await settingsSection(page, "destination");
   await page.getByRole("button", { name: "Preview destination" }).click();
   await expect(page.locator("#save-settings")).toBeDisabled();
@@ -1050,7 +1067,7 @@ test("Settings destination edits invalidate preview without saving other section
   await expect(page.locator("#automation-status")).toContainText("Saved.");
   await settingsSection(page, "destination");
   await expect(page.getByLabel("Daily folder")).toHaveValue("Journal");
-  await expect(page.locator('[data-settings-link="destination"]')).toContainText("Unsaved");
+  await expect(page.locator('[data-settings-link="sync"]')).toContainText("Unsaved");
   expect(requests.filter(request => request.method === "PUT" && request.path === "/api/v2/settings/workspace")).toHaveLength(0);
 });
 
@@ -1058,7 +1075,7 @@ test("Settings migration preserves unsaved preparation values", async ({ page })
   page.on("dialog", dialog => dialog.accept());
   await mockDaily(page, { migrationItems: [{ kind: "proposal_file", source_identity: "proposal_file:broken.md", status: "unparseable" }] });
   await openDaily(page);
-  await page.locator("#settings").click();
+  await settingsLink(page).click();
   await settingsSection(page, "preparation");
   await page.getByLabel("Preparation time").fill("06:45");
   await settingsSection(page, "general");
@@ -1066,7 +1083,7 @@ test("Settings migration preserves unsaved preparation values", async ({ page })
   await expect(page.locator("#migration-summary")).toContainText("Migration completed");
   await settingsSection(page, "preparation");
   await expect(page.getByLabel("Preparation time")).toHaveValue("06:45");
-  await expect(page.locator('[data-settings-link="preparation"]')).toContainText("Unsaved");
+  await expect(page.locator('[data-settings-link="draft"]')).toContainText("Unsaved");
 });
 
 test("Saving automation settings preserves unsaved Daily draft edits", async ({ page }) => {
@@ -1074,7 +1091,7 @@ test("Saving automation settings preserves unsaved Daily draft edits", async ({ 
   await openDaily(page);
   await page.locator("#edit-draft").click();
   await page.getByLabel("Workstream 1 title").fill("Keep this title while saving settings");
-  await page.locator("#settings").click();
+  await settingsLink(page).click();
   await settingsSection(page, "preparation");
   await page.getByLabel("Prepare candidates automatically").check();
   await page.getByLabel("Preparation time").fill("06:45");
@@ -1083,7 +1100,7 @@ test("Saving automation settings preserves unsaved Daily draft edits", async ({ 
   await expect.poll(() => requests.filter(request => request.method === "PUT" && request.path === "/api/v2/settings/automation").length).toBe(1);
   const unexpectedDialogs = [];
   page.on("dialog", async dialog => { unexpectedDialogs.push(dialog.message()); await dialog.dismiss(); });
-  await page.locator("#close-settings").click();
+  await dailyLink(page).click();
   await expect(page.locator("#settings-page")).not.toBeVisible();
   await expect(page.getByLabel("Workstream 1 title")).toHaveValue("Keep this title while saving settings");
   expect(unexpectedDialogs).toEqual([]);
@@ -1556,7 +1573,7 @@ test("refocused settings explains and commits reviewed legacy migration", async 
   page.on("dialog", dialog => dialog.accept());
   await openDaily(page);
 
-  await page.getByRole("button", { name: "Settings" }).click();
+  await settingsLink(page).click();
   await expect(page.locator("#migration-box > summary")).toHaveText("Older data migration");
   await expect(page.getByText(/Creates a verified database backup/i)).toBeVisible();
   await page.getByRole("button", { name: "Complete migration" }).click();
@@ -1625,7 +1642,7 @@ test("refocused Daily restores in-memory CSRF authority from its session after r
   await openDaily(page);
 
   await page.reload();
-  await expect(page.getByRole("button", { name: "Unlock changes" })).toBeHidden();
+  await expect(page.locator("#unlock")).toBeHidden();
   await expect(page.locator("#note-quick-add input")).toBeEnabled();
   await expect(page.getByLabel("Owner secret")).toBeHidden();
 });
@@ -1642,7 +1659,7 @@ test("refocused Daily previews and saves first-run destination settings on the p
   await page.getByRole("button", { name: "Save destination" }).click();
 
   await expect(page.locator("#settings-preview")).toContainText("Destination saved");
-  await expect(page.locator("#dashboard-open")).toBeEnabled();
+  
   await expect(page.getByRole("heading", { name: "Settings", exact: true })).toBeVisible();
   await expect.poll(() => requests.find(request => request.path === "/api/v2/settings/workspace" && request.method === "PUT")?.body).toMatchObject({
     settings: { daily_root: "Journal", daily_pattern: "{year}/{date}.md" },
@@ -1655,7 +1672,7 @@ test("refocused settings make scheduling and retention consent explicit", async 
   const requests = await mockDaily(page);
   await openDaily(page);
 
-  await page.getByRole("button", { name: "Settings" }).click();
+  await settingsLink(page).click();
   await settingsSection(page, "preparation");
   await expect(page.getByText(/never writes Markdown/i)).toBeVisible();
   await expect(page.locator("#automation-status")).toContainText("inactive until you choose Save");
@@ -1925,11 +1942,9 @@ test("Knowledge navigation is lazy, keyboard accessible, and URL-addressable", a
   await openDaily(page);
 
   expect(requests.filter(request => request.path === "/api/v2/knowledge/collections")).toHaveLength(0);
-  await page.getByRole("button", { name: "Settings", exact: true }).click();
+  await settingsLink(page).click();
   const knowledge = page.locator("#knowledge-panel");
-  const manage = page.getByRole("link", { name: "Manage reference notes" });
-  await manage.focus();
-  await page.keyboard.press("Enter");
+  await openReference(page);
 
   await expect(knowledge).toBeVisible();
   await expect(page).toHaveURL(/view=knowledge/);
@@ -1950,8 +1965,8 @@ test("Knowledge navigation is lazy, keyboard accessible, and URL-addressable", a
 
 test("Reference setup starts with one folder and derives editable defaults",async({page})=>{
   const requests=await mockDaily(page);await openDaily(page);
-  await page.getByRole("button",{name:"Settings",exact:true}).click();
-  await page.getByRole("link",{name:"Manage reference notes"}).click();
+  await settingsLink(page).click();
+  await openReference(page);
   await page.getByText("Saved links and setup",{exact:true}).click();
   await page.getByRole("button",{name:"New collection",exact:true}).click();
   await expect(page.getByLabel("Collection name")).toBeHidden();
@@ -1965,8 +1980,8 @@ test("Reference setup starts with one folder and derives editable defaults",asyn
 test("Knowledge creates a collection only after reviewing the bounded definition", async ({ page }) => {
   const requests = await mockDaily(page);
   await openDaily(page);
-  await page.getByRole("button", { name: "Settings", exact: true }).click();
-  await page.getByRole("link", { name: "Manage reference notes" }).click();
+  await settingsLink(page).click();
+  await openReference(page);
 
   await page.getByText("Saved links and setup", { exact: true }).click();
   await expect(page.getByText("No source collections. Daily still works, but canonical-note search is unavailable.")).toBeVisible();
@@ -1996,8 +2011,8 @@ test("Knowledge edits, pauses, and removes definitions without implying file cha
   const requests = await mockDaily(page, { knowledgeCollections: [knowledgeCollection()] });
   page.on("dialog", dialog => dialog.accept());
   await openDaily(page);
-  await page.getByRole("button", { name: "Settings", exact: true }).click();
-  await page.getByRole("link", { name: "Manage reference notes" }).click();
+  await settingsLink(page).click();
+  await openReference(page);
   await page.getByText("Saved links and setup", { exact: true }).click();
   await page.getByText("Source collections (1)", { exact: true }).click();
 
@@ -2026,8 +2041,8 @@ test("Knowledge edits, pauses, and removes definitions without implying file cha
 test("Knowledge remains editable after reload restores CSRF authority", async ({ page }) => {
   await mockDaily(page, { knowledgeCollections: [knowledgeCollection()] });
   await openDaily(page);
-  await page.getByRole("button", { name: "Settings", exact: true }).click();
-  await page.getByRole("link", { name: "Manage reference notes" }).click();
+  await settingsLink(page).click();
+  await openReference(page);
   await page.reload();
 
   await page.getByText("Saved links and setup", { exact: true }).click();
@@ -2035,7 +2050,7 @@ test("Knowledge remains editable after reload restores CSRF authority", async ({
   await expect(page.getByRole("heading", { name: "Product context" })).toBeVisible();
   await expect(page.getByRole("button", { name: "New collection" }).first()).toBeEnabled();
   await expect(page.getByRole("button", { name: "Edit" })).toBeEnabled();
-  await expect(page.getByRole("button", { name: "Unlock changes" })).toBeHidden();
+  await expect(page.locator("#unlock")).toBeHidden();
 });
 
 test("Knowledge links a reviewed name through bounded note search and can ignore noise", async ({ page }) => {
@@ -2048,8 +2063,8 @@ test("Knowledge links a reviewed name through bounded note search and can ignore
     ], total_count: 2, truncated: false } })
   });
   await openDaily(page);
-  await page.getByRole("button", { name: "Settings", exact: true }).click();
-  await page.getByRole("link", { name: "Manage reference notes" }).click();
+  await settingsLink(page).click();
+  await openReference(page);
 
   await expect(page.getByText("Alpha", { exact: true })).toBeVisible();
   await page.locator(".review-row").filter({ hasText: "Alpha" }).getByRole("button", { name: "Link", exact: true }).click();
@@ -2077,8 +2092,8 @@ test("Knowledge links a reviewed name through bounded note search and can ignore
 test("Knowledge exposes collection load failures with a retry", async ({ page }) => {
   await mockDaily(page, { knowledgeStatus: 503 });
   await openDaily(page);
-  await page.getByRole("button", { name: "Settings", exact: true }).click();
-  await page.getByRole("link", { name: "Manage reference notes" }).click();
+  await settingsLink(page).click();
+  await openReference(page);
 
   await page.getByText("Saved links and setup", { exact: true }).click();
   await expect(page.getByText("Collections could not be loaded: Knowledge fixture unavailable")).toBeVisible();
@@ -2096,8 +2111,8 @@ test("Knowledge explains an unavailable review without rendering a boolean", asy
     }),
   });
   await openDaily(page);
-  await page.getByRole("button", { name: "Settings", exact: true }).click();
-  await page.getByRole("link", { name: "Manage reference notes" }).click();
+  await settingsLink(page).click();
+  await openReference(page);
 
   await expect(page.locator("#knowledge-content")).toContainText(
     "Reference-note matching is unavailable.",
@@ -2159,10 +2174,10 @@ test("Model override survives navigation and Settings while draft provenance sta
   await page.locator("#generation-model-change").click();
   await expect(page.locator("#generation-model-picker")).toBeFocused();
   await page.locator("#generation-model-picker").selectOption({label:"Local / large"});
-  await page.locator("#settings").click();
+  await settingsLink(page).click();
   await settingsSection(page,"generation");
   await expect(page.locator("#generation-default")).toHaveValue(JSON.stringify({connection_id:"environment",model:"small"}));
-  await page.locator("#close-settings").click();
+  await dailyLink(page).click();
   await expect(page.locator("#next-generation-model")).toContainText("Local / large · this attempt only");
   await page.locator("#previous-day").click();
   await page.locator("#next-day").click();
@@ -2209,7 +2224,7 @@ test("Model-only regeneration confirms before replacing structured edits",async(
 test("Cloud default requires consent and model settings failure leaves Daily usable",async({page})=>{
   await mockDaily(page);const settings=await mockGenerationSettings(page);
   await page.route("**/api/v2/settings/generation/connections/cloud/consent",route=>{settings.connections[1].consent=true;return route.fulfill({json:{saved:true}});});
-  await openDaily(page);await page.locator("#settings").click();await settingsSection(page,"generation");
+  await openDaily(page);await settingsLink(page).click();await settingsSection(page,"generation");
   await page.locator("#generation-default").selectOption({label:"Cloud / remote"});
   await expect(page.locator("#generation-save-default")).toBeDisabled();
   await expect(page.locator("#generation-default-help")).toContainText("Semantic preparation");
@@ -2223,7 +2238,7 @@ test("Cloud default requires consent and model settings failure leaves Daily usa
   await page.locator("#generation-consent-button").click();
   await expect(page.locator("#generation-save-default")).toBeEnabled();
   page.once("dialog",dialog=>dialog.accept());
-  await page.locator("#close-settings").click();
+  await dailyLink(page).click();
   await page.route("**/api/v2/settings/generation",route=>route.fulfill({status:503,json:{error:"Provider settings unavailable"}}));
   await page.reload();
   await expect(page.locator("#daily-app")).toBeVisible();
@@ -2247,7 +2262,7 @@ test("Unsaved new connection remains Add mode when saving a different default",a
   await mockDaily(page);const settings=await mockGenerationSettings(page);const writes=[];
   await page.route("**/api/v2/settings/generation/default",route=>{settings.default=route.request().postDataJSON();return route.fulfill({json:{saved:true}});});
   await page.route("**/api/v2/settings/generation/connections",route=>{writes.push({method:route.request().method(),body:route.request().postDataJSON()});return route.fulfill({json:{saved:true,id:"new"}});});
-  await openDaily(page);await page.locator("#settings").click();await settingsSection(page,"generation");
+  await openDaily(page);await settingsLink(page).click();await settingsSection(page,"generation");
   await page.locator("#generation-manage-connections summary").click();
   await page.locator("#generation-connection-list").selectOption("");
   await page.locator("#generation-connection-name").fill("New server");
@@ -2282,9 +2297,9 @@ test("Generation settings stays readable and operable on a narrow screen",async(
   await page.setViewportSize({width:375,height:812});
   await mockDaily(page);await mockGenerationSettings(page);
   await openDaily(page);
-  await page.locator("#settings").click();
+  await settingsLink(page).click();
   await settingsSection(page,"generation");
-  await expect(page.locator("#settings-generation-title")).toBeFocused();
+  await expect(page.locator("#settings-draft-title")).toBeFocused();
   await page.locator("#generation-manage-connections summary").click();
   await page.locator("#generation-connection-list").selectOption("");
   await page.locator("#generation-connection-name").fill("Another model server");
@@ -2323,7 +2338,7 @@ test("Model discovery uses a browser Origin-bearing authenticated POST",async({p
     if(received.method!=="POST"||received.origin!=="http://daily.log-inbox.test"||!received.csrf)return route.fulfill({status:403,json:{error:"Origin header is required"}});
     return route.fulfill({json:{models:["small","large"]}});
   });
-  await openDaily(page);await page.locator("#settings").click();await settingsSection(page,"generation");
+  await openDaily(page);await settingsLink(page).click();await settingsSection(page,"generation");
   await page.locator("#generation-manage-connections summary").click();await page.locator("#generation-discover-models").click();
   await expect(page.locator("#generation-settings-notice")).toContainText("2 models found");
   expect(received).toEqual({method:"POST",origin:"http://daily.log-inbox.test",csrf:"csrf_fixture"});
@@ -2336,14 +2351,14 @@ test("Failed sign-in explains owner-secret mismatch visibly and permits a succes
   await page.goto("http://daily.log-inbox.test/");
   await page.getByLabel("Owner secret",{exact:true}).fill("synthetic wrong key");
   await page.getByRole("button",{name:"Sign in",exact:true}).click();
-  await expect(page.locator("#login-error")).toBeVisible();
-  await expect(page.locator("#login-error")).toContainText("Activity and model API keys",{ignoreCase:true});
+  await expect(page.locator("#li-notices .li-err")).toBeVisible();
+  await expect(page.locator("#li-notices .li-err")).toContainText("Activity and model API keys",{ignoreCase:true});
   await expect(page.locator("#daily-app")).toBeHidden();
   await expect(page.getByRole("button",{name:"Sign in",exact:true})).toBeEnabled();
   wrong=false;await page.getByLabel("Owner secret",{exact:true}).fill("fixture owner secret");
   await page.getByRole("button",{name:"Sign in",exact:true}).click();
   await expect(page.locator("#daily-app")).toBeVisible();
-  await expect(page.locator("#login-error")).toBeHidden();
+  await expect(page.locator("#li-notices .li-err")).toBeHidden();
 });
 
 
@@ -2356,7 +2371,7 @@ test("Generation timing history is keyboard accessible, safe on narrow screens a
     {id:"legacy",local_date:"2026-10-13",state:"interrupted",elapsed_ms:null,completed_groups:0,total_groups:0,reference_mode:"none",model_selection:null},
     {id:"hostile",local_date:"2026-10-12",state:"failed",elapsed_ms:1000,completed_groups:0,total_groups:1,model_selection:{provider:"Local",model:"<img src=x onerror=alert(1)>"}}
   ]}}));
-  await openDaily(page);await page.locator("#settings").click();
+  await openDaily(page);await settingsLink(page).click();
   await settingsSection(page,"generation");
   const summary=page.locator("#generation-timing-history summary");
   await summary.focus();await page.keyboard.press("Enter");
@@ -2377,12 +2392,12 @@ test("Generation timing history is keyboard accessible, safe on narrow screens a
 test("Timing history failure is isolated and refresh recovers without changing the draft", async ({ page }) => {
   await mockDaily(page);await mockGenerationSettings(page);let failed=true;
   await page.route("**/api/v2/settings/generation/history",route=>failed?route.fulfill({status:503,json:{error:"unavailable"}}):route.fulfill({json:{attempts:[],limit:100}}));
-  await openDaily(page);await page.locator("#settings").click();await settingsSection(page,"generation");
+  await openDaily(page);await settingsLink(page).click();await settingsSection(page,"generation");
   await page.locator("#generation-timing-history summary").click();
   await expect(page.locator("#generation-history-status")).toContainText("could not be loaded");
   failed=false;await page.locator("#generation-history-refresh").click();
   await expect(page.locator("#generation-history-status")).toHaveText("No generation timing records yet. New attempts will appear here.");
-  await page.getByRole("button",{name:"Back to Daily",exact:false}).click();
+  await dailyLink(page).click();
   await expect(page.locator("#draft-card")).toBeVisible();
 });
 
@@ -2405,7 +2420,7 @@ async function mockDashboard(page) {
 
 test("Compact Dashboard shows honest status and bounded model samples on mobile", async ({page})=>{
   await mockDashboard(page);await page.setViewportSize({width:390,height:844});await openDaily(page);
-  await page.locator("#dashboard-open").focus();await page.keyboard.press("Enter");
+  await openOverview(page);
   await expect(page.locator("#dashboard-panel")).toBeVisible();
   await expect(page.locator("#dashboard-preparation")).toContainText("Off");
   await expect(page.locator("#dashboard-preparation")).toContainText("2 saved pending");
@@ -2425,18 +2440,18 @@ test("Dashboard navigation preserves draft edits and delayed reads cannot replac
   await field.fill("Unsaved dashboard round-trip text");
   let release;const gate=new Promise(resolve=>release=resolve);
   await page.route("**/api/v2/settings/generation/history",async route=>{await gate;await route.fulfill({json:{attempts:[]}});});
-  await page.locator("#dashboard-open").click();await expect(page).toHaveURL(/view=dashboard/);
-  await page.locator("#home-link").click();release();
+  await openOverview(page);await expect(page).toHaveURL(/settings\?section=overview/);
+  await homeLink(page).click();release();
   await expect(page.locator("#daily-panel")).toBeVisible();
   await expect(field).toHaveValue("Unsaved dashboard round-trip text");
-  await expect(page).not.toHaveURL(/view=dashboard/);
+  await expect(page).not.toHaveURL(/settings\?section=overview/);
   await page.goBack();await expect(page.locator("#dashboard-panel")).toBeVisible();
 });
 
 test("Dashboard partial failures stay isolated and Refresh recovers",async({page})=>{
   await mockDashboard(page);let fail=true;
   await page.route("**/api/v2/settings/generation/history",route=>fail?route.fulfill({status:503,json:{error:"History unavailable"}}):route.fulfill({json:{attempts:[]}}));
-  await openDaily(page);await page.locator("#dashboard-open").click();
+  await openDaily(page);await openOverview(page);
   await expect(page.locator("#dashboard-models-status")).toContainText("Could not refresh");
   await expect(page.locator("#dashboard-review")).toContainText("Ready for review");
   fail=false;await page.locator("#dashboard-refresh").click();
@@ -2448,7 +2463,7 @@ test("Dashboard partial failures stay isolated and Refresh recovers",async({page
 test("Compact overview does not present off, expired or already drafted records as an executable queue", async ({page}) => {
   await mockDashboard(page);
   await page.route("**/api/v2/daily/overview",route=>route.fulfill({json:{today:"2026-10-15",timezone:"Europe/Stockholm",days:[{local_date:"2026-10-14",status:"scheduled",schedule_state:"pending",revision_number:1,event_count:3},{local_date:"2026-10-13",status:"scheduled",schedule_state:"pending",revision_number:null,event_count:2}]}}));
-  await openDaily(page);await page.locator("#dashboard-open").click();
+  await openDaily(page);await openOverview(page);
   await expect(page.locator("#dashboard-preparation")).toContainText("Off");
   await expect(page.locator("#dashboard-review")).toContainText("Paused");
   await expect(page.locator("#dashboard-review")).not.toContainText("Scheduled");
@@ -2460,7 +2475,7 @@ test("Compact scheduled labels mark cached automation settings as last known", a
   await mockDashboard(page);let failed=false;
   await page.route("**/api/v2/daily/overview",route=>route.fulfill({json:{today:"2026-10-15",timezone:"Europe/Stockholm",days:[{local_date:"2026-10-14",status:"scheduled",schedule_state:"pending",event_count:2}]}}));
   await page.route("**/api/v2/settings/automation",route=>failed?route.fulfill({status:503,json:{error:"unavailable"}}):route.fulfill({json:{saved:true,settings:{enabled:true,generation_time:"00:15",catch_up_days:30},recent_runs:[]}}));
-  await openDaily(page);await page.locator("#dashboard-open").click();
+  await openDaily(page);await openOverview(page);
   await expect(page.locator("#dashboard-review")).toContainText("Waiting for automatic preparation");
   failed=true;await page.locator("#dashboard-refresh").click();
   await expect(page.locator("#dashboard-review-status")).toContainText("Could not refresh automation");
@@ -2737,8 +2752,8 @@ test("Product KB captures original evidence and reviews the exact revision befor
     return route.fallback();
   });
   await openDaily(page);
-  await page.locator("#settings").click();
-  await page.locator("#reference-settings").click();
+  await settingsLink(page).click();
+  await openReference(page);
   const kb = page.locator("#product-kb-submissions");
   await expect(kb).toBeVisible();
   await expect(kb).toContainText("Older submissions are not included");
@@ -2776,8 +2791,8 @@ test("Product KB recovers a pending canonical operation and retries the same con
     return route.fulfill({ json: path.endsWith("durable_1") ? preview : { operations: [preview] } });
   });
   await openDaily(page);
-  await page.locator("#settings").click();
-  await page.locator("#reference-settings").click();
+  await settingsLink(page).click();
+  await openReference(page);
   const kb = page.locator("#product-kb-submissions");
   await kb.getByRole("button", { name: /Products\/Alpha.md · prepared · durable_1/ }).click();
   await expect(kb.locator("pre").filter({ hasText: "Reviewed block" })).toBeVisible();
@@ -2808,8 +2823,8 @@ test("Product KB discards unfinished previews and confirms only prepared or writ
     return route.fulfill({ json: operation || { operations } });
   });
   await openDaily(page);
-  await page.locator("#settings").click();
-  await page.locator("#reference-settings").click();
+  await settingsLink(page).click();
+  await openReference(page);
   const kb = page.locator("#product-kb-submissions");
   for (const state of states) {
     await kb.getByRole("button", { name: `Products/Alpha.md · ${state} · operation_${state}`, exact: true }).click();
@@ -2854,8 +2869,8 @@ test("Product KB suggests ordinary activity and freezes owner attribution before
     return route.fallback();
   });
   await openDaily(page);
-  await page.locator("#settings").click();
-  await page.locator("#reference-settings").click();
+  await settingsLink(page).click();
+  await openReference(page);
   const kb = page.locator("#product-kb-submissions");
   await expect(kb).toContainText("Producer-reported activity, not independent verification");
   await expect(kb).toContainText("New note creation is not supported");
@@ -2880,8 +2895,8 @@ test("Product KB keeps oversized reports actionable without enabling incomplete 
     return route.fallback();
   });
   await openDaily(page);
-  await page.locator("#settings").click();
-  await page.locator("#reference-settings").click();
+  await settingsLink(page).click();
+  await openReference(page);
   const kb = page.locator("#product-kb-submissions");
   await expect(kb).toContainText("retaining all relevant qualifications");
   await expect(kb.getByRole("button", { name: "Capture activity suggestion" })).toBeDisabled();
@@ -2959,7 +2974,7 @@ test("Connect an agent gives ready commands per agent with the chosen address an
   const requests = await mockDaily(page);
   await page.addInitScript(() => localStorage.removeItem("logInbox.agentAddress"));
   await openDaily(page);
-  await page.locator("#settings").click();
+  await settingsLink(page).click();
   await expect(page.getByRole("tab", { name: "Claude Code" })).toHaveAttribute("aria-selected", "true");
   await expect(page.locator("#agent-connect-status")).toContainText("Connected · last event 2 min ago from claude-code/fedora");
   await expect(page.locator("#agent-connect-steps")).toContainText("log-inbox http://127.0.0.1:8787/mcp");
@@ -3071,8 +3086,8 @@ test("Daily quick add: optional duration, combobox, warning, list, edit and dele
   await expect(timed.locator(".note-hours")).toHaveText("45m");
   await expect(timed).toContainText("Sweet CRM › Onboarding");
   await expect(timed).toContainText("customer call");
-  await expect(page.locator("#manual-list .also")).toContainText("Also on your time report");
-  await expect(page.locator("#manual-list .also a")).toHaveAttribute("href", "/time-report");
+  await expect(page.locator("#manual-list .also")).toContainText("On your time report");
+  await expect(page.locator("#manual-list .also a")).toHaveAttribute("href", /^\/time-report\?week=\d{4}-W\d+$/);
 
   // A note without a duration is allowed.
   await line.fill("just a thought");

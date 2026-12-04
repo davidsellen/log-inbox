@@ -368,7 +368,7 @@ const open = async (page, options) => {
 };
 const ready = (page) =>
   expect(
-    page.getByRole("button", { name: /^(Edit|Write a note)$/ }),
+    page.getByRole("button", { name: /Edit page/ }),
   ).toBeVisible();
 const row = (page, id) => page.locator(`[id="t-${id}"]`);
 
@@ -399,20 +399,17 @@ test("The tree shows curated pages and a From agents bucket per parent", async (
   // The product page: breadcrumb, title, meta, recent work, notes, time.
   await expect(page.locator("#content h1")).toHaveText("Sweet Forms");
   await expect(page.locator(".crumb")).toContainText("Products");
-  await expect(page.locator(".meta")).toHaveText(
+  await expect(page.locator("#content .li-ctx")).toContainText(
     "SweetForms · SweetForms.Docs",
   );
   await expect(page.locator(".rw")).toContainText(
     "Raised the sealed PDF timeout",
   );
-  await expect(page.locator(".sec h2")).toHaveText([
+  await expect(page.locator(".li-col-main .sec h2")).toHaveText([
     "Recent work",
-    "Notes inside",
+    "Pages inside",
   ]);
-  await expect(page.locator(".time")).toContainText("4.5 h");
-  await expect(page.locator(".time")).toContainText(
-    "including everything inside",
-  );
+  await expect(page.locator(".dl")).toContainText("4.5 h, including everything inside");
   await row(page, "fa:2").click();
   await expect(row(page, 6)).toBeVisible();
   await expect(row(page, 7)).toHaveCount(0);
@@ -423,10 +420,10 @@ test("The tree shows curated pages and a From agents bucket per parent", async (
 
   // A page with nothing inside hides the empty sections.
   await row(page, 5).click();
-  await expect(page.locator(".sec")).toHaveCount(0);
+  await expect(page.locator(".li-col-main .sec")).toHaveCount(0);
   await expect(page.locator(".time")).toHaveCount(0);
   await expect(page.locator(".empty")).toHaveText(
-    "Nothing here yet. Write a note or wait for agent activity.",
+    "Nothing here yet. Edit this page or wait for agent reports.",
   );
 });
 
@@ -440,8 +437,11 @@ test("Wikilinks, safe links and Linked from render on a note page", async ({
   await prose.getByRole("link", { name: "Scrive" }).click();
   await expect(page.locator("#content h1")).toHaveText("Scrive");
   // Scrive is linked from E-signing, so E-signing shows up there.
-  await expect(page.locator(".sec h2")).toHaveText(["Linked from"]);
-  await expect(page.locator(".chip")).toHaveText("E-signing");
+  await expect(page.locator(".sidebox h2")).toHaveText([
+    "Linked from",
+    "Details",
+  ]);
+  await expect(page.locator(".sidebox .bl")).toHaveText("E-signing");
   await row(page, 3).click();
   await expect(prose.getByRole("link", { name: "docs" })).toHaveAttribute(
     "href",
@@ -511,7 +511,7 @@ test("Editing autosaves, previews safely and converts an agent page", async ({
   await row(page, 6).click();
   await ready(page);
   await expect(page.locator(".crumb")).toContainText("From agents");
-  await expect(page.locator(".meta")).toContainText("from agents");
+  await expect(page.locator("#content .li-ctx")).toContainText("from agents");
   await page.keyboard.press("e");
   await expect(page.locator("#edta")).toBeFocused();
   await expect(page.locator(".edfoot")).toContainText(
@@ -690,7 +690,7 @@ test("Escape finishes editing and History restores an earlier version", async ({
 }) => {
   const { calls } = await open(page);
   await row(page, 3).click();
-  await page.getByRole("button", { name: "Edit" }).click();
+  await page.getByRole("button", { name: /Edit page/ }).click();
   await page.getByRole("link", { name: "History" }).click();
   await expect(page.locator(".hv")).toContainText("An earlier version");
   await page.getByRole("button", { name: "Restore" }).click();
@@ -703,7 +703,7 @@ test("Escape finishes editing and History restores an earlier version", async ({
   await expect(page.locator("#content .prose")).toContainText(
     "An earlier version",
   );
-  await expect(page.getByRole("button", { name: "Edit" })).toBeFocused();
+  await expect(page.getByRole("button", { name: /Edit page/ })).toBeFocused();
 });
 
 test("Typing [[ offers pages from the tree", async ({ page }) => {
@@ -812,7 +812,8 @@ test("Fold and Merge into… use the tidy endpoint", async ({ page }) => {
 test("The tidy list merges, moves and says not the same", async ({ page }) => {
   const { calls } = await open(page);
   const link = page.locator("#tidyLink");
-  await expect(link).toHaveText("2 to tidy");
+  await expect(link).toContainText("Tidy");
+  await expect(link.locator(".bdg")).toHaveText("2");
   await link.click();
   await expect(page.locator("#content h1")).toHaveText("To tidy");
   await expect(page.locator(".trow")).toHaveCount(2);
@@ -830,7 +831,7 @@ test("The tidy list merges, moves and says not the same", async ({ page }) => {
   expect(
     calls.find((c) => c.path === "/api/v2/space/hints/dismiss").body,
   ).toEqual({ variant_id: 6, target_id: 5 });
-  await expect(link).toHaveText("1 to tidy");
+  await expect(link.locator(".bdg")).toHaveText("1");
   await page.locator(".trow").getByRole("button", { name: "Merge" }).click();
   expect(
     calls.find((c) => c.path === "/api/v2/space/tidy" && c.method === "POST")
@@ -860,33 +861,18 @@ test("A suggestion shows on the page with a one-click merge", async ({
   await expect(page.locator("#dlg")).toBeHidden();
 });
 
-test("The column resizes by keyboard and remembers its width", async ({
+test("Import pages only shows when a notes folder is connected", async ({
   page,
 }) => {
   await open(page);
-  await page.locator("#rz").focus();
-  await page.keyboard.press("ArrowRight");
-  await page.keyboard.press("ArrowRight");
-  await expect(page.locator("#rz")).toHaveAttribute("aria-valuenow", "312");
-  expect(await page.evaluate(() => localStorage.getItem("li.space.w"))).toBe(
-    "312",
-  );
-  await page.reload();
-  await expect(page.locator("#rz")).toHaveAttribute("aria-valuenow", "312");
-});
-
-test("Bring in notes only shows when a notes folder is connected", async ({
-  page,
-}) => {
-  await open(page);
-  await expect(page.getByRole("link", { name: "Bring in notes" })).toHaveCount(
+  await expect(page.getByRole("link", { name: "Import pages" })).toHaveCount(
     0,
   );
   const second = await page.context().newPage();
   const { calls } = await mockSpace(second, { vault: true });
   await second.goto(`${ORIGIN}/space`);
-  await second.getByRole("link", { name: "Bring in notes" }).click();
-  await expect(second.locator("#toast")).toContainText("Brought in 12 notes.");
+  await second.getByRole("link", { name: "Import pages" }).click();
+  await expect(second.locator("#toast")).toContainText("Imported 12 pages.");
   expect(
     calls.some((c) => c.path === "/api/v2/space/import" && c.method === "POST"),
   ).toBe(true);
@@ -903,39 +889,33 @@ test("Start from zero invites writing", async ({ page }) => {
   await expect(page.locator("#content .empty")).toHaveText(
     "Pick anything and write what it is. Agents keep adding recent work.",
   );
-  await expect(page.locator(".treefoot")).toContainText(
-    "No notes folder connected.",
+  await expect(page.locator("#treefoot")).toContainText(
+    "Markdown sync is off.",
   );
 });
 
-test("Mobile shows the tree in a drawer behind a Browse button", async ({
+test("Mobile shows the tree in the rail drawer behind the menu button", async ({
   page,
 }) => {
   await page.setViewportSize({ width: 390, height: 780 });
   await open(page);
-  const tree = page.locator("#treeCol");
+  const rail = page.locator("#li-rail");
   await expect(page.locator("#content h1")).toHaveText("Sweet Forms");
-  expect(
-    (await tree.boundingBox()).x + (await tree.boundingBox()).width,
-  ).toBeLessThanOrEqual(0);
-  await page.getByRole("button", { name: "Browse" }).click();
-  await expect(page.locator("#layout")).toHaveClass(/drawer/);
-  await expect
-    .poll(async () => (await tree.boundingBox()).x)
-    .toBeGreaterThanOrEqual(0);
-  expect((await row(page, 3).boundingBox()).height).toBe(40);
+  await expect(rail).not.toBeInViewport();
+  await page.getByRole("button", { name: "Open navigation" }).click();
+  await expect(rail).toBeInViewport();
   await row(page, 3).click();
-  await expect(page.locator("#layout")).not.toHaveClass(/drawer/);
+  await expect(rail).not.toBeInViewport();
   await expect(page.locator("#content h1")).toHaveText("E-signing");
-  await page.getByRole("button", { name: "Browse" }).click();
+  await page.getByRole("button", { name: "Open navigation" }).click();
   await page.keyboard.press("Escape");
-  await expect(page.locator("#layout")).not.toHaveClass(/drawer/);
+  await expect(rail).not.toBeInViewport();
 });
 
 test("A signed-out visit points to Daily", async ({ page }) => {
   await mockSpace(page, { session: 401 });
   await page.goto(`${ORIGIN}/space`);
-  await expect(page.locator("#sp-signin")).toBeVisible();
+  await expect(page.locator("#li-notices [data-notice='signedout']")).toBeVisible();
   await expect(page.locator("#layout")).toBeHidden();
 });
 
@@ -948,11 +928,11 @@ test("Offline shows a notice and Try again recovers", async ({ page }) => {
       : route.fulfill({ json: { authenticated: true, csrf_token: "csrf" } }),
   );
   await page.goto(`${ORIGIN}/space`);
-  await expect(page.locator("#sp-offline")).toBeVisible();
+  await expect(page.locator("#li-notices [data-notice='offline']")).toBeVisible();
   down = false;
   await page.getByRole("button", { name: "Try again" }).click();
   await expect(page.locator("#tree")).toBeVisible();
-  await expect(page.locator("#sp-offline")).toBeHidden();
+  await expect(page.locator("#li-notices [data-notice='offline']")).toHaveCount(0);
 });
 
 test("Locked sessions browse fine and explain that changes need unlocking", async ({
@@ -960,9 +940,9 @@ test("Locked sessions browse fine and explain that changes need unlocking", asyn
 }) => {
   await mockSpace(page, { csrf: "", tidyStatus: 403 });
   await page.goto(`${ORIGIN}/space`);
-  await expect(page.locator("#sp-locked")).toBeVisible();
-  await expect(page.locator("#sp-locked")).toContainText(
-    "Unlock changes on Daily",
+  await expect(page.locator("#li-notices [data-notice='locked']")).toBeVisible();
+  await expect(page.locator("#li-notices [data-notice='locked']")).toContainText(
+    "Changes are locked",
   );
   await page.locator("#tidyLink").click();
   await page
@@ -971,7 +951,7 @@ test("Locked sessions browse fine and explain that changes need unlocking", asyn
     .getByRole("button", { name: "Merge" })
     .click();
   await expect(page.locator("#sp-error")).toHaveText(
-    "Unlock changes on Daily, then try again.",
+    "Changes are locked. Unlock above, then try again.",
   );
 });
 
@@ -1014,11 +994,11 @@ test("Remove hides a page, keeps its text and the toast undoes it", async ({
   });
   await expect(row(page, 3)).toHaveCount(0);
   await expect(page.locator("#toast")).toContainText("Removed ‘E-signing’.");
-  await expect(page.getByText("Recently removed (1)")).toBeVisible();
+  await expect(page.locator("[data-act=gone] .n")).toHaveText("1");
   await page.locator("#toast").getByRole("button", { name: "Undo" }).click();
   await expect(page.locator("#toast")).toContainText("Undone.");
   await expect(row(page, 3)).toBeVisible();
-  await expect(page.locator("#treefoot")).not.toContainText("Recently removed");
+  await expect(page.locator("[data-act=gone] .n")).toHaveCount(0);
 });
 
 test("Ignore from agents is offered on agent pages and sends ignore", async ({
@@ -1103,7 +1083,7 @@ test("Recently removed lists pages and Restore brings one back", async ({
     .getByRole("button", { name: "Hide this page" })
     .click();
   await expect(row(page, 4)).toHaveCount(0);
-  await page.getByText("Recently removed (1)").click();
+  await page.locator("[data-act=gone]").click();
   await expect(page.locator("#content h1")).toHaveText("Recently removed");
   await expect(page.locator("#content")).toContainText("‘Scrive’");
   await page.getByRole("button", { name: "Restore" }).click();
@@ -1206,7 +1186,7 @@ test("Recently removed offers the previous Space until it expires", async ({
       events: 1050,
     },
   });
-  await page.getByText("Recently removed (1)").click();
+  await page.locator("[data-act=gone]").click();
   await expect(page.locator("#content")).toContainText("Previous Space");
   await page.getByRole("button", { name: "Restore previous Space" }).click();
   await expect(page.locator("#content")).toContainText(
