@@ -7242,6 +7242,78 @@ mod knowledge_destination_tests {
     }
 
     #[tokio::test]
+    async fn month_summary_and_latest_report_serve_the_rail_and_footer() {
+        let (state, _profile, _date) = generation_test_state();
+        let credentials = generate_session_credentials();
+        state
+            .store
+            .create_dashboard_session(
+                &credentials,
+                &["logs:read".into()],
+                Utc::now(),
+                Duration::hours(1),
+                Duration::hours(1),
+            )
+            .unwrap();
+        let cookie = format!("log_inbox_session={}", credentials.session_token);
+        let app = build_router(state);
+        for uri in ["/api/v2/daily-months/2026-09", "/api/v2/activity/latest"] {
+            assert_eq!(
+                json_response(app.clone(), "GET", uri, json!({}), None, None)
+                    .await
+                    .status(),
+                StatusCode::UNAUTHORIZED
+            );
+        }
+        let month = response_json(
+            json_response(
+                app.clone(),
+                "GET",
+                "/api/v2/daily-months/2026-09",
+                json!({}),
+                Some(&cookie),
+                None,
+            )
+            .await,
+        )
+        .await;
+        let days = month["days"].as_array().unwrap();
+        assert_eq!(days.len(), 30);
+        let busy = days.iter().find(|day| day["local_date"] == "2026-09-09").unwrap();
+        assert_eq!(busy["event_count"], 1);
+        let quiet = days.iter().find(|day| day["local_date"] == "2026-09-10").unwrap();
+        assert_eq!(quiet["event_count"], 0);
+        assert_eq!(
+            json_response(
+                app.clone(),
+                "GET",
+                "/api/v2/daily-months/2026-13",
+                json!({}),
+                Some(&cookie),
+                None
+            )
+            .await
+            .status(),
+            StatusCode::BAD_REQUEST
+        );
+        // The fixture event was received just now, so the footer has a time.
+        let latest = response_json(
+            json_response(
+                app,
+                "GET",
+                "/api/v2/activity/latest",
+                json!({}),
+                Some(&cookie),
+                None,
+            )
+            .await,
+        )
+        .await;
+        assert!(latest["latest_received_at"].is_string());
+        assert!(latest["server_now"].is_string());
+    }
+
+    #[tokio::test]
     async fn history_and_dashboard_preferences_require_auth_and_scope_mutations() {
         let (state, profile, date) = generation_test_state();
         let credentials = generate_session_credentials();

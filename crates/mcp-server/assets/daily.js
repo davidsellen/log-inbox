@@ -130,6 +130,18 @@ function shiftDay(amount) {
 }
 
 async function boot() {
+  // Old /?view=settings and /?view=dashboard links land on /settings.
+  const legacy = new URL(location.href);
+  if (
+    legacy.pathname === "/" &&
+    ["settings", "dashboard"].includes(legacy.searchParams.get("view"))
+  ) {
+    const section =
+      legacy.searchParams.get("view") === "dashboard"
+        ? "overview"
+        : canonicalSection(legacy.searchParams.get("section"));
+    history.replaceState(null, "", `/settings?section=${section}`);
+  }
   const url = new URL(location.href);
   const requested = url.searchParams.get("date");
   const requestedDate = validDate(requested) ? requested : null;

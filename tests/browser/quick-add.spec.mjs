@@ -1,5 +1,6 @@
 import { expect, test } from "@playwright/test";
 import { readFile } from "node:fs/promises";
+import { shellFiles } from "./shell-assets.mjs";
 
 const asset = (name) =>
   readFile(
@@ -52,7 +53,7 @@ async function mockPage(page, { addStatus = 200 } = {}) {
       await asset("time-report.js"),
     ],
     "/assets/time-report.css": ["text/css", await asset("time-report.css")],
-    "/assets/daily.css": ["text/css", await asset("daily.css")],
+    ...(await shellFiles()),
   };
   await page.route("http://daily.log-inbox.test/**", async (route) => {
     const request = route.request();

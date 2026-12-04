@@ -24,6 +24,9 @@ const dailyAssets = Object.fromEntries(await Promise.all([
   "daily-generation.js",
   "daily-history.js",
   "daily-dashboard.js",
+  "daily-rail.js",
+  "shell.js",
+  "shell.css",
   "daily.css"
 ].map(async name => [
   name,
@@ -135,7 +138,7 @@ async function mockDaily(page, { dailyStatus = 200, origin = "generated", freshn
     const request = route.request();
     const url = new URL(request.url());
     requests.push({ path: url.pathname, method: request.method(), body: request.postData() ? request.postDataJSON() : null });
-    if (url.pathname === "/") return route.fulfill({ status: 200, contentType: "text/html", body: dailyHtml });
+    if (url.pathname === "/" || url.pathname === "/settings") return route.fulfill({ status: 200, contentType: "text/html", body: dailyHtml });
     if (url.pathname.startsWith("/assets/")) return route.fulfill({ status: 200, contentType: url.pathname.endsWith(".css") ? "text/css" : "text/javascript", body: dailyAssets[url.pathname.slice(8)] });
     if (url.pathname === "/api/v2/auth/login" && request.method() === "POST") {
       loggedIn = true;

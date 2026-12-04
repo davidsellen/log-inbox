@@ -1,5 +1,6 @@
 import { expect, test } from "@playwright/test";
 import { readFile } from "node:fs/promises";
+import { shellFiles } from "./shell-assets.mjs";
 
 const asset = (name) =>
   readFile(
@@ -80,6 +81,7 @@ async function mockSpace(page, options = {}) {
     "/space": ["text/html", await asset("space.html")],
     "/assets/space.js": ["text/javascript", await asset("space.js")],
     "/assets/space.css": ["text/css", await asset("space.css")],
+    ...(await shellFiles()),
   };
   const name = (id) => state.nodes.find((n) => n.id === id)?.name;
   const snapshot = () => {
