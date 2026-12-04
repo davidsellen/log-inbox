@@ -1,0 +1,37 @@
+.gl-shell {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  max-width: 760px;
+  margin: 0 auto;
+}
+.gl-shell h1 {
+  margin: 0;
+}
+.gl-shell h3 {
+  margin: 14px 0 2px;
+  font-size: 15px;
+}
+.gl-shell h3:first-of-type {
+  margin-top: 4px;
+}
+.gl-shell p {
+  margin: 0;
+  max-width: 70ch;
+}
+.gl-shell p.where {
+  color: var(--muted, #56655f);
+  font-size: 13px;
+}
+a.header-link {
+  display: inline-flex;
+  align-items: center;
+  padding: 0 0.8rem;
+  border-radius: 7px;
+  font-weight: 650;
+  text-decoration: none;
+}
+a.header-link:hover {
+  background: #ffffff12;
+  text-decoration: underline;
+}

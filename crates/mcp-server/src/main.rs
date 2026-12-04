@@ -39,6 +39,7 @@ mod daily_writer;
 #[cfg(test)]
 mod evaluation;
 mod generation;
+mod glossary;
 mod history;
 pub mod knowledge;
 mod knowledge_capture;
@@ -436,6 +437,7 @@ fn build_router(state: AppState) -> Router {
         .merge(knowledge_promotion::routes())
         .route("/", get(dashboard_page))
         .route("/time-report", get(time_report_page))
+        .route("/glossary", get(glossary_page))
         .route("/space", get(space_page))
         .route("/api/v2/space", get(refocus_space))
         .route(
@@ -6412,6 +6414,14 @@ async fn time_report_page() -> Response {
         .into_response()
 }
 
+async fn glossary_page() -> Response {
+    (
+        [(header::CACHE_CONTROL, "no-cache")],
+        Html(glossary::page(include_str!("../assets/glossary.html"))),
+    )
+        .into_response()
+}
+
 async fn dashboard_page() -> Response {
     (
         [(header::CACHE_CONTROL, "no-cache")],
@@ -6427,6 +6437,7 @@ async fn dashboard_asset(AxumPath(name): AxumPath<String>) -> Response {
         "quick-add.js" => ("text/javascript", include_str!("../assets/quick-add.js")),
         "time-report.js" => ("text/javascript", include_str!("../assets/time-report.js")),
         "time-report.css" => ("text/css", include_str!("../assets/time-report.css")),
+        "glossary.css" => ("text/css", include_str!("../assets/glossary.css")),
         "space.html" => (
             "text/html; charset=utf-8",
             include_str!("../assets/space.html"),
@@ -6617,6 +6628,7 @@ mod knowledge_destination_tests {
             ("quick-add.js", "text/javascript"),
             ("time-report.js", "text/javascript"),
             ("time-report.css", "text/css"),
+            ("glossary.css", "text/css"),
             ("space.html", "text/html; charset=utf-8"),
             ("space.js", "text/javascript"),
             ("space.css", "text/css"),

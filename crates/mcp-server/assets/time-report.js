@@ -7,18 +7,14 @@ const state = {
   report: null,
   loadedQuery: null,
   dirty: false,
-  showSignals: false,
+  mode: "days",
+  weekStart: null,
+  opened: null,
+  collapsed: new Set(),
+  lines: [],
   aiWritten: new Set(),
 };
 const MAX_DAYS = 31;
-
-// Rows with only session start/stop pings carry no work; hide them unless asked.
-const sessionOnly = (row) =>
-  row.flags.includes("lifecycle_only") && row.override_minutes == null;
-const visibleRows = (day) =>
-  state.showSignals ? day.rows : day.rows.filter((row) => !sessionOnly(row));
-const reportRows = (day) => day.rows.filter((row) => !sessionOnly(row));
-const rowId = (row) => `${row.date}\u001f${row.key}`;
 
 function el(tag, className = "", text = "") {
   const node = document.createElement(tag);
@@ -90,32 +86,96 @@ function controlsQuery() {
 
 const rowMinutes = (row) => row.override_minutes ?? row.observed_minutes;
 const rowText = (row) => row.override_description ?? row.description;
-const hours = (minutes) =>
-  minutes == null ? "" : (Math.round(minutes / 15) / 4).toFixed(2);
-const dayLabel = (date) =>
-  new Date(`${date}T12:00:00`).toLocaleDateString(undefined, {
+const fn = (value) => String(Math.round(value * 100) / 100);
+const hoursOf = (minutes) => (minutes || 0) / 60;
+const fh = (minutes) => `${fn(hoursOf(minutes))} h`;
+const WEEK_TARGET_HOURS = 40;
+const OTHER = "Other";
+const NAMES = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+const parseDate = (date) => new Date(`${date}T12:00:00`);
+const shortDay = (date) =>
+  parseDate(date).toLocaleDateString(undefined, {
     weekday: "short",
     day: "numeric",
     month: "short",
   });
+const longDay = (date) =>
+  parseDate(date).toLocaleDateString(undefined, {
+    weekday: "long",
+    month: "short",
+    day: "numeric",
+  });
+const spaceOf = (row) => (row.space_path?.length ? row.space_path : [OTHER]);
+const pathText = (path) => path.join(" › ");
+const keyOf = (path) => path.join("\u001f");
 
 function rowSource(row) {
-  if (row.manual) return ["owner", "added by you"];
-  if (row.flags.includes("orphaned")) return ["owner", "your entry"];
-  if (state.aiWritten.has(rowId(row)) && row.override_minutes == null)
-    return ["ai", "AI-written text"];
-  if (row.override_minutes != null || row.override_description != null)
-    return ["owner", "edited by you"];
-  if (row.flags.includes("lifecycle_only"))
-    return ["signals", "session signals only"];
-  if (row.flags.includes("no_span"))
-    return ["estimate", "estimate · single update"];
-  return ["estimate", "estimate"];
+  if (row.manual) return ["you", "added by you"];
+  if (row.override_minutes != null) return ["edited", "edited"];
+  return ["", "estimate"];
 }
+
+// Parse "1.5", "1,5", "45m", "1h30" into hours; null when it is not a number.
+function parseHours(text) {
+  const value = text.trim().toLowerCase().replace(",", ".");
+  if (value === "") return 0;
+  if (/^\d+(\.\d+)?$/.test(value)) return Number(value);
+  const found = parseDurations(text);
+  return found.length === 1 && found[0].text === text.trim()
+    ? found[0].minutes / 60
+    : null;
+}
+
+// ---- Space tree built from rows ----
+
+const sumRows = (rows) =>
+  rows.reduce((total, row) => total + (rowMinutes(row) || 0), 0);
+
+function buildTree(rows) {
+  const root = { name: "", key: "", depth: -1, kids: [], rows: [] };
+  for (const row of rows) {
+    const path = spaceOf(row);
+    let node = root;
+    path.forEach((name, index) => {
+      let next = node.kids.find((item) => item.name === name);
+      if (!next) {
+        next = {
+          name,
+          key: keyOf(path.slice(0, index + 1)),
+          path: path.slice(0, index + 1),
+          depth: index,
+          kids: [],
+          rows: [],
+        };
+        node.kids.push(next);
+      }
+      node = next;
+    });
+    node.rows.push(row);
+  }
+  const total = (node) =>
+    sumRows(node.rows) + node.kids.reduce((s, kid) => s + total(kid), 0);
+  const order = (node) => {
+    node.kids.sort(
+      (a, b) =>
+        (a.name === OTHER && !a.depth) - (b.name === OTHER && !b.depth) ||
+        total(b) - total(a) ||
+        a.name.localeCompare(b.name),
+    );
+    node.kids.forEach(order);
+  };
+  order(root);
+  return root;
+}
+
+const nodeRows = (node) => [
+  ...node.rows,
+  ...node.kids.flatMap((kid) => nodeRows(kid)),
+];
 
 function markStale() {
   if (!state.report) return;
-  state.dirty = controlsQuery() !== state.loadedQuery;
+  state.dirty = state.mode === "days" && controlsQuery() !== state.loadedQuery;
   $("tr-stale").hidden = !state.dirty;
   $("tr-copy").disabled = state.dirty;
   $("tr-csv").disabled = state.dirty;
@@ -126,49 +186,14 @@ function setPreset(name) {
     item.setAttribute("aria-pressed", String(item.dataset.preset === name));
 }
 
-function renderTotals() {
-  const totals = new Map();
-  let rowCount = 0;
-  for (const day of state.report.days)
-    for (const row of reportRows(day)) {
-      rowCount += 1;
-      const minutes = rowMinutes(row) || 0;
-      const total = totals.get(row.project) || { minutes: 0, days: new Set() };
-      total.minutes += minutes;
-      if (minutes > 0) total.days.add(row.date);
-      totals.set(row.project, total);
-    }
-  let all = 0;
-  const rows = [...totals]
-    .sort((a, b) => b[1].minutes - a[1].minutes)
-    .map(([project, total]) => {
-      all += total.minutes;
-      const tr = el("tr");
-      tr.append(
-        el("td", "", project),
-        el("td", "num", hours(total.minutes)),
-        el("td", "num", String(total.days.size)),
-      );
-      return tr;
-    });
-  const sum = el("tr", "tr-sum");
-  sum.append(el("th", "", "Total"), el("td", "num", hours(all)), el("td"));
-  $("tr-totals").replaceChildren(...rows, sum);
-  $("tr-copy").textContent = `Copy ${rowCount} row${rowCount === 1 ? "" : "s"}`;
-}
-
-function flash(status, text, isError = false) {
+function say(text, isError = false) {
+  const status = $("tr-status");
   status.classList.toggle("is-error", isError);
   status.replaceChildren(text);
-  if (!isError)
-    setTimeout(() => {
-      if (status.textContent === text) status.textContent = "";
-    }, 3000);
 }
 
-async function saveRow(row, minutes, description, status) {
-  status.classList.remove("is-error");
-  status.textContent = "Saving…";
+async function saveRow(row, minutes, description = row.override_description) {
+  say("Saving…");
   try {
     await api("/api/v2/time-report/override", {
       method: "PUT",
@@ -183,36 +208,126 @@ async function saveRow(row, minutes, description, status) {
     row.override_description = description;
     return true;
   } catch (error) {
-    status.classList.add("is-error");
-    const retry = button("Retry", "link-button");
-    retry.addEventListener("click", () =>
-      saveRow(row, minutes, description, status).then(
-        (ok) => ok && refreshRow(row, "Saved"),
-      ),
-    );
-    status.replaceChildren(`Not saved: ${error.message}. `, retry);
+    say(`Not saved: ${error.message}`, true);
     return false;
   }
 }
 
-// Replace one row in place so other rows keep their unsaved typing and focus.
-function refreshRow(row, message, focusSelector) {
-  const old = document.querySelector(`[data-row="${CSS.escape(rowId(row))}"]`);
-  if (!old) return;
-  const fresh = renderRow(row);
-  old.replaceWith(fresh);
-  renderTotals();
-  renderDayTotal(row.date);
-  if (message) flash(fresh.querySelector(".tr-saved"), message);
-  if (focusSelector) fresh.querySelector(focusSelector)?.focus();
+// Turn typed text into saved minutes. Returns the new minutes, or null when
+// nothing was saved (invalid, unchanged or the save failed).
+async function commitHours(row, input, show) {
+  const typed = parseHours(input.value);
+  if (typed == null || typed < 0 || typed > 24) {
+    input.setAttribute("aria-invalid", "true");
+    say("Use a number or a duration like 1.5, 45m or 1h30 (up to 24 h).", true);
+    input.value = show(rowMinutes(row));
+    setTimeout(() => input.removeAttribute("aria-invalid"), 1800);
+    return null;
+  }
+  input.removeAttribute("aria-invalid");
+  const minutes = Math.round((typed * 60) / 15) * 15;
+  if (minutes === Math.round(rowMinutes(row) / 15) * 15) {
+    input.value = show(rowMinutes(row));
+    return null;
+  }
+  if (!(await saveRow(row, minutes))) return null;
+  input.value = show(minutes);
+  say(
+    minutes / 60 !== typed
+      ? `Saved. Rounded to ${fh(minutes)}. Marked as edited.`
+      : "Saved. Marked as edited.",
+  );
+  return minutes;
 }
 
-async function rewrite(date, keys, trigger, status, force = false) {
+// ---- Days view ----
+
+const chevron = () => {
+  const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  svg.setAttribute("width", "10");
+  svg.setAttribute("height", "10");
+  svg.setAttribute("viewBox", "0 0 10 10");
+  svg.setAttribute("aria-hidden", "true");
+  const path = document.createElementNS("http://www.w3.org/2000/svg", "path");
+  path.setAttribute("d", "M3 1l4 4-4 4");
+  path.setAttribute("fill", "none");
+  path.setAttribute("stroke", "currentColor");
+  path.setAttribute("stroke-width", "1.6");
+  svg.append(path);
+  return svg;
+};
+
+function updatePill(row, pill) {
+  const [kind, label] = rowSource(row);
+  pill.className = `pill ${kind}`.trim();
+  pill.textContent = label;
+}
+
+const rowId = (row) => `${row.date}\u001f${row.key}`;
+
+// The description is plain text; a click turns it into a textarea.
+function descriptionView(row) {
+  const wrap = el("span", "desc");
+  const show = () => {
+    const edit = button(rowText(row) || "(no description)", "d tr-desc");
+    edit.disabled = !state.csrf;
+    edit.title = "Click to edit";
+    edit.addEventListener("click", () => {
+      const area = el("textarea", "tr-desc-edit");
+      area.rows = 2;
+      area.value = rowText(row);
+      area.setAttribute(
+        "aria-label",
+        `Description for ${pathText(spaceOf(row))}, ${shortDay(row.date)}`,
+      );
+      let done = false;
+      const finish = async (save) => {
+        if (done) return;
+        done = true;
+        const value = area.value.trim();
+        if (save && value !== rowText(row).trim()) {
+          if (await saveRow(row, row.override_minutes, value || null)) {
+            state.aiWritten.delete(rowId(row));
+            say("Saved.");
+          }
+        }
+        wrap.replaceChildren();
+        show();
+      };
+      area.addEventListener("keydown", (event) => {
+        if (event.key === "Enter" && !event.shiftKey) {
+          event.preventDefault();
+          void finish(true);
+        }
+        if (event.key === "Escape") void finish(false);
+      });
+      area.addEventListener("blur", () => void finish(true));
+      edit.replaceWith(area);
+      area.focus();
+    });
+    wrap.append(edit);
+    if (row.override_description != null && row.description) {
+      const restore = button("restore original", "link-button tr-reset");
+      restore.disabled = !state.csrf;
+      restore.addEventListener("click", async () => {
+        if (await saveRow(row, row.override_minutes, null)) {
+          state.aiWritten.delete(rowId(row));
+          say("Original text restored.");
+          wrap.replaceChildren();
+          show();
+        }
+      });
+      wrap.append(" ", restore);
+    }
+  };
+  show();
+  return wrap;
+}
+
+async function rewrite(date, keys, trigger, force = false) {
   const label = trigger.textContent;
   trigger.disabled = true;
   trigger.textContent = "Rewriting…";
-  status.classList.remove("is-error");
-  status.textContent = "";
   const day = state.report.days.find((item) => item.date === date);
   const before = new Map(
     day.rows.map((row) => [row.key, row.override_description]),
@@ -230,99 +345,112 @@ async function rewrite(date, keys, trigger, status, force = false) {
       state.aiWritten.add(rowId(row));
       changed.push(row);
     }
-    for (const row of changed) refreshRow(row);
-    trigger.disabled = false;
-    trigger.textContent = label;
+    renderDays();
     const kept = result.skipped_keys?.length || 0;
     const undo = button("Undo", "link-button");
     undo.addEventListener("click", async () => {
       for (const row of changed) {
         const previous = before.get(row.key) ?? null;
-        if (await saveRow(row, row.override_minutes, previous, status)) {
+        if (await saveRow(row, row.override_minutes, previous))
           state.aiWritten.delete(rowId(row));
-          refreshRow(row);
-        }
       }
-      flash(status, "Rewrite undone.");
+      renderDays();
+      say("Rewrite undone.");
     });
-    status.replaceChildren(
+    say(
       `Rewrote ${changed.length} with ${result.model}.${kept ? ` Kept ${kept} you wrote or beyond the limit.` : ""} `,
-      undo,
     );
+    $("tr-status").append(undo);
     setTimeout(() => undo.remove(), 30000);
   } catch (error) {
     trigger.disabled = false;
     trigger.textContent = label;
-    status.classList.add("is-error");
-    status.textContent = `Not rewritten: ${error.message}`;
+    say(`Not rewritten: ${error.message}`, true);
   }
 }
 
-function renderRow(row) {
-  const [source, sourceLabel] = rowSource(row);
-  const item = el("li", "tr-row");
-  item.dataset.row = rowId(row);
-  item.dataset.source = source;
-  const name = `${row.project}${row.work_item ? ` #${row.work_item}` : ""}, ${dayLabel(row.date)}`;
-
-  const head = el("div", "tr-row-head");
-  head.append(el("strong", "", row.project));
-  if (row.work_item) head.append(el("span", "tr-tag", `#${row.work_item}`));
-  head.append(el("span", "tr-source", sourceLabel));
+function entryRow(row, label, depth) {
+  const item = el("div", "er");
+  item.style.setProperty("--d", String(depth));
+  item.dataset.row = `${row.date}\u001f${row.key}`;
+  const text = el("div", "tx");
+  if (label) text.append(el("b", "", label), " ");
+  text.append(descriptionView(row));
+  if (spaceOf(row)[0] === OTHER)
+    text.append(el("span", "hint", "not placed yet · still counts"));
   if (row.event_ids.length && !row.manual) {
     const evidence = el(
       "a",
       "tr-evidence",
-      `Show activity (${row.event_ids.length})`,
+      `activity (${row.event_ids.length})`,
     );
     evidence.href = `/?date=${row.date}`;
     evidence.target = "_blank";
     evidence.rel = "noopener";
     evidence.setAttribute(
       "aria-label",
-      `Show ${row.event_ids.length} activity updates for ${name} in a new tab`,
+      `Show ${row.event_ids.length} activity updates for ${longDay(row.date)} in a new tab`,
     );
-    head.append(evidence);
+    text.append(" ", evidence);
   }
-
-  const fields = el("div", "tr-row-fields");
-  const hoursLabel = el("label", "field tr-hours", "Hours");
-  const hoursInput = el("input");
-  hoursInput.type = "number";
-  hoursInput.inputMode = "decimal";
-  hoursInput.min = "0";
-  hoursInput.max = "24";
-  hoursInput.step = "0.25";
-  hoursInput.value = hours(rowMinutes(row));
-  hoursInput.disabled = !state.csrf;
-  hoursInput.setAttribute("aria-label", `Hours for ${name}`);
-  hoursLabel.append(hoursInput);
-  if (row.override_minutes != null && row.observed_minutes != null)
-    hoursLabel.append(
-      el("span", "tr-estimate", `est. ${hours(row.observed_minutes)} h`),
+  const input = el("input", "hin");
+  input.type = "text";
+  input.inputMode = "decimal";
+  input.value = fh(rowMinutes(row));
+  input.disabled = !state.csrf;
+  input.setAttribute(
+    "aria-label",
+    `Hours for ${label || pathText(spaceOf(row))}, ${shortDay(row.date)}`,
+  );
+  const pill = el("span", "");
+  updatePill(row, pill);
+  const slot = el("span", "pl");
+  const reset = button("reset", "link-button tr-reset");
+  const syncReset = () => {
+    reset.hidden = !(
+      row.override_minutes != null &&
+      row.observed_minutes != null &&
+      !row.manual
     );
-  const textLabel = el("label", "field tr-text", "Description");
-  const text = el("textarea");
-  text.rows = 2;
-  text.value = rowText(row);
-  text.disabled = !state.csrf;
-  text.setAttribute("aria-label", `Description for ${name}`);
-  textLabel.append(text);
-
-  const actions = el("div", "tr-row-actions");
-  const status = el("span", "subtle tr-saved");
-  status.setAttribute("aria-live", "polite");
-  const rewriteButton = button("Rewrite with AI", "quiet");
-  rewriteButton.disabled =
+  };
+  reset.disabled = !state.csrf;
+  reset.title = "Use the estimated hours again";
+  reset.setAttribute(
+    "aria-label",
+    `Use estimated hours for ${label || pathText(spaceOf(row))}, ${shortDay(row.date)}`,
+  );
+  reset.addEventListener("click", async () => {
+    if (!(await saveRow(row, null))) return;
+    input.value = fh(rowMinutes(row));
+    updatePill(row, pill);
+    syncReset();
+    say("Estimate restored.");
+    refreshDays();
+  });
+  syncReset();
+  slot.append(pill, reset);
+  input.addEventListener("focus", () => input.select());
+  input.addEventListener("keydown", (event) => {
+    if (event.key === "Enter") input.blur();
+    if (event.key === "Escape") {
+      input.value = fh(rowMinutes(row));
+      input.blur();
+    }
+  });
+  input.addEventListener("change", async () => {
+    if ((await commitHours(row, input, fh)) != null) {
+      updatePill(row, pill);
+      syncReset();
+      refreshDays();
+    }
+  });
+  const ai = button("Rewrite with AI", "quiet tr-ai");
+  ai.disabled =
     !state.csrf ||
     row.manual ||
     !row.event_ids.length ||
     row.flags.includes("lifecycle_only");
-  rewriteButton.setAttribute(
-    "aria-label",
-    `Rewrite description for ${name} with AI`,
-  );
-  rewriteButton.addEventListener("click", () => {
+  ai.addEventListener("click", () => {
     const own =
       row.override_description != null && !state.aiWritten.has(rowId(row));
     if (
@@ -330,174 +458,399 @@ function renderRow(row) {
       !window.confirm("Replace the description you wrote with an AI rewrite?")
     )
       return;
-    void rewrite(row.date, [row.key], rewriteButton, status, own);
+    void rewrite(row.date, [row.key], ai, own);
   });
-  actions.append(rewriteButton);
-  if (row.manual) {
-    const undo = button("Undo", "link-button");
-    undo.disabled = !state.csrf;
-    undo.setAttribute("aria-label", `Undo the entry added by you: ${name}`);
-    undo.addEventListener("click", async () => {
-      try {
-        await removeManual(row.event_ids[0]);
-        await load();
-      } catch (error) {
-        flash(status, `Not removed: ${error.message}`, true);
-      }
-    });
-    actions.append(undo);
-  }
-  if (row.override_minutes != null && row.observed_minutes != null) {
-    const resetHours = button("Use estimated hours", "link-button");
-    resetHours.disabled = !state.csrf;
-    resetHours.addEventListener("click", async () => {
-      if (await saveRow(row, null, row.override_description, status))
-        refreshRow(row, "Estimate restored.", "input");
-    });
-    actions.append(resetHours);
-  }
-  if (row.override_description != null && row.description) {
-    const resetText = button("Restore original text", "link-button");
-    resetText.disabled = !state.csrf;
-    resetText.addEventListener("click", async () => {
-      if (await saveRow(row, row.override_minutes, null, status)) {
-        state.aiWritten.delete(rowId(row));
-        refreshRow(row, "Original text restored.", "textarea");
-      }
-    });
-    actions.append(resetText);
-  }
-  actions.append(status);
-  fields.append(hoursLabel, textLabel, actions);
-
-  const commitHours = async () => {
-    const value = hoursInput.value.trim();
-    const typed = value === "" ? 0 : Number(value);
-    if (!Number.isFinite(typed) || typed < 0 || typed > 24) {
-      hoursInput.setAttribute("aria-invalid", "true");
-      flash(status, "Hours must be between 0 and 24.", true);
-      return;
-    }
-    hoursInput.removeAttribute("aria-invalid");
-    const minutes = Math.round((typed * 60) / 15) * 15;
-    if (hours(minutes) === hours(rowMinutes(row))) {
-      hoursInput.value = hours(rowMinutes(row));
-      return;
-    }
-    const note =
-      value === ""
-        ? "Set to 0 h."
-        : minutes / 60 !== typed
-          ? `Rounded to ${hours(minutes)} h.`
-          : "Saved";
-    if (await saveRow(row, minutes, row.override_description, status))
-      refreshRow(row, note, "input");
-  };
-  const commitText = async () => {
-    const value = text.value.trim();
-    if (value === rowText(row).trim()) return;
-    if (await saveRow(row, row.override_minutes, value || null, status)) {
-      state.aiWritten.delete(rowId(row));
-      refreshRow(row, "Saved");
-    }
-  };
-  hoursInput.addEventListener("change", commitHours);
-  text.addEventListener("change", commitText);
-  item.append(head, fields);
+  item.append(text, input, slot, ai);
   return item;
 }
 
-function renderDayTotal(date) {
-  const day = state.report.days.find((item) => item.date === date);
-  const node = document.querySelector(`[data-day-total="${date}"]`);
-  if (!day || !node) return;
-  const reported = reportRows(day).reduce(
-    (sum, row) => sum + (rowMinutes(row) || 0),
-    0,
-  );
-  node.textContent = `Reported ${hours(reported)} h · agents active about ${hours(day.observed_minutes)} h`;
+function nodeDays(node, date) {
+  const single = !node.kids.length && node.rows.length === 1;
+  if (single) return [entryRow(node.rows[0], node.name, node.depth)];
+  const id = `${date}\u001f${node.key}`;
+  const open = !state.collapsed.has(id);
+  const head = el("div", "nh");
+  head.style.setProperty("--d", String(node.depth));
+  const toggle = button("", "tg");
+  toggle.append(chevron(), node.name);
+  toggle.setAttribute("aria-expanded", String(open));
+  toggle.dataset.node = id;
+  const sub = el("span", "hs", fh(sumRows(nodeRows(node))));
+  sub.dataset.nodeSum = id;
+  head.append(toggle, sub);
+  const out = [head];
+  if (open) {
+    for (const row of node.rows) out.push(entryRow(row, "", node.depth + 1));
+    for (const kid of node.kids) out.push(...nodeDays(kid, date));
+  }
+  return out;
 }
+
+function daySummary(day) {
+  const rows = workRows(day);
+  const mine = sumRows(rows.filter((row) => row.manual));
+  const summary = el("span", "ds");
+  summary.append(
+    "Reported ",
+    el("b", "", fh(sumRows(rows))),
+    " · agents active about ",
+    el("b", "", fh(day.observed_minutes)),
+    " · added by you ",
+    el("b", "", fh(mine)),
+  );
+  return summary;
+}
+
+// Update sums in place so other rows keep their focus and typing.
+function refreshDays() {
+  for (const section of document.querySelectorAll("[data-day-section]")) {
+    const day = state.report.days.find(
+      (item) => item.date === section.dataset.daySection,
+    );
+    const old = section.querySelector(".ds");
+    if (day && old) old.replaceWith(daySummary(day));
+    if (!day) continue;
+    const tree = buildTree(workRows(day));
+    const find = (node) => [node, ...node.kids.flatMap(find)];
+    for (const node of tree.kids.flatMap(find)) {
+      const target = section.querySelector(
+        `[data-node-sum="${CSS.escape(`${day.date}\u001f${node.key}`)}"]`,
+      );
+      if (target) target.textContent = fh(sumRows(nodeRows(node)));
+    }
+  }
+  renderRange();
+}
+
+function renderDays() {
+  const report = state.report;
+  const days = report.days
+    .filter((day) => workRows(day).length)
+    .sort((a, b) => b.date.localeCompare(a.date));
+  if (!state.opened) {
+    state.opened = new Set(days.slice(0, 2).map((day) => day.date));
+  }
+  const sections = days.map((day) => {
+    const open = state.opened.has(day.date);
+    const section = el("section", "day");
+    section.id = `day-${day.date}`;
+    section.dataset.daySection = day.date;
+    const head = button("", "dh");
+    head.setAttribute("aria-expanded", String(open));
+    head.dataset.day = day.date;
+    head.append(el("span", "dn", longDay(day.date)), daySummary(day));
+    const headRow = el("div", "dhr");
+    const rewriteDay = button("Rewrite day with AI", "quiet tr-ai");
+    rewriteDay.disabled = !state.csrf;
+    rewriteDay.setAttribute(
+      "aria-label",
+      `Rewrite descriptions for ${shortDay(day.date)} with AI`,
+    );
+    rewriteDay.addEventListener("click", () =>
+      rewrite(day.date, [], rewriteDay),
+    );
+    headRow.append(head, rewriteDay);
+    section.append(headRow);
+    if (open) {
+      const body = el("div", "dbody");
+      body.append(
+        ...buildTree(workRows(day)).kids.flatMap((kid) =>
+          nodeDays(kid, day.date),
+        ),
+      );
+      if (day.excluded_events)
+        body.append(
+          el(
+            "p",
+            "subtle",
+            `${day.excluded_events} updates left out by your filter.`,
+          ),
+        );
+      if (day.truncated)
+        body.append(
+          el(
+            "p",
+            "notice",
+            "This day has more activity than one report reads; hours may be low.",
+          ),
+        );
+      section.append(body);
+    }
+    return section;
+  });
+  $("tr-body").replaceChildren(...sections);
+  say(
+    days.length
+      ? `${days.length} days with work. Hours leave out gaps over ${report.idle_gap_minutes} minutes and count parallel sessions once.`
+      : `No recorded work between ${report.from} and ${report.to}. Try another period or check Leave out projects.`,
+  );
+}
+
+// ---- Week view ----
+
+const mondayOf = (date) => {
+  const day = new Date(date);
+  day.setDate(day.getDate() - ((day.getDay() + 6) % 7));
+  return day;
+};
+const addDays = (date, count) => {
+  const next = new Date(date);
+  next.setDate(next.getDate() + count);
+  return next;
+};
+const weekDates = () =>
+  NAMES.map((_, index) => iso(addDays(state.weekStart, index)));
+
+// Rows shown in the grid: [{node, own}]. A page with pages below it is a sum
+// row; its own hours sit on a "General" row under it.
+function weekLines(tree) {
+  const lines = [];
+  const walk = (node) => {
+    const parent = node.kids.length > 0;
+    lines.push({ node, own: !parent });
+    if (parent && !state.collapsed.has(`week\u001f${node.key}`)) {
+      if (node.rows.some((row) => rowMinutes(row) != null))
+        lines.push({ node, own: true, general: true });
+      node.kids.forEach(walk);
+    }
+  };
+  tree.kids.forEach(walk);
+  return lines;
+}
+
+const cellRows = (line, date) =>
+  (line.own ? line.node.rows : nodeRows(line.node)).filter(
+    (row) => rowMinutes(row) != null && (date == null || row.date === date),
+  );
+
+function weekCell(line, date, index) {
+  const cell = el("td", index > 4 ? "we" : "");
+  cell.dataset.line = line.id;
+  cell.dataset.date = date;
+  const rows = cellRows(line, date);
+  if (!rows.length) {
+    cell.append(el("span", "zero", "–"));
+  } else if (line.own && rows.length === 1) {
+    const row = rows[0];
+    const input = el("input", "wi");
+    input.type = "text";
+    input.inputMode = "decimal";
+    input.value = fn(hoursOf(rowMinutes(row)));
+    input.disabled = !state.csrf;
+    input.setAttribute(
+      "aria-label",
+      `${pathText(spaceOf(row))} ${shortDay(date)} hours`,
+    );
+    input.addEventListener("focus", () => {
+      input.select();
+      $("tr-week-help").textContent =
+        `Editing ${pathText(spaceOf(row))}, ${shortDay(date)}. Enter saves, Esc cancels. Changed estimates are marked edited.`;
+    });
+    input.addEventListener("blur", () => {
+      $("tr-week-help").textContent = "";
+    });
+    input.addEventListener("keydown", (event) => {
+      if (event.key === "Enter") input.blur();
+      if (event.key === "Escape") {
+        input.value = fn(hoursOf(rowMinutes(row)));
+        input.blur();
+      }
+    });
+    input.addEventListener("change", async () => {
+      const show = (minutes) => fn(hoursOf(minutes));
+      if ((await commitHours(row, input, show)) != null) refreshWeek();
+    });
+    cell.append(input);
+  } else {
+    const go = button(fn(hoursOf(sumRows(rows))), "wv");
+    go.dataset.go = date;
+    if (line.own) go.append(el("small", "", `×${rows.length}`));
+    go.title = `${line.own ? `${rows.length} entries` : "Several rows"} · open ${shortDay(date)} in Days`;
+    go.setAttribute(
+      "aria-label",
+      `${pathText(line.node.path)} ${shortDay(date)}: ${fn(hoursOf(sumRows(rows)))} hours, open in Days`,
+    );
+    cell.append(go);
+  }
+  return cell;
+}
+
+function renderWeek() {
+  const dates = weekDates();
+  const today = iso(new Date());
+  const rows = workRowsOf(state.report);
+  const tree = buildTree(rows);
+  const lines = weekLines(tree);
+  lines.forEach((line, index) => (line.id = String(index)));
+  state.lines = lines;
+  const table = el("table");
+  const head = el("tr");
+  const space = el("th", "nm", "Space");
+  space.scope = "col";
+  head.append(space);
+  dates.forEach((date, index) => {
+    const th = el(
+      "th",
+      date === today ? "today" : "",
+      `${NAMES[index]} ${parseDate(date).getDate()}`,
+    );
+    th.scope = "col";
+    head.append(th);
+  });
+  const totalHead = el("th", "tot", "Total");
+  totalHead.scope = "col";
+  head.append(totalHead);
+  const thead = el("thead");
+  thead.append(head);
+  table.append(thead);
+  const body = el("tbody");
+  for (const line of lines) {
+    const tr = el("tr", line.own ? "" : "ag");
+    const name = el("th", "nm");
+    name.scope = "row";
+    name.style.setProperty(
+      "--d",
+      String(line.general ? line.node.depth + 1 : line.node.depth),
+    );
+    if (line.general) {
+      name.append(el("span", "gen", "General"));
+    } else if (line.node.kids.length) {
+      const toggle = button("", "tg");
+      toggle.append(chevron(), line.node.name);
+      const id = `week\u001f${line.node.key}`;
+      toggle.setAttribute("aria-expanded", String(!state.collapsed.has(id)));
+      toggle.dataset.node = id;
+      name.append(toggle);
+    } else {
+      name.append(el("span", "leaf", line.node.name));
+    }
+    if (line.node.name === OTHER && !line.node.depth && !line.general)
+      name.append(el("span", "hint", "not placed yet"));
+    tr.append(name);
+    dates.forEach((date, index) => tr.append(weekCell(line, date, index)));
+    const total = el("td", "tot", fn(hoursOf(sumRows(cellRows(line)))));
+    total.dataset.lineTotal = line.id;
+    tr.append(total);
+    body.append(tr);
+  }
+  table.append(body);
+  const foot = el("tfoot");
+  const footRow = el("tr");
+  const all = el("th", "nm", "All");
+  all.scope = "row";
+  footRow.append(all);
+  dates.forEach((date) => {
+    const cell = el("td");
+    cell.dataset.colTotal = date;
+    footRow.append(cell);
+  });
+  const grand = el("td", "tot");
+  grand.id = "tr-grand";
+  footRow.append(grand);
+  foot.append(footRow);
+  table.append(foot);
+  const wrap = el("div", "wk");
+  wrap.append(table);
+  const target = el("div", "tgt");
+  target.append(el("span", ""), el("span", "bar2"));
+  target.lastChild.append(el("i"));
+  target.firstChild.id = "tr-target";
+  const help = el("div", "wh");
+  help.id = "tr-week-help";
+  help.setAttribute("aria-live", "polite");
+  $("tr-body").replaceChildren(wrap, target, help);
+  refreshWeek();
+  say(
+    rows.length
+      ? ""
+      : `No recorded work in the week of ${dates[0]}. Use the arrows to look at another week.`,
+  );
+}
+
+function refreshWeek() {
+  const rows = workRowsOf(state.report);
+  for (const cell of document.querySelectorAll("td[data-line]")) {
+    const line = state.lines[Number(cell.dataset.line)];
+    const found = cellRows(line, cell.dataset.date);
+    const go = cell.querySelector(".wv");
+    if (go) go.firstChild.textContent = fn(hoursOf(sumRows(found)));
+  }
+  for (const total of document.querySelectorAll("[data-line-total]"))
+    total.textContent = fn(
+      hoursOf(sumRows(cellRows(state.lines[Number(total.dataset.lineTotal)]))),
+    );
+  for (const total of document.querySelectorAll("[data-col-total]")) {
+    const minutes = sumRows(
+      rows.filter((row) => row.date === total.dataset.colTotal),
+    );
+    total.textContent = minutes ? fn(hoursOf(minutes)) : "–";
+  }
+  const week = hoursOf(sumRows(rows));
+  $("tr-grand").textContent = fn(week);
+  const target = $("tr-target");
+  target.replaceChildren();
+  target.append(
+    el("b", "", `${fn(week)} of ${WEEK_TARGET_HOURS} h`),
+    " this week",
+  );
+  if (week > WEEK_TARGET_HOURS) target.append(" · over target");
+  else if (week < WEEK_TARGET_HOURS)
+    target.append(` · ${fn(WEEK_TARGET_HOURS - week)} h left`);
+  target.nextSibling.firstChild.style.width = `${Math.min(100, (week / WEEK_TARGET_HOURS) * 100)}%`;
+  renderRange();
+}
+
+// ---- Loading, modes and export ----
+
+// Rows with only session start/stop pings carry no work.
+const sessionOnly = (row) =>
+  row.flags.includes("lifecycle_only") && row.override_minutes == null;
+const workRows = (day) => day.rows.filter((row) => !sessionOnly(row));
+const workRowsOf = (report) => report.days.flatMap(workRows);
 
 function render() {
   const report = state.report;
-  const shownDays = report.days.filter((day) => visibleRows(day).length);
-  $("tr-locked").hidden = Boolean(state.csrf) || !shownDays.length;
-  $("tr-summary").hidden = !shownDays.length;
+  const rows = workRowsOf(report);
+  $("tr-locked").hidden = Boolean(state.csrf) || !rows.length;
+  $("tr-bar").hidden = false;
+  $("tr-controls").hidden = state.mode !== "days";
+  $("tr-week-nav").hidden = state.mode !== "week";
+  $("tr-mode-days").setAttribute("aria-pressed", String(state.mode === "days"));
+  $("tr-mode-week").setAttribute("aria-pressed", String(state.mode === "week"));
   state.dirty = false;
   $("tr-stale").hidden = true;
   $("tr-copy").disabled = false;
   $("tr-csv").disabled = false;
-  renderTotals();
-  const hidden = report.days.reduce(
-    (count, day) => count + day.rows.filter(sessionOnly).length,
-    0,
-  );
-  const toggle = $("tr-signals");
-  toggle.hidden = hidden === 0;
-  toggle.textContent = state.showSignals
-    ? "Hide session-only rows"
-    : `Show ${hidden} session-only row${hidden === 1 ? "" : "s"}`;
-  const days = shownDays.map((day) => {
-    const section = el("section", "card tr-day");
-    const head = el("div", "tr-day-head");
-    const titles = el("div", "tr-day-title");
-    titles.append(
-      el(
-        "h3",
-        "",
-        new Date(`${day.date}T12:00:00`).toLocaleDateString(undefined, {
-          weekday: "long",
-          month: "short",
-          day: "numeric",
-        }),
-      ),
-    );
-    const total = el("span", "subtle");
-    total.dataset.dayTotal = day.date;
-    titles.append(total);
-    const dayStatus = el("span", "subtle tr-saved");
-    dayStatus.setAttribute("aria-live", "polite");
-    const rewriteDay = button("Rewrite day with AI", "quiet");
-    rewriteDay.disabled = !state.csrf;
-    rewriteDay.setAttribute(
-      "aria-label",
-      `Rewrite descriptions for ${dayLabel(day.date)} with AI`,
-    );
-    rewriteDay.addEventListener("click", () =>
-      rewrite(day.date, [], rewriteDay, dayStatus),
-    );
-    const dayActions = el("div", "tr-day-actions");
-    dayActions.append(rewriteDay, dayStatus);
-    head.append(titles, dayActions);
-    const list = el("ul", "tr-rows");
-    list.append(...visibleRows(day).map(renderRow));
-    section.append(head, list);
-    if (day.excluded_events)
-      section.append(
-        el(
-          "p",
-          "subtle",
-          `${day.excluded_events} updates left out by your filter.`,
-        ),
-      );
-    if (day.truncated)
-      section.append(
-        el(
-          "p",
-          "notice",
-          "This day has more activity than one report reads; hours may be low.",
-        ),
-      );
-    return section;
-  });
-  $("tr-days").replaceChildren(...days);
-  for (const day of shownDays) renderDayTotal(day.date);
-  $("tr-status").textContent = shownDays.length
-    ? `${shownDays.length} days with work. Hours leave out gaps over ${report.idle_gap_minutes} minutes and count parallel sessions once.`
-    : `No recorded work between ${report.from} and ${report.to}. Try another period or check Leave out projects.`;
+  if (state.mode === "week") renderWeek();
+  else renderDays();
+  renderRange();
+}
+
+function renderRange() {
+  if (!state.report) return;
+  const rows = workRowsOf(state.report);
+  const range =
+    state.mode === "week"
+      ? `${shortDay(iso(state.weekStart))} – ${shortDay(iso(addDays(state.weekStart, 6)))}`
+      : `${state.report.from} – ${state.report.to}`;
+  const range_el = $("tr-range");
+  range_el.replaceChildren(`${range} · `, el("b", "", fh(sumRows(rows))));
+  $("tr-copy").textContent =
+    `Copy ${rows.length} row${rows.length === 1 ? "" : "s"}`;
+}
+
+function activeQuery() {
+  if (state.mode === "days") return controlsQuery();
+  return new URLSearchParams({
+    from: iso(state.weekStart),
+    to: iso(addDays(state.weekStart, 6)),
+    weekdays_only: "false",
+    exclude_projects: $("tr-exclude").value,
+  }).toString();
 }
 
 function validate() {
+  if (state.mode === "week") return true;
   const from = $("tr-from").value;
   const to = $("tr-to").value;
   const error = $("tr-form-error");
@@ -514,55 +867,143 @@ function validate() {
 async function load(event) {
   event?.preventDefault();
   if (!validate()) return;
-  const query = controlsQuery();
-  $("tr-status").textContent = "Loading…";
+  const query = activeQuery();
+  say("Loading…");
   try {
     state.report = await api(`/api/v2/time-report?${query}`);
     state.loadedQuery = query;
     render();
   } catch (error) {
     if (error.status === 401) return signedOut();
-    $("tr-status").textContent = `The report could not load: ${error.message}`;
+    say(`The report could not load: ${error.message}`, true);
   }
+}
+
+async function setMode(mode, afterLoad) {
+  if (state.mode === mode && !afterLoad) return;
+  state.mode = mode;
+  state.collapsed = new Set();
+  state.opened = null;
+  if (mode === "week") {
+    const anchor = $("tr-to").value ? parseDate($("tr-to").value) : new Date();
+    state.weekStart = state.weekStart || mondayOf(anchor);
+  }
+  await load();
+  afterLoad?.();
+}
+
+// Open one day of the week grid in Days view.
+async function goToDay(date) {
+  const start = iso(state.weekStart);
+  $("tr-from").value = start;
+  $("tr-to").value = iso(addDays(state.weekStart, 6));
+  $("tr-weekdays").checked = false;
+  setPreset(null);
+  await setMode("days", () => {
+    state.opened = new Set([...(state.opened || []), date]);
+    render();
+    const section = document.getElementById(`day-${date}`);
+    section?.scrollIntoView({ block: "start" });
+    section?.querySelector(".dh")?.focus();
+  });
 }
 
 function signedOut() {
   $("qa-card").hidden = true;
   $("tr-signin").hidden = false;
   $("tr-controls").hidden = true;
-  $("tr-summary").hidden = true;
+  $("tr-bar").hidden = true;
   $("tr-locked").hidden = true;
-  $("tr-days").replaceChildren();
+  $("tr-body").replaceChildren();
   $("tr-status").textContent = "";
 }
 
 async function copyTable() {
   const lines = [
-    ["Date", "Project", "Work item", "Hours", "Description"].join("\t"),
+    ["Date", "Space", "Project", "Work item", "Hours", "Description"].join(
+      "\t",
+    ),
   ];
   for (const day of state.report.days)
-    for (const row of reportRows(day))
+    for (const row of workRows(day))
       lines.push(
         [
           row.date,
+          row.space_path?.length ? pathText(row.space_path) : OTHER,
           row.project,
           row.work_item || "",
-          hours(rowMinutes(row)),
+          fn(hoursOf(rowMinutes(row))),
           rowText(row).replace(/\s+/g, " "),
         ].join("\t"),
       );
   try {
     await navigator.clipboard.writeText(lines.join("\n"));
-    $("tr-status").textContent =
-      `Copied ${lines.length - 1} rows. Paste them into your sheet.`;
+    say(`Copied ${lines.length - 1} rows. Paste them into your sheet.`);
   } catch {
-    $("tr-status").textContent =
-      "Clipboard access is unavailable; use Download CSV instead.";
+    say("Clipboard access is unavailable; use Download CSV instead.", true);
   }
 }
 
 function downloadCsv() {
   window.location.assign(`/api/v2/time-report?${state.loadedQuery}&format=csv`);
+}
+
+// ---- Glossary overlay ----
+
+const GLOSSARY = [
+  [
+    "Event",
+    'One thing an agent reported, like "fixed the unread count". Everything else is built from events.',
+  ],
+  [
+    "Space",
+    "Your knowledge base: pages for products and features, built from events and your own writing.",
+  ],
+  ["Product", "The top level of Space, such as Sweet Next."],
+  ["Feature", "A part inside a product, such as Chat."],
+  [
+    "From agents",
+    "Pages and entries that Claude Code or Codex created. Your own text is never overwritten.",
+  ],
+  [
+    "My notes",
+    "Lines you add yourself. A duration is optional; without one it is just a note.",
+  ],
+  ["Today's activity", "What agents sent that day, grouped by Space page."],
+  [
+    "Daily draft",
+    "A short readable summary of the day, built from activity and My notes.",
+  ],
+  [
+    "Time report",
+    "Hours per day or week, grouped like Space. Notes without hours are not counted.",
+  ],
+  [
+    "Estimate / edited / added by you",
+    "Estimate: guessed by agents. Edited: you changed the number. Added by you: you wrote it.",
+  ],
+  [
+    "Other",
+    "Entries that are not placed in Space yet. They still count in your hours.",
+  ],
+];
+let glossaryReturn = null;
+
+function openGlossary() {
+  glossaryReturn = document.activeElement;
+  $("gl-list").replaceChildren(
+    ...GLOSSARY.flatMap(([term, text]) => [
+      el("dt", "", term),
+      el("dd", "", text),
+    ]),
+  );
+  $("gl").hidden = false;
+  $("gl-close").focus();
+}
+
+function closeGlossary() {
+  $("gl").hidden = true;
+  glossaryReturn?.focus?.();
 }
 
 // ---- Quick add: a line such as "[Sweet CRM › Onboarding] customer call 45m" ----
@@ -1170,9 +1611,61 @@ async function boot() {
     $("tr-offline").hidden = true;
     void boot();
   });
-  $("tr-signals").addEventListener("click", () => {
-    state.showSignals = !state.showSignals;
-    render();
+  $("tr-mode-days").addEventListener("click", () => void setMode("days"));
+  $("tr-mode-week").addEventListener("click", () => void setMode("week"));
+  for (const [id, step] of [
+    ["tr-week-prev", -7],
+    ["tr-week-next", 7],
+  ])
+    $(id).addEventListener("click", () => {
+      state.weekStart = addDays(state.weekStart, step);
+      void load();
+    });
+  $("tr-body").addEventListener("click", (event) => {
+    const day = event.target.closest("[data-day]");
+    if (day) {
+      const date = day.dataset.day;
+      if (state.opened.has(date)) state.opened.delete(date);
+      else state.opened.add(date);
+      renderDays();
+      document.querySelector(`[data-day="${date}"]`)?.focus();
+      return;
+    }
+    const node = event.target.closest("[data-node]");
+    if (node) {
+      const id = node.dataset.node;
+      if (state.collapsed.has(id)) state.collapsed.delete(id);
+      else state.collapsed.add(id);
+      if (state.mode === "week") renderWeek();
+      else renderDays();
+      document.querySelector(`[data-node="${CSS.escape(id)}"]`)?.focus();
+      return;
+    }
+    const go = event.target.closest("[data-go]");
+    if (go) void goToDay(go.dataset.go);
+  });
+  $("tr-gloss").addEventListener("click", (event) => {
+    if (event.ctrlKey || event.metaKey || event.shiftKey) return;
+    event.preventDefault();
+    openGlossary();
+  });
+  $("gl-close").addEventListener("click", closeGlossary);
+  $("gl").addEventListener("keydown", (event) => {
+    if (event.key === "Escape") closeGlossary();
+    if (event.key === "Tab") {
+      const focusable = [...$("gl").querySelectorAll("a[href], button")];
+      const index = focusable.indexOf(document.activeElement);
+      const next =
+        focusable[
+          (index + (event.shiftKey ? -1 : 1) + focusable.length) %
+            focusable.length
+        ];
+      event.preventDefault();
+      next.focus();
+    }
+  });
+  $("gl").addEventListener("mousedown", (event) => {
+    if (event.target.id === "gl") closeGlossary();
   });
   try {
     const session = await api("/api/v2/auth/session");

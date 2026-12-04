@@ -7,7 +7,7 @@
 //! whose events are all session start/stop signals get no proposed time. Owner
 //! overrides are stored separately and never change the evidence.
 
-use crate::{daily::resolve_day, models::StoredLogEvent, store::Store};
+use crate::{daily::resolve_day, models::StoredLogEvent, space, store::Store};
 use anyhow::{Result, ensure};
 use chrono::{DateTime, Datelike, NaiveDate, Utc, Weekday};
 use rusqlite::{OptionalExtension, params};
@@ -65,6 +65,67 @@ pub struct TimeReportRow {
     pub override_description: Option<String>,
     /// Added by the owner by hand (`owner/manual`): fixed minutes, not observed.
     pub manual: bool,
+    /// Where this row sits in Space: product first, then each page below it.
+    /// Empty means not placed yet ("Other"). It still counts in the hours.
+    pub space_path: Vec<String>,
+}
+
+impl TimeReportRow {
+    /// The minutes that count: the owner's number, else the estimate or manual time.
+    pub fn minutes(&self) -> Option<i64> {
+        self.override_minutes.or(self.observed_minutes)
+    }
+}
+
+/// The Space page names for one event's details, product first. Groups are
+/// folders from imported notes and are left out. Empty when nothing matches.
+pub fn space_path(meta: &Value, snapshot: &space::Snapshot) -> Vec<String> {
+    let resolved = space::resolve(meta, snapshot);
+    let mut current = resolved.feature_id.or(resolved.product_id);
+    let mut names = Vec::new();
+    for _ in 0..64 {
+        let Some(node) = current.and_then(|id| snapshot.nodes.iter().find(|n| n.id == id)) else {
+            break;
+        };
+        if node.kind != "group" {
+            names.push(node.name.clone());
+        }
+        current = node.parent_id;
+    }
+    names.reverse();
+    names
+}
+
+/// Give every row of a day its Space path, using the first of its events that
+/// resolves. A manual entry that names a page Space no longer has keeps the
+/// path it was typed with.
+pub fn assign_space_paths(
+    day: &mut TimeReportDay,
+    events: &[StoredLogEvent],
+    snapshot: &space::Snapshot,
+) {
+    for row in &mut day.rows {
+        row.space_path = row
+            .event_ids
+            .iter()
+            .filter_map(|id| events.iter().find(|event| &event.id == id))
+            .find_map(|event| {
+                let path = space_path(&Value::Object(event.metadata.clone()), snapshot);
+                if !path.is_empty() {
+                    return Some(path);
+                }
+                let typed = event
+                    .metadata
+                    .get("space_path")
+                    .and_then(Value::as_array)?
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>();
+                (is_manual(event) && !typed.is_empty()).then_some(typed)
+            })
+            .unwrap_or_default();
+    }
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -180,6 +241,7 @@ fn manual_row(date: NaiveDate, event: &StoredLogEvent) -> TimeReportRow {
         override_minutes: None,
         override_description: None,
         manual: true,
+        space_path: Vec::new(),
     }
 }
 
@@ -474,6 +536,7 @@ pub fn build_day(
                 override_minutes: None,
                 override_description: None,
                 manual: false,
+                space_path: Vec::new(),
             }
         })
         .collect();
@@ -502,6 +565,7 @@ impl Store {
             "a time report covers at most {MAX_PERIOD_DAYS} days"
         );
         let conn = self.connect()?;
+        let snapshot = space::snapshot(self, workspace_id)?;
         let mut days = Vec::new();
         let mut date = from;
         while date <= to {
@@ -526,6 +590,7 @@ impl Store {
                     &filters,
                     events.truncated,
                 );
+                assign_space_paths(&mut day, &events.events, &snapshot);
                 let mut statement = conn.prepare(
                     "SELECT row_key, minutes, description FROM time_report_overrides WHERE workspace_id = ?1 AND local_date = ?2",
                 )?;
@@ -563,6 +628,7 @@ impl Store {
                             override_minutes: minutes,
                             override_description: description,
                             manual: false,
+                            space_path: Vec::new(),
                         });
                     }
                 }
@@ -635,7 +701,8 @@ pub fn to_csv(report: &TimeReport) -> String {
         }
     }
     // The byte-order mark lets Excel open non-ASCII text (å, ä, ö) correctly.
-    let mut out = String::from("\u{feff}date,project,work_item,hours,hours_source,description\n");
+    let mut out =
+        String::from("\u{feff}date,space,project,work_item,hours,hours_source,description\n");
     for day in &report.days {
         for row in day
             .rows
@@ -655,9 +722,15 @@ pub fn to_csv(report: &TimeReport) -> String {
                 .override_description
                 .as_deref()
                 .unwrap_or(&row.description);
+            let space = if row.space_path.is_empty() {
+                "Other".to_owned()
+            } else {
+                row.space_path.join(" > ")
+            };
             out.push_str(&format!(
-                "{},{},{},{},{},{}\n",
+                "{},{},{},{},{},{},{}\n",
                 row.date,
+                cell(&space),
                 cell(&row.project),
                 cell(row.work_item.as_deref().unwrap_or("")),
                 hours,
@@ -931,7 +1004,7 @@ mod tests {
         };
         let csv = to_csv(&report);
         assert!(
-            csv.contains("2026-11-04,app,,0.75,owner,\"Done, \"\"quoted\"\". =cmd.\""),
+            csv.contains("2026-11-04,Other,app,,0.75,owner,\"Done, \"\"quoted\"\". =cmd.\""),
             "{csv}"
         );
     }
@@ -968,7 +1041,8 @@ mod tests {
                 json!({"product": "Sweet CRM", "manual_minutes": 99, "manual_entry_deleted": true}),
             ),
         ];
-        let day = build_day(date(), &events, None, &PeriodFilters::default(), false);
+        let mut day = build_day(date(), &events, None, &PeriodFilters::default(), false);
+        assign_space_paths(&mut day, &events, &space::Snapshot::default());
         assert_eq!(day.observed_minutes, 20, "manual time is not agent time");
         assert_eq!(day.rows.len(), 2);
         let manual = day.rows.iter().find(|row| row.manual).unwrap();
@@ -987,7 +1061,7 @@ mod tests {
         };
         let csv = to_csv(&report);
         assert!(
-            csv.contains("Sweet CRM,Onboarding,0.75,manual,customer call"),
+            csv.contains("Sweet CRM > Onboarding,Sweet CRM,Onboarding,0.75,manual,customer call"),
             "{csv}"
         );
         assert!(csv.contains(",estimate,"), "{csv}");
@@ -1005,5 +1079,152 @@ mod tests {
         let day = build_day(date(), &events, None, &PeriodFilters::default(), false);
         assert!(day.rows.is_empty());
         assert_eq!(day.observed_minutes, 0);
+    }
+
+    fn node(id: i64, parent: Option<i64>, kind: &str, name: &str) -> space::Node {
+        space::Node {
+            id,
+            parent_id: parent,
+            kind: kind.to_owned(),
+            name: name.to_owned(),
+            name_norm: space::normalize(name),
+            created_at: "2026-01-01T00:00:00Z".to_owned(),
+            is_new: false,
+            origin: "written".to_owned(),
+            has_body: false,
+        }
+    }
+
+    fn snapshot() -> space::Snapshot {
+        space::Snapshot {
+            nodes: vec![
+                node(1, None, "group", "Products"),
+                node(2, Some(1), "product", "Sweet Next"),
+                node(3, Some(2), "feature", "Chat"),
+                node(4, Some(3), "feature", "Search"),
+                node(5, None, "product", "Log Inbox"),
+            ],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn rows_get_their_space_path_and_unknown_products_are_other() {
+        let at = |id: &str, time: &str, meta: Value| {
+            event(
+                id,
+                &format!("2026-11-04T{time}:00Z"),
+                "codex/a",
+                "work",
+                meta,
+            )
+        };
+        let events = vec![
+            at(
+                "a",
+                "08:00",
+                json!({"session_id": "1", "product": "Sweet Next", "feature": "Search"}),
+            ),
+            at(
+                "b",
+                "08:20",
+                json!({"session_id": "1", "product": "Sweet Next", "feature": "Search"}),
+            ),
+            at(
+                "c",
+                "09:00",
+                json!({"session_id": "2", "product": "log inbox"}),
+            ),
+            at(
+                "d",
+                "10:00",
+                json!({"session_id": "3", "product": "Mystery"}),
+            ),
+            at("e", "11:00", json!({"session_id": "4"})),
+            event(
+                "m",
+                "2026-11-04T12:00:00Z",
+                "owner/manual",
+                "call",
+                json!({"product": "Gone", "space_path": ["Gone", "Page"], "manual_minutes": 30}),
+            ),
+        ];
+        let mut day = build_day(date(), &events, None, &PeriodFilters::default(), false);
+        assign_space_paths(&mut day, &events, &snapshot());
+        let path = |project: &str| {
+            day.rows
+                .iter()
+                .find(|row| row.project == project)
+                .unwrap()
+                .space_path
+                .clone()
+        };
+        assert_eq!(
+            path("Sweet Next"),
+            ["Sweet Next", "Chat", "Search"],
+            "groups are skipped"
+        );
+        assert_eq!(path("log inbox"), ["Log Inbox"]);
+        assert!(path("Mystery").is_empty(), "unknown product is Other");
+        assert!(path("codex").is_empty(), "no product is Other");
+        assert_eq!(
+            path("Gone"),
+            ["Gone", "Page"],
+            "typed path kept for manual entries"
+        );
+    }
+
+    #[test]
+    fn week_sums_per_space_use_owner_hours_and_count_other() {
+        let at = |id: &str, hour: &str, session: &str, meta: Value| {
+            event(id, &format!("2026-11-04T{hour}:00Z"), "codex/a", "work", {
+                let mut meta = meta;
+                meta["session_id"] = json!(session);
+                meta
+            })
+        };
+        let day = |date: &str, events: Vec<StoredLogEvent>, owner: Option<i64>| {
+            let date = NaiveDate::parse_from_str(date, "%Y-%m-%d").unwrap();
+            let mut day = build_day(date, &events, None, &PeriodFilters::default(), false);
+            assign_space_paths(&mut day, &events, &snapshot());
+            if let Some(minutes) = owner {
+                day.rows[0].override_minutes = Some(minutes);
+            }
+            day
+        };
+        let chat = json!({"product": "Sweet Next", "feature": "Chat"});
+        let days = vec![
+            day(
+                "2026-11-02",
+                vec![
+                    at("a", "08:00", "1", chat.clone()),
+                    at("b", "09:00", "1", chat.clone()),
+                ],
+                None,
+            ),
+            day(
+                "2026-11-03",
+                vec![
+                    at("c", "08:00", "2", chat.clone()),
+                    at("d", "08:30", "2", chat.clone()),
+                ],
+                Some(120),
+            ),
+            day(
+                "2026-11-04",
+                vec![
+                    at("e", "08:00", "3", json!({"session_id": "3"})),
+                    at("f", "08:15", "3", json!({})),
+                ],
+                None,
+            ),
+        ];
+        let mut sums: BTreeMap<Vec<String>, i64> = BTreeMap::new();
+        for row in days.iter().flat_map(|day| &day.rows) {
+            *sums.entry(row.space_path.clone()).or_default() += row.minutes().unwrap_or(0);
+        }
+        // Monday: the 60 minute gap is idle (0). Tuesday: owner says 120. Wednesday: 15 in Other.
+        assert_eq!(sums[&vec!["Sweet Next".to_owned(), "Chat".to_owned()]], 120);
+        assert_eq!(sums[&Vec::<String>::new()], 15);
     }
 }
