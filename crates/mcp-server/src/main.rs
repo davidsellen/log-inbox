@@ -4,7 +4,7 @@ use axum::{
     extract::{Path as AxumPath, Query, State},
     http::{HeaderMap, Request, StatusCode, header},
     middleware::{self, Next},
-    response::{Html, IntoResponse, Response},
+    response::{Html, IntoResponse, Redirect, Response},
     routing::{delete, get, post, put},
 };
 use chrono::{DateTime, Duration, NaiveDate, NaiveTime, Utc};
@@ -437,6 +437,7 @@ fn build_router(state: AppState) -> Router {
         .merge(knowledge_promotion::routes())
         .route("/", get(dashboard_page))
         .route("/time-report", get(time_report_page))
+        .route("/settings", get(dashboard_page))
         .route("/glossary", get(glossary_page))
         .route("/space", get(space_page))
         .route("/api/v2/space", get(refocus_space))
@@ -556,6 +557,8 @@ fn build_router(state: AppState) -> Router {
             get(refocus_cutover_report).post(refocus_commit_cutover),
         )
         .route("/api/v2/daily/overview", get(refocus_daily_overview))
+        .route("/api/v2/daily-months/{month}", get(refocus_daily_month))
+        .route("/api/v2/activity/latest", get(refocus_activity_latest))
         .route("/api/v2/history/search", get(history::search))
         .route("/api/v2/daily/{date}/activity/{id}", get(history::activity))
         .route(
@@ -3739,6 +3742,62 @@ async fn refocus_daily_overview(
     })))
 }
 
+/// Per-day activity counts for one calendar month: the Daily rail calendar draws
+/// a dot on every day that has activity or notes.
+async fn refocus_daily_month(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxumPath(month): AxumPath<String>,
+) -> Result<Json<Value>, ApiError> {
+    authorize_refocus(&state, &headers, "logs:read", false)?;
+    let first = NaiveDate::parse_from_str(&format!("{month}-01"), "%Y-%m-%d")
+        .map_err(|_| ApiError::bad_request("month must use YYYY-MM"))?;
+    let profile = state
+        .store
+        .active_workspace_profile()
+        .map_err(|error| ApiError::internal(error.to_string()))?
+        .ok_or_else(|| ApiError::conflict("review Daily settings first"))?;
+    let mut dates = Vec::new();
+    let mut day = first;
+    while day.format("%Y-%m").to_string() == month {
+        dates.push(day);
+        day += Duration::days(1);
+    }
+    let facts = state
+        .store
+        .daily_overview_facts(&profile.id, &profile.timezone, &dates)
+        .map_err(|error| ApiError::internal(error.to_string()))?;
+    let days = facts
+        .into_iter()
+        .map(|facts| {
+            json!({
+                "local_date": facts.local_date,
+                "event_count": facts.event_count,
+                "manual_entry_count": facts.manual_entry_count,
+            })
+        })
+        .collect::<Vec<_>>();
+    Ok(Json(json!({ "month": month, "days": days })))
+}
+
+/// When the newest agent report arrived, for the shared footer. It needs no
+/// workspace setup, so every page can show it.
+async fn refocus_activity_latest(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    authorize_refocus(&state, &headers, "logs:read", false)?;
+    let now = Utc::now();
+    let summary = state
+        .store
+        .intake_summary(now - Duration::days(1), now + Duration::minutes(1))
+        .map_err(|error| ApiError::internal(error.to_string()))?;
+    Ok(Json(json!({
+        "latest_received_at": summary["latest_received_at"],
+        "server_now": now,
+    })))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn daily_overview_status(
     date: NaiveDate,
@@ -6602,7 +6661,29 @@ async fn glossary_page() -> Response {
         .into_response()
 }
 
-async fn dashboard_page() -> Response {
+/// Old `/?view=settings&section=...` and `/?view=dashboard` links now live on
+/// the Settings page. Reference notes keep their `/?view=knowledge` address.
+fn settings_redirect(query: &std::collections::HashMap<String, String>) -> Option<String> {
+    let view = query.get("view").map(String::as_str)?;
+    let section = match view {
+        "dashboard" => "overview",
+        "settings" => match query.get("section").map(String::as_str) {
+            Some("destination") => "sync",
+            Some("generation" | "preparation") => "draft",
+            Some(other @ ("agents" | "draft" | "sync" | "overview" | "account")) => other,
+            _ => "agents",
+        },
+        _ => return None,
+    };
+    Some(format!("/settings?section={section}"))
+}
+
+async fn dashboard_page(
+    Query(query): Query<std::collections::HashMap<String, String>>,
+) -> Response {
+    if let Some(target) = settings_redirect(&query) {
+        return Redirect::temporary(&target).into_response();
+    }
     (
         [(header::CACHE_CONTROL, "no-cache")],
         Html(include_str!("../assets/daily.html")),
@@ -6654,6 +6735,9 @@ async fn dashboard_asset(AxumPath(name): AxumPath<String>) -> Response {
             include_str!("../assets/daily-history.js"),
         ),
         "daily.css" => ("text/css", include_str!("../assets/daily.css")),
+        "glossary.js" => ("text/javascript", include_str!("../assets/glossary.js")),
+        "shell.js" => ("text/javascript", include_str!("../assets/shell.js")),
+        "shell.css" => ("text/css", include_str!("../assets/shell.css")),
         "claude-code-log-inbox.py" => (
             "text/x-python; charset=utf-8",
             include_str!("../assets/claude-code-log-inbox.py"),
@@ -6798,6 +6882,36 @@ mod knowledge_destination_tests {
         );
     }
 
+    #[test]
+    fn old_settings_and_dashboard_links_redirect_to_the_settings_page() {
+        let q = |pairs: &[(&str, &str)]| {
+            pairs
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                .collect::<std::collections::HashMap<_, _>>()
+        };
+        assert_eq!(
+            super::settings_redirect(&q(&[("view", "settings")])).as_deref(),
+            Some("/settings?section=agents")
+        );
+        assert_eq!(
+            super::settings_redirect(&q(&[("view", "settings"), ("section", "destination")]))
+                .as_deref(),
+            Some("/settings?section=sync")
+        );
+        assert_eq!(
+            super::settings_redirect(&q(&[("view", "settings"), ("section", "generation")]))
+                .as_deref(),
+            Some("/settings?section=draft")
+        );
+        assert_eq!(
+            super::settings_redirect(&q(&[("view", "dashboard")])).as_deref(),
+            Some("/settings?section=overview")
+        );
+        assert_eq!(super::settings_redirect(&q(&[("view", "knowledge")])), None);
+        assert_eq!(super::settings_redirect(&q(&[("date", "2026-09-08")])), None);
+    }
+
     #[tokio::test]
     async fn dashboard_assets_are_embedded_and_explicitly_allowlisted() {
         for (name, content_type) in [
@@ -6815,6 +6929,9 @@ mod knowledge_destination_tests {
             ("daily-references.js", "text/javascript"),
             ("daily-settings.js", "text/javascript"),
             ("daily.css", "text/css"),
+            ("glossary.js", "text/javascript"),
+            ("shell.js", "text/javascript"),
+            ("shell.css", "text/css"),
             ("claude-code-log-inbox.py", "text/x-python; charset=utf-8"),
         ] {
             let response = super::dashboard_asset(axum::extract::Path(name.to_owned())).await;
