@@ -2043,6 +2043,8 @@ async function reload(selectId) {
     const products = N.filter((n) => n.kind === "product").sort((a, b) =>
       b.last.localeCompare(a.last),
     );
+    const want = new URLSearchParams(location.search).get("node");
+    if (want && get(want)) sel = want;
     if (!sel && hasCurated() && products[0]) sel = products[0].id;
     if (!stored && products[0]) {
       ensureOpen(products[0].id);
