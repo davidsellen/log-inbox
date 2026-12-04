@@ -444,6 +444,15 @@ fn build_router(state: AppState) -> Router {
         )
         .route("/api/v2/space/removed", get(refocus_space_removed))
         .route(
+            "/api/v2/space/start-over/preview",
+            get(refocus_space_start_over_preview),
+        )
+        .route("/api/v2/space/start-over", post(refocus_space_start_over))
+        .route(
+            "/api/v2/space/snapshots/{id}/restore",
+            post(refocus_space_snapshot_restore),
+        )
+        .route(
             "/api/v2/space/tidy/{id}/undo",
             post(refocus_space_tidy_undo),
         )
@@ -1427,12 +1436,21 @@ async fn refocus_space_removed(
     authorize_refocus(&state, &headers, "logs:read", false)?;
     let profile = active_refocus_workspace(&state)?;
     let store = state.store.clone();
-    let removed = tokio::task::spawn_blocking(move || {
-        log_inbox_core::space::list_removed(&store, &profile.id)
+    let (removed, previous) = tokio::task::spawn_blocking(move || {
+        let removed = log_inbox_core::space::list_removed(&store, &profile.id)?;
+        let previous = log_inbox_core::space::latest_snapshot(&store, &profile.id)?;
+        anyhow::Ok((removed, previous))
     })
     .await
     .map_err(|error| ApiError::internal(error.to_string()))?
     .map_err(|error| ApiError::internal(error.to_string()))?;
+    let snapshot = previous.map(|s| {
+        json!({
+            "id": s.id, "created_at": s.created_at, "expires_at": s.expires_at,
+            "pages_rebuilt": s.pages_rebuilt, "written_pages": s.written_pages,
+            "events": s.events,
+        })
+    });
     let removed = removed
         .into_iter()
         .map(|page| {
@@ -1443,7 +1461,87 @@ async fn refocus_space_removed(
             })
         })
         .collect::<Vec<_>>();
-    Ok(Json(json!({"removed": removed})))
+    Ok(Json(json!({"removed": removed, "snapshot": snapshot})))
+}
+
+#[derive(Debug, Deserialize)]
+struct SpaceStartOverQuery {
+    #[serde(default = "default_true")]
+    keep_written: bool,
+    #[serde(default = "default_true")]
+    keep_merges: bool,
+}
+
+fn start_over_counts_json(c: &log_inbox_core::space::StartOverCounts) -> Value {
+    json!({
+        "pages_to_rebuild": c.pages_to_rebuild, "events": c.events,
+        "written_pages": c.written_pages, "merges": c.merges,
+    })
+}
+
+async fn refocus_space_start_over_preview(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    axum::extract::Query(q): axum::extract::Query<SpaceStartOverQuery>,
+) -> Result<Json<Value>, ApiError> {
+    authorize_refocus(&state, &headers, "logs:read", false)?;
+    let profile = active_refocus_workspace(&state)?;
+    let store = state.store.clone();
+    let counts = tokio::task::spawn_blocking(move || {
+        log_inbox_core::space::start_over_preview(
+            &store,
+            &profile.id,
+            q.keep_written,
+            q.keep_merges,
+        )
+    })
+    .await
+    .map_err(|error| ApiError::internal(error.to_string()))?
+    .map_err(space_write_error)?;
+    Ok(Json(start_over_counts_json(&counts)))
+}
+
+async fn refocus_space_start_over(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(input): Json<SpaceStartOverQuery>,
+) -> Result<Json<Value>, ApiError> {
+    authorize_refocus(&state, &headers, "settings:write", true)?;
+    let profile = active_refocus_workspace(&state)?;
+    let store = state.store.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        log_inbox_core::space::start_over(
+            &store,
+            &profile.id,
+            input.keep_written,
+            input.keep_merges,
+        )
+    })
+    .await
+    .map_err(|error| ApiError::internal(error.to_string()))?
+    .map_err(space_write_error)?;
+    let mut body = start_over_counts_json(&result.counts);
+    body["snapshot_id"] = json!(result.snapshot_id);
+    body["pages_created"] = json!(result.pages_created);
+    body["written_hidden"] = json!(result.written_hidden);
+    Ok(Json(body))
+}
+
+async fn refocus_space_snapshot_restore(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<i64>,
+) -> Result<Json<Value>, ApiError> {
+    authorize_refocus(&state, &headers, "settings:write", true)?;
+    let profile = active_refocus_workspace(&state)?;
+    let store = state.store.clone();
+    tokio::task::spawn_blocking(move || {
+        log_inbox_core::space::restore_snapshot(&store, &profile.id, id)
+    })
+    .await
+    .map_err(|error| ApiError::internal(error.to_string()))?
+    .map_err(space_write_error)?;
+    Ok(Json(json!({"restored": id})))
 }
 
 async fn refocus_space_tidy(

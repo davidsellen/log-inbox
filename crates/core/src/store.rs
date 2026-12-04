@@ -1427,6 +1427,25 @@ impl Store {
             conn.pragma_update(None, "foreign_keys", "ON")?;
             result?;
         }
+        if current < 37 {
+            let transaction = conn.transaction()?;
+            transaction.execute_batch(
+                "CREATE TABLE IF NOT EXISTS space_snapshots (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    workspace_id TEXT NOT NULL REFERENCES workspace_profiles(id) ON DELETE CASCADE,
+                    created_at TEXT NOT NULL,
+                    expires_at TEXT NOT NULL,
+                    data_json TEXT NOT NULL,
+                    pages_rebuilt INTEGER NOT NULL DEFAULT 0,
+                    written_pages INTEGER NOT NULL DEFAULT 0,
+                    events INTEGER NOT NULL DEFAULT 0
+                );
+                CREATE INDEX IF NOT EXISTS idx_space_snapshots_workspace
+                    ON space_snapshots(workspace_id, expires_at);",
+            )?;
+            transaction.execute("INSERT INTO schema_migrations(version,name,applied_at) VALUES(37,'space start over snapshots',?1)", params![Utc::now().to_rfc3339()])?;
+            transaction.commit()?;
+        }
         ensure_foreign_key_integrity(&conn)?;
         Ok(())
     }
@@ -2987,10 +3006,28 @@ mod tests {
     #[test]
     fn applies_versioned_schema_migrations_idempotently() {
         let store = temp_store();
-        assert_eq!(store.schema_version().expect("version reads"), 36);
+        assert_eq!(store.schema_version().expect("version reads"), 37);
+        let snapshot_columns: Vec<String> = store
+            .connect()
+            .unwrap()
+            .prepare("SELECT name FROM pragma_table_info('space_snapshots')")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        for column in [
+            "id",
+            "workspace_id",
+            "created_at",
+            "expires_at",
+            "data_json",
+        ] {
+            assert!(snapshot_columns.iter().any(|c| c == column), "{column}");
+        }
 
         store.initialize().expect("reinitialization succeeds");
-        assert_eq!(store.schema_version().expect("version remains"), 36);
+        assert_eq!(store.schema_version().expect("version remains"), 37);
     }
 
     #[test]
@@ -3058,7 +3095,7 @@ mod tests {
         let verification = store
             .create_verified_backup(&backup_path)
             .expect("backup succeeds");
-        assert_eq!(verification.schema_version, 36);
+        assert_eq!(verification.schema_version, 37);
         assert_eq!(verification.event_count, 1);
         assert_eq!(verification.integrity_check, "ok");
         assert!(store.create_verified_backup(&backup_path).is_err());

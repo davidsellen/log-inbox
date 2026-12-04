@@ -1195,3 +1195,88 @@ body {
 #dopts .dfoot button {
   width: auto;
 }
+
+#sodlg {
+  position: fixed;
+  inset: 0;
+  z-index: 41;
+  background: #0f211955;
+  display: grid;
+  place-items: start center;
+  padding: 8% 12px 0;
+  overflow: auto;
+}
+#sodlg[hidden] {
+  display: none;
+}
+#sodlg .box {
+  background: #fff;
+  border-radius: 14px;
+  width: min(460px, 100%);
+  box-shadow: 0 14px 50px #0004;
+  padding: 22px;
+}
+#sodlg h2 {
+  margin: 0;
+  font-size: 18px;
+}
+#sodlg .lead {
+  margin: 6px 0 14px;
+  color: var(--muted);
+  font-size: 14px;
+}
+#sodlg .chk {
+  display: flex;
+  gap: 10px;
+  align-items: flex-start;
+  padding: 6px 0;
+  font-size: 14px;
+}
+#sodlg .chk input {
+  margin-top: 3px;
+}
+#sodlg .chk small {
+  display: block;
+  color: var(--muted);
+  font-size: 12.5px;
+}
+#sodlg .cnt {
+  margin: 10px 0 0;
+  font-size: 13.5px;
+}
+#sodlg .ack {
+  margin-top: 8px;
+  padding: 10px 12px;
+  background: #fff8e9;
+  border: 1px solid #ecd9a8;
+  border-radius: 8px;
+  color: #684400;
+}
+#sodlg .sorr {
+  color: #9a1c1c;
+  font-size: 13px;
+}
+#sodlg .foot {
+  display: flex;
+  gap: 8px;
+  justify-content: flex-end;
+  margin-top: 14px;
+}
+#sodlg .fine {
+  margin: 8px 0 0;
+  font-size: 12px;
+  color: var(--faint);
+  text-align: right;
+}
+.note2 {
+  margin: 14px 0 0;
+  font-size: 13px;
+  color: #684400;
+  background: #fff8e9;
+  border: 1px solid #ecd9a8;
+  border-radius: 7px;
+  padding: 6px 10px;
+}
+#sodlg [hidden] {
+  display: none;
+}

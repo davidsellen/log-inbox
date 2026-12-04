@@ -10,6 +10,9 @@ use serde_json::{Value, json};
 
 use crate::store::Store;
 
+mod rebuild;
+pub use rebuild::*;
+
 /// A node is flagged `new` for this many days after creation.
 pub const NEW_NODE_DAYS: i64 = 7;
 
@@ -407,11 +410,18 @@ pub fn ensure_nodes(store: &Store, workspace: &str, event_meta: &Value) -> Resul
     // Take the write lock up front: a read-then-write deferred transaction fails
     // at once with "database is locked" when another writer committed meanwhile.
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let created = ensure_nodes_in(&tx, workspace, event_meta)?;
+    tx.commit()?;
+    Ok(created)
+}
+
+/// `ensure_nodes` inside a transaction the caller owns.
+fn ensure_nodes_in(tx: &Connection, workspace: &str, event_meta: &Value) -> Result<Vec<i64>> {
     let mut created = Vec::new();
-    let snap = load_snapshot(&tx, workspace)?;
+    let snap = load_snapshot(tx, workspace)?;
 
     let (id_product, id_feature) = identity(event_meta);
-    let ignored = load_ignored(&tx, workspace)?;
+    let ignored = load_ignored(tx, workspace)?;
     let mut product_id = None;
     if let Some(name) = id_product {
         let raw = normalize(&name);
@@ -423,11 +433,10 @@ pub fn ensure_nodes(store: &Store, workspace: &str, event_meta: &Value) -> Resul
             Some(id) => Some(id),
             // A removed product stays removed, and so does what is under it.
             None if ignored.contains(&(None, raw.clone())) => {
-                tx.commit()?;
                 return Ok(created);
             }
             None => {
-                let id = insert_node(&tx, workspace, None, "product", &name)?;
+                let id = insert_node(tx, workspace, None, "product", &name)?;
                 created.push(id);
                 Some(id)
             }
@@ -462,10 +471,9 @@ pub fn ensure_nodes(store: &Store, workspace: &str, event_meta: &Value) -> Resul
                 }
         });
         if existing.is_none() && !removed {
-            created.push(insert_node(&tx, workspace, product_id, "feature", &name)?);
+            created.push(insert_node(tx, workspace, product_id, "feature", &name)?);
         }
     }
-    tx.commit()?;
     Ok(created)
 }
 
@@ -990,14 +998,21 @@ fn any_text(conn: &Connection, ids: &[i64]) -> Result<bool> {
 pub fn remove_node(store: &Store, workspace: &str, node_id: i64, ignore: bool) -> Result<i64> {
     let mut conn = store.connect()?;
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    let (name, parent, kind) = node_row(&tx, workspace, node_id)?;
-    ensure_live(&tx, node_id)?;
+    let id = remove_node_in(&tx, workspace, node_id, ignore)?;
+    tx.commit()?;
+    Ok(id)
+}
+
+/// `remove_node` inside a transaction the caller owns.
+fn remove_node_in(tx: &Connection, workspace: &str, node_id: i64, ignore: bool) -> Result<i64> {
+    let (name, parent, kind) = node_row(tx, workspace, node_id)?;
+    ensure_live(tx, node_id)?;
     if kind == "group" {
         return conflict("A folder of notes cannot be removed.");
     }
     let mut archived = vec![node_id];
-    archived.extend(live_descendants(&tx, node_id)?);
-    let has_text = any_text(&tx, &archived)?;
+    archived.extend(live_descendants(tx, node_id)?);
+    let has_text = any_text(tx, &archived)?;
     let ts = now();
     for id in &archived {
         tx.execute(
@@ -1025,8 +1040,8 @@ pub fn remove_node(store: &Store, workspace: &str, node_id: i64, ignore: bool) -
             Some(tx.last_insert_rowid())
         }
     };
-    let id = log_tidy(
-        &tx,
+    log_tidy(
+        tx,
         workspace,
         "remove",
         Some(node_id),
@@ -1034,9 +1049,7 @@ pub fn remove_node(store: &Store, workspace: &str, node_id: i64, ignore: bool) -
             "archived_ids": archived, "ignored_ids": ignored_id.into_iter().collect::<Vec<_>>(),
             "parent_id": parent, "ignore": ignore, "has_text": has_text,
         }),
-    )?;
-    tx.commit()?;
-    Ok(id)
+    )
 }
 
 fn undo_remove(conn: &Connection, workspace: &str, node_id: i64, p: &Value) -> Result<()> {

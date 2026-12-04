@@ -28,6 +28,9 @@ let foc = null;
 let q = "";
 let view = "page"; // page | tidy | removed
 let gone = []; // pages hidden and not yet restored
+let prevSpace = null; // the snapshot kept before the last rebuild
+let confirmSnap = false;
+let rebuilt = null; // { events } until the owner moves on
 let rm = null; // the remove dialog in progress
 let older = new Set();
 let fresh = new Set();
@@ -402,10 +405,12 @@ function renderTree(focus) {
     parts.push("No notes folder connected.");
   if (importInfo.vault_connected)
     parts.push('<a href="#" data-act="import">Bring in notes</a>');
-  if (gone.length)
+  const goneCount = gone.length + (prevSpace ? 1 : 0);
+  if (goneCount)
     parts.push(
-      `<a href="#" data-act="gone" class="quiet">Recently removed (${gone.length})</a>`,
+      `<a href="#" data-act="gone" class="quiet">Recently removed (${goneCount})</a>`,
     );
+  parts.push('<a href="#" data-act="startover" class="quiet">Start over…</a>');
   $("#treefoot").innerHTML = parts.length
     ? `<div class="treefoot">${parts.join(" ")}</div>`
     : "";
@@ -481,6 +486,14 @@ function renderPage() {
   }
   if (view === "removed") {
     c.innerHTML = `<div class="pg">${browseBtn}<h1>Recently removed</h1><p class="meta">Nothing here is deleted. Restore a page to bring it back.</p><div class="sec" style="margin-top:18px">${
+      prevSpace
+        ? `<div class="trow" data-snapshot="${prevSpace.id}"><span><b>Previous Space</b><span class="meta"> · before the rebuild on ${esc(fmtStamp(prevSpace.created_at))} · ${prevSpace.pages_rebuilt + prevSpace.written_pages} pages · kept until ${esc(fmtStamp(prevSpace.expires_at))}</span></span>${
+            confirmSnap
+              ? `<span class="b" role="group" aria-label="Confirm restore"><span class="meta">Space goes back to how it was before the rebuild. Text you wrote since is kept.</span><button class="primary" data-act="restoresnapgo" data-id="${prevSpace.id}">Restore</button><button data-act="restoresnapno">Cancel</button></span>`
+              : `<span class="b"><button class="primary" data-act="restoresnap" data-id="${prevSpace.id}">Restore previous Space</button></span>`
+          }</div>`
+        : ""
+    }${
       gone.length
         ? gone
             .map(
@@ -488,7 +501,9 @@ function renderPage() {
                 `<div class="trow"><span>‘${esc(r.name)}’${r.pages > 1 ? ` and ${r.pages - 1} inside` : ""}${r.has_text ? '<span class="meta"> · text kept</span>' : ""}</span><span class="b"><button data-act="restore" data-id="${r.tidy_id}">Restore</button></span></div>`,
             )
             .join("")
-        : '<p class="empty">Nothing removed.</p>'
+        : prevSpace
+          ? ""
+          : '<p class="empty">Nothing removed.</p>'
     }</div></div>`;
     return;
   }
@@ -524,7 +539,7 @@ function renderPage() {
     : fa
       ? `${ks.length} raw modules created from agent activity`
       : [...d.repos, n.agent ? "from agents" : ""].filter(Boolean).join(" · ");
-  const head = `${browseBtn}<nav class="crumb" aria-label="Breadcrumb">${crumbs.join("<i>›</i>")}</nav>${headRow(n, fa)}${meta ? `<p class="meta">${esc(meta)}</p>` : ""}${tn}`;
+  const head = `${browseBtn}<nav class="crumb" aria-label="Breadcrumb">${crumbs.join("<i>›</i>")}</nav>${headRow(n, fa)}${meta ? `<p class="meta">${esc(meta)}</p>` : ""}${rebuilt ? `<p class="note2" role="status">Space rebuilt from ${rebuilt.events.toLocaleString("en")} events. Pages you wrote are unchanged.</p>` : ""}${tn}`;
   if (!d) {
     c.innerHTML = `<div class="pg">${head}<p class="empty">Loading…</p></div>`;
     return;
@@ -1135,6 +1150,7 @@ function select(id, focusTree) {
   if (ed && ed.id !== id) void leaveEditor();
   sel = id;
   foc = id;
+  rebuilt = null;
   view = "page";
   fresh.delete(id);
   if (!q) ensureOpen(id);
@@ -1380,6 +1396,144 @@ async function restorePage(tidyId) {
   } catch (error) {
     fail(error);
   }
+}
+
+function fmtStamp(iso) {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return "";
+  return `${d.getDate()} ${d.toLocaleString("en", { month: "short" })}, ${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+}
+
+async function restoreSnapshot(id) {
+  showError("");
+  try {
+    await api(`/api/v2/space/snapshots/${id}/restore`, {
+      method: "POST",
+      body: "{}",
+    });
+    rebuilt = null;
+    view = "page";
+    await reload();
+    toast("Previous Space restored.");
+  } catch (error) {
+    fail(error);
+  }
+}
+
+// ---- Start over ----
+
+let soFocus = null;
+let soSeq = 0;
+const soQuery = () =>
+  `keep_written=${$("#sokw").checked}&keep_merges=${$("#sokm").checked}`;
+
+function soRefresh() {
+  const kw = $("#sokw").checked;
+  const km = $("#sokm").checked;
+  const fresh = !kw && !km;
+  $("#soackw").hidden = !fresh;
+  if (!fresh) $("#soack").checked = false;
+  $("#sogo").disabled = fresh && !$("#soack").checked;
+  const seq = ++soSeq;
+  api(`/api/v2/space/start-over/preview?${soQuery()}`)
+    .then((c) => {
+      if (seq !== soSeq) return;
+      $("#socnt").innerHTML =
+        `About <b>${c.pages_to_rebuild} pages</b> will be rebuilt from <b>${c.events.toLocaleString("en")} events</b>. ${
+          kw
+            ? `<b>${c.written_pages} written pages</b> stay.`
+            : `Your <b>${c.written_pages} written pages</b> move to Recently removed.`
+        } ${c.merges} merges and names ${km ? "stay" : "are reset"}.`;
+    })
+    .catch(() => {
+      if (seq === soSeq) $("#socnt").textContent = "";
+    });
+}
+
+function openStartOver() {
+  soFocus = document.activeElement;
+  $("#sokw").checked = true;
+  $("#sokm").checked = true;
+  $("#soack").checked = false;
+  $("#soerr").hidden = true;
+  $("#sogo").textContent = "Rebuild Space";
+  $("#sodlg").hidden = false;
+  menuFor = null;
+  soRefresh();
+  $("#sokw").focus();
+}
+
+function closeStartOver() {
+  $("#sodlg").hidden = true;
+  if (soFocus && soFocus.focus) soFocus.focus();
+}
+
+for (const id of ["#sokw", "#sokm", "#soack"])
+  $(id).addEventListener("change", soRefresh);
+$("#soc").onclick = closeStartOver;
+$("#sodlg").addEventListener("click", (e) => {
+  if (e.target.id === "sodlg" && $("#sogo").textContent !== "Rebuilding…")
+    closeStartOver();
+});
+$("#sodlg").addEventListener("keydown", (e) => {
+  if (e.key === "Escape") {
+    e.stopPropagation();
+    if ($("#sogo").textContent !== "Rebuilding…") closeStartOver();
+  } else if (e.key === "Tab") {
+    const f = $$("#sodlg input, #sodlg button").filter(
+      (x) => !x.disabled && x.offsetParent,
+    );
+    const a = f[0];
+    const z = f[f.length - 1];
+    if (e.shiftKey && document.activeElement === a) {
+      e.preventDefault();
+      z.focus();
+    } else if (!e.shiftKey && document.activeElement === z) {
+      e.preventDefault();
+      a.focus();
+    }
+  }
+});
+$("#sogo").onclick = async () => {
+  const b = $("#sogo");
+  b.disabled = true;
+  b.textContent = "Rebuilding…";
+  $("#soerr").hidden = true;
+  try {
+    const r = await api("/api/v2/space/start-over", {
+      method: "POST",
+      body: JSON.stringify({
+        keep_written: $("#sokw").checked,
+        keep_merges: $("#sokm").checked,
+      }),
+    });
+    $("#sodlg").hidden = true;
+    view = "page";
+    rebuilt = { events: r.events };
+    await reload();
+    toastRebuilt(r.snapshot_id);
+    $("#content").scrollTop = 0;
+  } catch (error) {
+    b.textContent = "Rebuild Space";
+    b.disabled = false;
+    $("#soerr").textContent =
+      error.status === 409 || error.status === 400
+        ? error.message
+        : "Space could not be rebuilt. Nothing was changed.";
+    $("#soerr").hidden = false;
+  }
+};
+
+function toastRebuilt(snapshotId) {
+  const t = $("#toast");
+  t.hidden = false;
+  t.innerHTML = "<span>Space rebuilt.</span><button>Undo</button>";
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => (t.hidden = true), 9000);
+  t.querySelector("button").onclick = () => {
+    t.hidden = true;
+    void restoreSnapshot(snapshotId);
+  };
 }
 
 // ---- Destination picker ----
@@ -1740,6 +1894,17 @@ document.addEventListener("click", (e) => {
     renderAll();
     $("#content").scrollTop = 0;
   } else if (k === "restore") void restorePage(id);
+  else if (k === "restoresnap" || k === "restoresnapno") {
+    confirmSnap = k === "restoresnap";
+    renderAll();
+    $(`[data-act="${confirmSnap ? "restoresnapgo" : "restoresnap"}"]`)?.focus();
+  } else if (k === "restoresnapgo") {
+    confirmSnap = false;
+    void restoreSnapshot(id);
+  } else if (k === "startover") {
+    e.preventDefault();
+    openStartOver();
+  }
 });
 
 // Re-render the editor shell (view switch) without losing the text.
@@ -1856,6 +2021,7 @@ async function reload(selectId) {
   ]);
   N = adapt(space.nodes);
   gone = hidden.removed || [];
+  prevSpace = hidden.snapshot || null;
   fresh = new Set((space.fresh || []).map(String));
   importInfo = space.import || importInfo;
   sugg = (tidy.suggestions || []).map((s) => ({
