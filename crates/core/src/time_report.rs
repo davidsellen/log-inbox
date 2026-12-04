@@ -20,7 +20,7 @@ pub const MAX_PERIOD_DAYS: i64 = 31;
 const MAX_EVENTS_PER_DAY: usize = 500;
 const UNASSIGNED: &str = "Unassigned";
 
-type Span = (DateTime<Utc>, DateTime<Utc>);
+pub type Span = (DateTime<Utc>, DateTime<Utc>);
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PeriodFilters {
@@ -151,7 +151,7 @@ fn row_key(project: &str, work_item: Option<&str>) -> String {
     format!("{project}\u{1f}{}", work_item.unwrap_or(""))
 }
 
-fn merge_minutes(mut spans: Vec<Span>) -> i64 {
+pub fn merge_minutes(mut spans: Vec<Span>) -> i64 {
     spans.sort();
     let mut total = chrono::Duration::zero();
     let mut current: Option<Span> = None;
@@ -171,7 +171,7 @@ fn merge_minutes(mut spans: Vec<Span>) -> i64 {
     (total.num_seconds() + 30) / 60
 }
 
-fn clip(text: &str, limit: usize) -> String {
+pub fn clip(text: &str, limit: usize) -> String {
     let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
     if text.chars().count() <= limit {
         return text;
@@ -183,7 +183,7 @@ fn clip(text: &str, limit: usize) -> String {
 }
 
 /// The first sentence of a report, readable on its own in a time sheet.
-fn first_sentence(text: &str) -> String {
+pub fn first_sentence(text: &str) -> String {
     let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
     let end = text
         .char_indices()

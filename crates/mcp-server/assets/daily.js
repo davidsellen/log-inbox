@@ -134,6 +134,7 @@ async function boot() {
     $("settings").hidden = false;
     $("dashboard-open").hidden = false;
     $("time-report-open").hidden = false;
+    $("space-link").hidden = false;
     $("time-report-open").onclick = () =>
       window.location.assign("/time-report");
     $("dashboard-open").disabled = true;
@@ -197,6 +198,7 @@ function showLogin() {
   $("settings-page").hidden = true;
   $("login-panel").hidden = false;
   $("dashboard-open").hidden = true;
+  $("space-link").hidden = true;
   $("daily-app").hidden = true;
   $("unlock").hidden = true;
   $("login-error").hidden = true;

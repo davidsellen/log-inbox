@@ -78,6 +78,22 @@ button.header-link:not(:disabled):hover {
   background: #ffffff12;
   text-decoration: underline;
 }
+a.header-link {
+  display: inline-flex;
+  align-items: center;
+  padding: 0 0.8rem;
+  border-radius: 7px;
+  font-weight: 650;
+  text-decoration: none;
+}
+a.header-link:hover {
+  background: #ffffff12;
+  text-decoration: underline;
+}
+a.header-link[aria-current="page"] {
+  text-decoration: underline;
+  text-underline-offset: 6px;
+}
 .bar :focus-visible {
   outline-color: #b9d6c8;
 }

@@ -20,7 +20,10 @@ fn agent_for_source(source: &str) -> &'static str {
 }
 
 /// The reporting rules with the owner's recommended fields filled in.
-pub fn reporting_rules(fields: &[String]) -> String {
+///
+/// `known` is the Space tree as `(product, features)`; it becomes the
+/// "Known products/features" list so agents reuse the exact names.
+pub fn reporting_rules(fields: &[String], known: &[(String, Vec<String>)]) -> String {
     let fields = if fields.is_empty() {
         "`repo`, `branch`, `modules`".to_owned()
     } else {
@@ -30,7 +33,24 @@ pub fn reporting_rules(fields: &[String]) -> String {
             .collect::<Vec<_>>()
             .join(", ")
     };
-    REPORTING_RULES.replace("{{FIELDS}}", &fields)
+    let known_list = if known.is_empty() {
+        "- None yet. Send the names as they are; they will appear in Space.".to_owned()
+    } else {
+        known
+            .iter()
+            .map(|(product, features)| {
+                if features.is_empty() {
+                    format!("- {product}")
+                } else {
+                    format!("- {product}: {}", features.join(", "))
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    REPORTING_RULES
+        .replace("{{FIELDS}}", &fields)
+        .replace("{{KNOWN}}", &known_list)
 }
 
 fn step(title: &str, note: &str, code: &str) -> Value {
@@ -43,8 +63,9 @@ pub fn agent_connections(
     fields: &[String],
     last_seen: &[(String, String)],
     public_ingest_url: Option<&str>,
+    known: &[(String, Vec<String>)],
 ) -> Value {
-    let rules = reporting_rules(fields);
+    let rules = reporting_rules(fields, known);
     let key_step = step(
         "Make the API key available",
         "Add one of the server's LOG_INBOX_API_KEYS to your shell profile (for example ~/.bashrc), then open a new terminal.",
@@ -173,6 +194,10 @@ mod tests {
             &["repo".to_owned(), "branch".to_owned()],
             &seen,
             Some("http://10.0.2.2:8787/"),
+            &[(
+                "Sweet Next".to_owned(),
+                vec!["Chat".to_owned(), "Nova Studio".to_owned()],
+            )],
         );
         let text = value.to_string();
         assert!(text.contains("LOG_INBOX_API_KEY"));
@@ -180,12 +205,17 @@ mod tests {
         assert!(text.contains("{{DASHBOARD_URL}}/assets/claude-code-log-inbox.py"));
         assert!(text.contains("`repo`, `branch`"));
         assert!(!text.contains("{{FIELDS}}"));
+        assert!(!text.contains("{{KNOWN}}"));
+        assert!(text.contains("What agents send"));
+        assert!(text.contains("Known products/features"));
+        assert!(text.contains("Sweet Next: Chat, Nova Studio"));
+        assert!(text.contains("Use these exact names; if something is new, send it as is."));
         let agents = value["agents"].as_array().unwrap();
         assert_eq!(agents[0]["last_seen"]["source"], "claude-code/fedora");
         assert_eq!(agents[1]["last_seen"]["source"], "codex/laptop");
         assert!(agents[2]["last_seen"].is_null());
         assert_eq!(value["addresses"][1]["url"], "http://10.0.2.2:8787");
-        let local_only = agent_connections(&[], &[], Some("http://127.0.0.1:8787"));
+        let local_only = agent_connections(&[], &[], Some("http://127.0.0.1:8787"), &[]);
         assert_eq!(local_only["addresses"].as_array().unwrap().len(), 1);
         assert!(
             local_only

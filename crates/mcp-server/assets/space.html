@@ -1,0 +1,71 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Log Inbox · Space</title>
+    <link rel="stylesheet" href="/assets/daily.css" />
+    <link rel="stylesheet" href="/assets/space.css" />
+  </head>
+  <body>
+    <header>
+      <div class="bar">
+        <a class="brand" href="/">Log Inbox</a>
+        <nav class="actions" aria-label="Pages">
+          <a class="header-link" href="/">Daily</a>
+          <a class="header-link" href="/time-report">Time report</a>
+          <a class="header-link" href="/space" aria-current="page">Space</a>
+        </nav>
+      </div>
+    </header>
+    <main class="shell sp-shell">
+      <div>
+        <h1>Space</h1>
+        <p class="subtle sp-intro">
+          Everything agents have reported, grown from what they send. Hours come
+          from event timestamps. Tidy names here; your activity is never
+          changed, and every tidy-up can be undone.
+        </p>
+      </div>
+      <div id="sp-signin" class="notice" hidden>
+        You're signed out. <a href="/">Sign in on Daily</a>, then come back to
+        this page.
+      </div>
+      <div id="sp-offline" class="notice error" hidden>
+        Log Inbox could not be reached.
+        <button id="sp-retry" type="button">Try again</button>
+      </div>
+      <div id="sp-locked" class="notice" hidden>
+        Tidying is locked. <a href="/">Unlock changes on Daily</a>, then reload
+        this page.
+      </div>
+      <div id="sp-undo" class="notice info sp-undo" role="status" hidden>
+        <p id="sp-undo-text"></p>
+        <button id="sp-undo-button" type="button">Undo</button>
+      </div>
+      <p id="sp-error" class="sp-error" role="alert" hidden></p>
+      <div id="sp-status" role="status" class="subtle"></div>
+      <div id="sp-layout" class="sp-layout" hidden>
+        <div class="card sp-tree">
+          <h2 class="sp-h">Products</h2>
+          <div id="sp-tree"></div>
+          <p class="subtle sp-legend">
+            <span class="sp-dot" aria-hidden="true"></span>New this week
+          </p>
+          <button
+            id="sp-tidy-toggle"
+            type="button"
+            class="link-button"
+            aria-expanded="false"
+            aria-controls="sp-tidy"
+          >
+            Recent tidy-ups
+          </button>
+          <ul id="sp-tidy" class="sp-tidy" hidden></ul>
+        </div>
+        <div id="sp-node" class="card sp-node" aria-live="polite"></div>
+      </div>
+    </main>
+    <script type="module" src="/assets/space.js"></script>
+  </body>
+</html>

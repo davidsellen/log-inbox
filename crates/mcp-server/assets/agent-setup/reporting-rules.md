@@ -8,3 +8,20 @@
 - Include these fields when known: {{FIELDS}}. Leave out unknown values rather than guessing.
 - Make the final message daily-note-ready: the outcome, the important decision or diagnosis, what was validated, any blocker or follow-up, and durable links.
 - Never send secrets, source contents, full diffs, personal data or large command output.
+
+### What agents send
+
+Send these fields with every report. Only `outcome` is needed for the work to show up.
+
+- `repo`: the repository folder name, for example `SweetNext`.
+- `product`: the product the work belongs to, for example `Sweet Next`.
+- `feature`: the part of the product being changed, for example `Nova Studio`.
+- `work_item`: a ticket, issue or branch name, if there is one, for example `SN-214`.
+- `outcome`: one plain sentence on what changed, for example `Export presets added`.
+- `paths` (top-level changed folders) are sent automatically by the session hook; do not add them by hand.
+
+### Known products/features
+
+{{KNOWN}}
+
+Use these exact names; if something is new, send it as is.

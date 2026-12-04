@@ -1771,7 +1771,29 @@ impl Store {
         )?;
         transaction.commit()?;
 
-        self.get_event(&id)?.context("inserted event missing")
+        let stored = self.get_event(&id)?.context("inserted event missing")?;
+        // Best effort: Space must never make an ingest fail.
+        if let Err(error) = self.grow_space(&stored) {
+            tracing::warn!(%error, event_id = %stored.id, "space could not record this event");
+        }
+        Ok(stored)
+    }
+
+    fn grow_space(&self, event: &StoredLogEvent) -> Result<()> {
+        let touches_space = ["product", "feature", "module"]
+            .iter()
+            .any(|key| event.metadata.get(*key).is_some_and(|v| v.is_string()));
+        if !touches_space {
+            return Ok(());
+        }
+        if let Some(profile) = self.active_workspace_profile()? {
+            crate::space::ensure_nodes(
+                self,
+                &profile.id,
+                &serde_json::Value::Object(event.metadata.clone()),
+            )?;
+        }
+        Ok(())
     }
 
     pub fn prune_old_events(&self, retention_days: u64) -> Result<usize> {

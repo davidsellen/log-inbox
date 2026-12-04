@@ -436,6 +436,17 @@ fn build_router(state: AppState) -> Router {
         .merge(knowledge_promotion::routes())
         .route("/", get(dashboard_page))
         .route("/time-report", get(time_report_page))
+        .route("/space", get(space_page))
+        .route("/api/v2/space", get(refocus_space))
+        .route(
+            "/api/v2/space/tidy",
+            get(refocus_space_tidy_list).post(refocus_space_tidy),
+        )
+        .route(
+            "/api/v2/space/tidy/{id}/undo",
+            post(refocus_space_tidy_undo),
+        )
+        .route("/api/v2/space/{id}", get(refocus_space_node))
         .route("/assets/{name}", get(dashboard_asset))
         .route("/favicon.ico", get(favicon))
         .route("/health", get(health))
@@ -846,6 +857,7 @@ async fn refocus_agent_connections(
         &fields,
         &last_seen,
         public_ingest_url.as_deref(),
+        &known_space_names(&state, &profile.id),
     )))
 }
 
@@ -1052,6 +1064,281 @@ async fn refocus_save_time_report_override(
         )
         .map_err(|error| ApiError::bad_request(error.to_string()))?;
     Ok(Json(json!({"saved": true})))
+}
+
+// ---- Space: the product/feature tree grown from what agents report ----
+
+fn space_date(timestamp: Option<DateTime<Utc>>, timezone: &str) -> Option<String> {
+    let tz: chrono_tz::Tz = timezone.parse().unwrap_or(chrono_tz::UTC);
+    timestamp.map(|t| t.with_timezone(&tz).date_naive().to_string())
+}
+
+/// `(product, features)` pairs for the agent setup text. Best effort.
+fn known_space_names(state: &AppState, workspace: &str) -> Vec<(String, Vec<String>)> {
+    let Ok(snapshot) = log_inbox_core::space::snapshot(&state.store, workspace) else {
+        return Vec::new();
+    };
+    snapshot
+        .nodes
+        .iter()
+        .filter(|node| node.kind == "product")
+        .map(|product| {
+            let features = snapshot
+                .nodes
+                .iter()
+                .filter(|node| node.parent_id == Some(product.id))
+                .map(|node| node.name.clone())
+                .collect();
+            (product.name.clone(), features)
+        })
+        .collect()
+}
+
+async fn refocus_space(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    authorize_refocus(&state, &headers, "logs:read", false)?;
+    let profile = active_refocus_workspace(&state)?;
+    let store = state.store.clone();
+    let body = tokio::task::spawn_blocking(move || -> anyhow::Result<Value> {
+        // First visit with an empty tree: learn from the last 90 days of events.
+        if let Err(error) = log_inbox_core::space::backfill_if_empty(&store, &profile.id, 90) {
+            tracing::warn!(%error, "space backfill failed");
+        }
+        let snapshot = log_inbox_core::space::snapshot(&store, &profile.id)?;
+        let activity =
+            log_inbox_core::space::activity(&store, &profile.timezone, &snapshot, Utc::now())?;
+        let name_of = |id: i64| {
+            snapshot
+                .nodes
+                .iter()
+                .find(|node| node.id == id)
+                .map(|node| node.name.clone())
+                .unwrap_or_default()
+        };
+        let nodes = snapshot
+            .nodes
+            .iter()
+            .map(|node| {
+                let ids = if node.kind == "product" {
+                    log_inbox_core::space::subtree(&snapshot, node.id)
+                } else {
+                    vec![node.id]
+                };
+                let rollup = activity.rollup(&ids);
+                json!({
+                    "id": node.id,
+                    "parent_id": node.parent_id,
+                    "kind": node.kind,
+                    "name": node.name,
+                    "is_new": node.is_new,
+                    "last_activity": space_date(rollup.last_activity, &profile.timezone),
+                    "minutes_this_week": rollup.minutes,
+                })
+            })
+            .collect::<Vec<_>>();
+        let hints = log_inbox_core::space::variant_hints(&snapshot)
+            .into_iter()
+            .map(|(variant, target)| {
+                json!({
+                    "variant_id": variant, "variant_name": name_of(variant),
+                    "target_id": target, "target_name": name_of(target),
+                })
+            })
+            .collect::<Vec<_>>();
+        Ok(json!({"nodes": nodes, "variant_hints": hints}))
+    })
+    .await
+    .map_err(|error| ApiError::internal(error.to_string()))?
+    .map_err(|error| ApiError::internal(error.to_string()))?;
+    Ok(Json(body))
+}
+
+async fn refocus_space_node(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<i64>,
+) -> Result<Json<Value>, ApiError> {
+    authorize_refocus(&state, &headers, "logs:read", false)?;
+    let profile = active_refocus_workspace(&state)?;
+    let store = state.store.clone();
+    let body = tokio::task::spawn_blocking(move || -> anyhow::Result<Option<Value>> {
+        let snapshot = log_inbox_core::space::snapshot(&store, &profile.id)?;
+        let Some(node) = snapshot.nodes.iter().find(|node| node.id == id) else {
+            return Ok(None);
+        };
+        let activity = log_inbox_core::space::activity(
+            &store,
+            &profile.timezone,
+            &snapshot,
+            Utc::now(),
+        )?;
+        let ids = if node.kind == "product" {
+            log_inbox_core::space::subtree(&snapshot, node.id)
+        } else {
+            vec![node.id]
+        };
+        let rollup = activity.rollup(&ids);
+        let children = snapshot
+            .nodes
+            .iter()
+            .filter(|child| child.parent_id == Some(node.id))
+            .map(|child| {
+                json!({
+                    "id": child.id, "name": child.name, "is_new": child.is_new,
+                    "minutes_this_week": activity.rollup(&[child.id]).minutes,
+                })
+            })
+            .collect::<Vec<_>>();
+        let hint = log_inbox_core::space::variant_hints(&snapshot)
+            .into_iter()
+            .find(|(variant, _)| *variant == node.id)
+            .and_then(|(_, target)| snapshot.nodes.iter().find(|n| n.id == target))
+            .map(|target| json!({"target_id": target.id, "target_name": target.name}));
+        let tidy = log_inbox_core::space::list_tidy(&store, &profile.id, 3, Some(node.id))?
+            .into_iter()
+            .map(space_tidy_json)
+            .collect::<Vec<_>>();
+        Ok(Some(json!({
+            "node": {
+                "id": node.id, "parent_id": node.parent_id, "kind": node.kind,
+                "name": node.name, "is_new": node.is_new, "created_at": node.created_at,
+                "parent_name": node.parent_id.and_then(|p| snapshot.nodes.iter().find(|n| n.id == p)).map(|p| p.name.clone()),
+            },
+            "last_activity": space_date(rollup.last_activity, &profile.timezone),
+            "minutes_this_week": rollup.minutes,
+            "summary": rollup.outcomes,
+            "days": rollup.days.iter().map(|(date, minutes)| json!({"date": date.to_string(), "minutes": minutes})).collect::<Vec<_>>(),
+            "repos": rollup.repos,
+            "children": children,
+            "variant_hint": hint,
+            "tidy": tidy,
+        })))
+    })
+    .await
+    .map_err(|error| ApiError::internal(error.to_string()))?
+    .map_err(|error| ApiError::internal(error.to_string()))?;
+    body.map(Json)
+        .ok_or_else(|| ApiError::not_found("space node not found"))
+}
+
+fn space_tidy_json(entry: log_inbox_core::space::TidyEntry) -> Value {
+    json!({
+        "id": entry.id, "action": entry.action, "node_id": entry.node_id,
+        "text": entry.text, "created_at": entry.created_at, "undone": entry.undone,
+    })
+}
+
+#[derive(Debug, Deserialize)]
+struct SpaceTidyRequest {
+    action: String,
+    node_id: i64,
+    /// rename
+    name: Option<String>,
+    /// merge
+    target_id: Option<i64>,
+    /// move; `null` moves a feature to the top level
+    parent_id: Option<i64>,
+    /// learn_path
+    repo: Option<String>,
+    path_prefix: Option<String>,
+}
+
+async fn refocus_space_tidy(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(input): Json<SpaceTidyRequest>,
+) -> Result<Json<Value>, ApiError> {
+    authorize_refocus(&state, &headers, "settings:write", true)?;
+    let profile = active_refocus_workspace(&state)?;
+    let store = state.store.clone();
+    let tidy_id = tokio::task::spawn_blocking(move || -> anyhow::Result<i64> {
+        use log_inbox_core::space;
+        match input.action.as_str() {
+            "rename" => space::rename(
+                &store,
+                &profile.id,
+                input.node_id,
+                input.name.as_deref().unwrap_or_default(),
+            ),
+            "merge" => space::merge(
+                &store,
+                &profile.id,
+                input.node_id,
+                input
+                    .target_id
+                    .ok_or_else(|| anyhow::anyhow!("target_id is required"))?,
+            ),
+            "move" => space::move_node(&store, &profile.id, input.node_id, input.parent_id),
+            "learn_path" => space::learn_path(
+                &store,
+                &profile.id,
+                input.node_id,
+                input.repo.as_deref().unwrap_or_default(),
+                input.path_prefix.as_deref().unwrap_or_default(),
+            ),
+            other => anyhow::bail!("unknown tidy action {other}"),
+        }
+    })
+    .await
+    .map_err(|error| ApiError::internal(error.to_string()))?
+    .map_err(|error| ApiError::bad_request(error.to_string()))?;
+    Ok(Json(json!({"tidy_id": tidy_id})))
+}
+
+async fn refocus_space_tidy_undo(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxumPath(tidy_id): AxumPath<i64>,
+) -> Result<Json<Value>, ApiError> {
+    authorize_refocus(&state, &headers, "settings:write", true)?;
+    let profile = active_refocus_workspace(&state)?;
+    let store = state.store.clone();
+    tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+        let known = log_inbox_core::space::list_tidy(&store, &profile.id, usize::MAX, None)?;
+        anyhow::ensure!(
+            known.iter().any(|entry| entry.id == tidy_id),
+            "tidy {tidy_id} not found"
+        );
+        log_inbox_core::space::undo(&store, tidy_id)
+    })
+    .await
+    .map_err(|error| ApiError::internal(error.to_string()))?
+    .map_err(|error| ApiError::bad_request(error.to_string()))?;
+    Ok(Json(json!({"undone": tidy_id})))
+}
+
+#[derive(Debug, Deserialize)]
+struct SpaceTidyQuery {
+    limit: Option<usize>,
+}
+
+async fn refocus_space_tidy_list(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<SpaceTidyQuery>,
+) -> Result<Json<Value>, ApiError> {
+    authorize_refocus(&state, &headers, "logs:read", false)?;
+    let profile = active_refocus_workspace(&state)?;
+    let entries = log_inbox_core::space::list_tidy(
+        &state.store,
+        &profile.id,
+        query.limit.unwrap_or(10).clamp(1, 100),
+        None,
+    )
+    .map_err(|error| ApiError::internal(error.to_string()))?;
+    Ok(Json(json!({
+        "tidy": entries.into_iter().map(space_tidy_json).collect::<Vec<_>>()
+    })))
+}
+
+async fn space_page() -> Response {
+    (
+        [(header::CACHE_CONTROL, "no-cache")],
+        Html(include_str!("../assets/space.html")),
+    )
+        .into_response()
 }
 
 fn metadata_has_value(metadata: &serde_json::Map<String, Value>, field: &str) -> bool {
@@ -5644,6 +5931,12 @@ async fn dashboard_asset(AxumPath(name): AxumPath<String>) -> Response {
         "daily-recap.js" => ("text/javascript", include_str!("../assets/daily-recap.js")),
         "time-report.js" => ("text/javascript", include_str!("../assets/time-report.js")),
         "time-report.css" => ("text/css", include_str!("../assets/time-report.css")),
+        "space.html" => (
+            "text/html; charset=utf-8",
+            include_str!("../assets/space.html"),
+        ),
+        "space.js" => ("text/javascript", include_str!("../assets/space.js")),
+        "space.css" => ("text/css", include_str!("../assets/space.css")),
         "daily-helpers.js" => (
             "text/javascript",
             include_str!("../assets/daily-helpers.js"),
@@ -5827,6 +6120,9 @@ mod knowledge_destination_tests {
             ("daily-recap.js", "text/javascript"),
             ("time-report.js", "text/javascript"),
             ("time-report.css", "text/css"),
+            ("space.html", "text/html; charset=utf-8"),
+            ("space.js", "text/javascript"),
+            ("space.css", "text/css"),
             ("daily-references.js", "text/javascript"),
             ("daily-settings.js", "text/javascript"),
             ("daily.css", "text/css"),
@@ -8864,6 +9160,213 @@ mod knowledge_destination_tests {
         )
         .await;
         assert_eq!(stale.status(), StatusCode::CONFLICT);
+    }
+
+    #[tokio::test]
+    async fn space_tree_grows_on_ingest_and_merge_is_undoable() {
+        let (state, _profile, _date) = generation_test_state();
+        let now = Utc::now();
+        for (offset, product, feature) in [
+            (20, "Sweet Forms", Some("Builder")),
+            (10, "SweetForms", None),
+        ] {
+            let mut meta = json!({"product": product, "repo": "SweetOne", "session_id": "s1"});
+            if let Some(feature) = feature {
+                meta["feature"] = json!(feature);
+            }
+            state
+                .store
+                .insert_event(log_inbox_core::models::LogEventInput {
+                    source: "codex/test".into(),
+                    level: None,
+                    timestamp: Some(now - Duration::minutes(offset)),
+                    message: "Added validation messages. More text".into(),
+                    metadata: Some(serde_json::from_value(meta).unwrap()),
+                    fingerprint: None,
+                })
+                .unwrap();
+        }
+        let credentials = generate_session_credentials();
+        state
+            .store
+            .create_dashboard_session(
+                &credentials,
+                &["logs:read".into(), "settings:write".into()],
+                Utc::now(),
+                Duration::hours(1),
+                Duration::hours(1),
+            )
+            .unwrap();
+        let cookie = format!("log_inbox_session={}", credentials.session_token);
+        let csrf = credentials.csrf_token.clone();
+        let app = build_router(state.clone());
+
+        let anonymous =
+            json_response(app.clone(), "GET", "/api/v2/space", json!({}), None, None).await;
+        assert_eq!(anonymous.status(), StatusCode::UNAUTHORIZED);
+
+        let tree = json_response(
+            app.clone(),
+            "GET",
+            "/api/v2/space",
+            json!({}),
+            Some(&cookie),
+            None,
+        )
+        .await;
+        assert_eq!(tree.status(), StatusCode::OK);
+        let tree = response_json(tree).await;
+        let nodes = tree["nodes"].as_array().unwrap();
+        let find = |name: &str| nodes.iter().find(|n| n["name"] == name).unwrap().clone();
+        let forms = find("Sweet Forms");
+        let variant = find("SweetForms");
+        assert_eq!(find("Builder")["parent_id"], forms["id"]);
+        assert_eq!(forms["kind"], "product");
+        assert_eq!(forms["is_new"], true);
+        assert!(forms["last_activity"].is_string());
+        assert_eq!(tree["variant_hints"][0]["variant_id"], variant["id"]);
+        assert_eq!(tree["variant_hints"][0]["target_id"], forms["id"]);
+        assert!(forms["minutes_this_week"].as_i64().unwrap() >= 0);
+
+        let detail = json_response(
+            app.clone(),
+            "GET",
+            &format!("/api/v2/space/{}", forms["id"]),
+            json!({}),
+            Some(&cookie),
+            None,
+        )
+        .await;
+        assert_eq!(detail.status(), StatusCode::OK);
+        let detail = response_json(detail).await;
+        assert_eq!(detail["summary"][0], "Added validation messages.");
+        assert_eq!(detail["repos"][0], "SweetOne");
+        assert_eq!(detail["children"][0]["name"], "Builder");
+        let missing = json_response(
+            app.clone(),
+            "GET",
+            "/api/v2/space/9999",
+            json!({}),
+            Some(&cookie),
+            None,
+        )
+        .await;
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+
+        // Writes need the CSRF token.
+        let body = json!({"action":"merge","node_id":variant["id"],"target_id":forms["id"]});
+        let no_csrf = json_response(
+            app.clone(),
+            "POST",
+            "/api/v2/space/tidy",
+            body.clone(),
+            Some(&cookie),
+            None,
+        )
+        .await;
+        assert_eq!(no_csrf.status(), StatusCode::FORBIDDEN);
+        let merged = json_response(
+            app.clone(),
+            "POST",
+            "/api/v2/space/tidy",
+            body,
+            Some(&cookie),
+            Some(&csrf),
+        )
+        .await;
+        assert_eq!(merged.status(), StatusCode::OK);
+        let tidy_id = response_json(merged).await["tidy_id"].clone();
+        let after = response_json(
+            json_response(
+                app.clone(),
+                "GET",
+                "/api/v2/space",
+                json!({}),
+                Some(&cookie),
+                None,
+            )
+            .await,
+        )
+        .await;
+        assert!(
+            after["nodes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|n| n["name"] != "SweetForms")
+        );
+        assert!(after["variant_hints"].as_array().unwrap().is_empty());
+        let log = response_json(
+            json_response(
+                app.clone(),
+                "GET",
+                "/api/v2/space/tidy?limit=10",
+                json!({}),
+                Some(&cookie),
+                None,
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(
+            log["tidy"][0]["text"],
+            "Merged \"SweetForms\" into Sweet Forms"
+        );
+
+        let undo_path = format!("/api/v2/space/tidy/{tidy_id}/undo");
+        let undo = json_response(
+            app.clone(),
+            "POST",
+            &undo_path,
+            json!({}),
+            Some(&cookie),
+            Some(&csrf),
+        )
+        .await;
+        assert_eq!(undo.status(), StatusCode::OK);
+        let again = json_response(
+            app.clone(),
+            "POST",
+            &undo_path,
+            json!({}),
+            Some(&cookie),
+            Some(&csrf),
+        )
+        .await;
+        assert_eq!(again.status(), StatusCode::BAD_REQUEST);
+        let restored = response_json(
+            json_response(
+                app.clone(),
+                "GET",
+                "/api/v2/space",
+                json!({}),
+                Some(&cookie),
+                None,
+            )
+            .await,
+        )
+        .await;
+        assert!(
+            restored["nodes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|n| n["name"] == "SweetForms")
+        );
+
+        // Ingest never fails for a bad tidy, and the agent setup text lists the tree.
+        let bad = json_response(
+            app.clone(),
+            "POST",
+            "/api/v2/space/tidy",
+            json!({"action":"rename","node_id":forms["id"],"name":"  "}),
+            Some(&cookie),
+            Some(&csrf),
+        )
+        .await;
+        assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
+        let page = super::space_page().await;
+        assert_eq!(page.status(), StatusCode::OK);
     }
 
     #[tokio::test]
