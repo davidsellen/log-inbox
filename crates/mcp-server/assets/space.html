@@ -5,73 +5,16 @@
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>Log Inbox · Space</title>
     <link rel="stylesheet" href="/assets/space.css" />
+    <link rel="stylesheet" href="/assets/shell.css" />
   </head>
-  <body>
-    <header>
-      <div class="bar">
-        <a class="brand" href="/">Log Inbox</a>
-        <nav class="actions" aria-label="Pages">
-          <a class="header-link" href="/">Daily</a>
-          <a class="header-link" href="/time-report">Time report</a>
-          <a class="header-link" href="/space" aria-current="page">Space</a>
-          <a class="header-link" href="/?view=settings">Settings</a>
-        </nav>
-      </div>
-    </header>
-    <div class="notices">
-      <div id="sp-signin" class="notice" hidden>
-        You're signed out. <a href="/">Sign in on Daily</a>, then come back to
-        this page.
-      </div>
-      <div id="sp-offline" class="notice error" hidden>
-        Log Inbox could not be reached.
-        <button id="sp-retry" type="button">Try again</button>
-      </div>
-      <div id="sp-locked" class="notice" hidden>
-        Changes are locked. <a href="/">Unlock changes on Daily</a>, then reload
-        this page.
-      </div>
+  <body data-page="space" data-rail="Space pages">
+    <div data-shell-content class="sp-content">
       <p id="sp-error" class="sp-error" role="alert" hidden></p>
-    </div>
-    <div id="frame">
-      <div id="sp-status" class="sp-status" role="status">Loading…</div>
-      <div class="layout" id="layout" hidden>
-        <aside class="tree" id="treeCol" aria-label="Space navigation">
-          <div class="thead">
-            <div class="sw">
-              <input
-                id="q"
-                type="search"
-                placeholder="Filter"
-                aria-label="Filter notes and agent modules"
-                autocomplete="off"
-              /><kbd>/</kbd>
-            </div>
-            <a href="#" id="tidyLink" hidden></a>
-          </div>
-          <button
-            class="newpg"
-            data-act="newhere"
-            title="Create a page inside the selected item"
-          >
-            + New page
-          </button>
-          <ul id="tree" role="tree" aria-label="Space"></ul>
-          <div id="treefoot"></div>
-        </aside>
-        <div
-          class="rz"
-          id="rz"
-          role="separator"
-          aria-orientation="vertical"
-          aria-label="Resize tree"
-          aria-valuemin="220"
-          aria-valuemax="480"
-          tabindex="0"
-        ></div>
-        <div class="scrim" id="scrim"></div>
-        <main class="content" id="content"></main>
-      </div>
+      <div id="frame">
+        <div id="sp-status" class="sp-status" role="status">Loading…</div>
+        <div class="layout" id="layout" hidden>
+          <main class="content" id="content"></main>
+        </div>
       <div id="menu" role="menu" hidden></div>
       <div id="dlg" hidden>
         <div class="box" role="dialog" aria-modal="true" aria-labelledby="dt">
@@ -123,6 +66,34 @@
       </div>
       <div id="toast" role="status" hidden></div>
     </div>
+    </div>
+    <div data-shell-rail>
+      <div class="ra">
+        <button
+          class="it act"
+          data-act="newhere"
+          type="button"
+          title="Create a page inside the selected page"
+        >
+          <i class="ic">+</i>New page
+        </button>
+        <a href="#" id="tidyLink" class="it" hidden></a>
+      </div>
+      <div class="sw">
+        <input
+          id="q"
+          class="rsq"
+          type="search"
+          placeholder="Filter pages"
+          aria-label="Filter pages"
+          autocomplete="off"
+        /><kbd>/</kbd>
+      </div>
+      <div class="rl">Your pages</div>
+      <ul id="tree" role="tree" aria-label="Space"></ul>
+      <div id="treefoot" class="rf"></div>
+    </div>
+    <script type="module" src="/assets/shell.js"></script>
     <script type="module" src="/assets/space.js"></script>
   </body>
 </html>

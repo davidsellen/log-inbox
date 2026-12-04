@@ -3,6 +3,14 @@
 // activity wait under "From agents". Tidy-ups (rename, move, merge, fold) are
 // undoable and never rewrite the events themselves.
 
+import {
+  showNotice,
+  hideNotice,
+  setLocked,
+  registerKeys,
+  closeRail,
+} from "./shell.js";
+
 const $ = (s, r = document) => r.querySelector(s);
 const $$ = (s, r = document) => [...r.querySelectorAll(s)];
 const esc = (s) =>
@@ -17,6 +25,11 @@ const unesc = (s) =>
     .replace(/&quot;/g, '"')
     .replace(/&amp;/g, "&");
 const f1 = (n) => n.toFixed(1);
+const slug = (s) =>
+  String(s)
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-|-$/g, "");
 const norm = (s) => String(s).trim().replace(/\s+/g, " ").toLowerCase();
 
 let csrf = null;
@@ -34,10 +47,8 @@ let rebuilt = null; // { events } until the owner moves on
 let rm = null; // the remove dialog in progress
 let older = new Set();
 let fresh = new Set();
-let drawer = false;
 let renaming = null;
 let menuFor = null;
-let W = 280;
 let importInfo = { vault_connected: false, has_run: false };
 let detail = null; // { key, ... } for the selected page
 let ed = null; // the editor in progress
@@ -46,12 +57,6 @@ const acs = { i: 0, items: [], start: 0 };
 let loaded = false;
 let toastTimer = 0;
 let lastSavedOpen = "";
-
-try {
-  W = +localStorage.getItem("li.space.w") || 280;
-} catch {
-  // storage unavailable: default width
-}
 
 // ---- Fetch, auth and failures (same patterns as the time report) ----
 
@@ -85,9 +90,9 @@ function showError(message) {
 }
 
 function signedOut() {
-  $("#sp-signin").hidden = false;
+  showNotice("signedout", { onSignedIn: () => boot() });
   $("#layout").hidden = true;
-  $("#sp-locked").hidden = true;
+  setLocked(false);
   $("#sp-status").textContent = "";
 }
 
@@ -99,9 +104,9 @@ function fail(error) {
   }
   let message = error.message;
   if (error.status === 403)
-    message = "Unlock changes on Daily, then try again.";
+    message = "Changes are locked. Unlock above, then try again.";
   else if (error.status === 0) {
-    $("#sp-offline").hidden = false;
+    showNotice("offline", { onRetry: () => void boot() });
     message = "";
   }
   showError(message);
@@ -133,6 +138,7 @@ function adapt(list) {
       aliases: n.aliases || [],
       h: (n.minutes_this_week || 0) / 60,
       last: n.last_activity || "",
+      reports: n.reports || 0,
     };
   });
 }
@@ -401,25 +407,30 @@ function renderTree(focus) {
     return `<li class="row t-${type}${menuFor === r.id ? " mo" : ""}" ${a} title="${esc(nm)}">${g}${r.exp !== null || r.more ? CH : '<span class="chev"></span>'}${label}${tag}${dot}${more}</li>`;
   }).join("");
   const parts = [];
-  if (!importInfo.vault_connected && !hasCurated())
-    parts.push("No notes folder connected.");
   if (importInfo.vault_connected)
-    parts.push('<a href="#" data-act="import">Bring in notes</a>');
-  const goneCount = gone.length + (prevSpace ? 1 : 0);
-  if (goneCount)
     parts.push(
-      `<a href="#" data-act="gone" class="quiet">Recently removed (${goneCount})</a>`,
+      '<a href="#" class="it" data-act="import"><i class="ic">↥</i>Import pages</a>',
     );
-  parts.push('<a href="#" data-act="startover" class="quiet">Start over…</a>');
-  $("#treefoot").innerHTML = parts.length
-    ? `<div class="treefoot">${parts.join(" ")}</div>`
-    : "";
+  else if (!hasCurated())
+    parts.push('<p class="rnote">Markdown sync is off.</p>');
+  const goneCount = gone.length + (prevSpace ? 1 : 0);
+  parts.push(
+    `<a href="#" class="it${view === "removed" ? " sel" : ""}" data-act="gone"><i class="ic">↺</i>Recently removed${goneCount ? `<span class="n">${goneCount}</span>` : ""}</a>`,
+  );
+  parts.push(
+    '<a href="/?view=knowledge" class="it" id="refnotes"><i class="ic">◫</i>Reference notes (older)</a>',
+  );
+  parts.push(
+    '<a href="#" class="it q" data-act="startover"><i class="ic">⟲</i>Start over…</a>',
+  );
+  $("#treefoot").innerHTML = parts.join("");
   if (!R.length)
     el.innerHTML = `<li class="treeempty" role="none">${N.length ? "No matches" : "Nothing yet"}</li>`;
   const t = tidyList().length;
   const tl = $("#tidyLink");
   tl.hidden = !t;
-  tl.textContent = `${t} to tidy`;
+  tl.innerHTML = `<i class="ic">✓</i>Tidy<span class="bdg">${t}</span>`;
+  tl.classList.toggle("sel", view === "tidy");
   tl.setAttribute("aria-current", String(view === "tidy"));
   $("#q").disabled = !N.length;
   saveOpen();
@@ -440,16 +451,22 @@ function renderTree(focus) {
 function renderAll(focus) {
   renderTree(focus);
   renderPage();
-  $("#layout").classList.toggle("drawer", drawer);
 }
 
 // ---- Page ----
 
-const browseBtn = '<button class="browse" data-act="browse">Browse</button>';
+const browseBtn = "";
 
-function headRow(n, fa) {
-  const canWrite = !fa && n.kind !== "group" && detail && detail.key === sel;
-  return `<div class="hrow"><h1>${esc(n.name)}</h1>${canWrite ? `<button data-act="edit" title="Edit (e)">${detail.body ? "Edit" : "Write a note"}</button>` : ""}</div>`;
+function headRow(n, fa, ctx = "") {
+  const ready = !fa && n.kind !== "group" && detail && detail.key === sel;
+  const edit = ready
+    ? '<button class="li-btn" data-act="edit" title="Edit page (e)">✎ Edit page</button>'
+    : "";
+  const more =
+    !fa && detail && detail.key === sel
+      ? '<button class="li-ghost li-more" data-act="pagemenu" aria-label="More actions" aria-haspopup="menu">⋯</button>'
+      : "";
+  return `<div class="hrow li-ph"><div class="grow"><h1>${esc(n.name)}</h1>${ctx}</div><span class="li-pa">${edit}${more}</span></div>`;
 }
 
 function crumbsFor(n, fa) {
@@ -509,10 +526,10 @@ function renderPage() {
   }
   const n = get(sel);
   if (!n) {
-    c.innerHTML = `<div class="pg">${browseBtn}<p class="empty">${
+    c.innerHTML = `<div class="pg"><p class="empty">${
       loaded && !hasCurated() && N.length
         ? "Pick anything and write what it is. Agents keep adding recent work."
-        : "Pick something from the tree."
+        : "Pick a page from the list."
     }</p></div>`;
     return;
   }
@@ -534,36 +551,94 @@ function renderPage() {
             : `<button data-act="movepick" data-id="${n.id}">Move to…</button>`
         }</div>`
       : "";
-  const meta = !d
-    ? ""
+  const tot = d ? d.minutes / 60 : 0;
+  const product = path(fa ? get(n.p) : n).find((x) => x.kind === "product");
+  const lastDay = d && d.recent[0] && d.recent[0].date;
+  const links = [];
+  if (tot > 0)
+    links.push(
+      `<a href="/time-report${product ? `?space=${encodeURIComponent(slug(product.name))}` : ""}">On your time report</a>`,
+    );
+  if (lastDay) links.push(`<a href="/?date=${lastDay}">See the day</a>`);
+  const ctxParts = !d
+    ? []
     : fa
-      ? `${ks.length} raw modules created from agent activity`
-      : [...d.repos, n.agent ? "from agents" : ""].filter(Boolean).join(" · ");
-  const head = `${browseBtn}<nav class="crumb" aria-label="Breadcrumb">${crumbs.join("<i>›</i>")}</nav>${headRow(n, fa)}${meta ? `<p class="meta">${esc(meta)}</p>` : ""}${rebuilt ? `<p class="note2" role="status">Space rebuilt from ${rebuilt.events.toLocaleString("en")} events. Pages you wrote are unchanged.</p>` : ""}${tn}`;
+      ? [`${ks.length} sources that agents reported on, not yet written up as pages`]
+      : [
+          d.updatedAt ? `Updated ${esc(fmtDate(String(d.updatedAt).slice(0, 10)))}` : "",
+          n.agent ? "from agents" : "",
+          ...d.repos.map(esc),
+        ].filter(Boolean);
+  const ctx = d
+    ? `<p class="li-ctx">${[...ctxParts, ...links].join(" · ")}</p>`
+    : "";
+  const head = `<nav class="crumb" aria-label="Breadcrumb">${crumbs.join("<i>›</i>")}</nav>${headRow(n, fa, ctx)}${rebuilt ? `<p class="note2" role="status">Space rebuilt from ${rebuilt.events.toLocaleString("en")} events. Pages you wrote are unchanged.</p>` : ""}${tn}`;
   if (!d) {
     c.innerHTML = `<div class="pg">${head}<p class="empty">Loading…</p></div>`;
     return;
   }
+  if (fa) {
+    c.innerHTML = `<div class="pg wide">${head}${agentListHtml(ks)}</div>`;
+    paintAgents(ks);
+    return;
+  }
   const R = d.recent;
-  const tot = d.minutes / 60;
   const lf = d.linked.filter((x) => get(String(x.id)));
-  const empty = !d.body && !R.length && !ks.length && !lf.length && !tot && !fa;
-  c.innerHTML = `<div class="pg">${head}
+  const empty = !d.body && !R.length && !ks.length && !lf.length && !tot;
+  const origin = n.agent ? "From agents" : n.origin === "agent" ? "Agent reports" : n.hasBody ? "Written" : "Imported";
+  const side = `<aside class="li-col-side" aria-label="About this page">${
+    lf.length
+      ? `<section class="sec sidebox"><h2>Linked from</h2>${lf.map((x) => `<a class="bl" href="#" data-go="${x.id}">${esc(x.name)}</a>`).join("")}</section>`
+      : ""
+  }<section class="sec sidebox"><h2>Details</h2><dl class="dl"><dt>Origin</dt><dd>${esc(origin)}</dd>${d.updatedAt ? `<dt>Updated</dt><dd>${esc(fmtDate(String(d.updatedAt).slice(0, 10)))}</dd>` : ""}<dt>This week</dt><dd>${tot > 0 ? `${f1(tot)} h${ks.length ? ", including everything inside" : ""}` : "No time yet"}</dd>${d.repos.length ? `<dt>Repos</dt><dd>${d.repos.map(esc).join(", ")}</dd>` : ""}</dl></section></aside>`;
+  c.innerHTML = `<div class="pg wide">${head}<div class="li-cols"><div class="li-col-main">
  ${d.body ? `<div class="prose">${md(d.body)}</div>` : ""}
- ${empty ? '<p class="empty">Nothing here yet. Write a note or wait for agent activity.</p>' : ""}
+ ${empty ? '<p class="empty">Nothing here yet. Edit this page or wait for agent reports.</p>' : ""}
  ${R.length ? `<section class="sec"><h2>Recent work</h2>${R.map((r) => `<div class="rw"><span class="d">${esc(fmtDate(r.date))}</span><span>${esc(r.outcome)}</span><span class="r">${esc(r.repo || "")}</span></div>`).join("")}</section>` : ""}
  ${
    ks.length
-     ? `<section class="sec"><h2>${fa ? "Modules" : "Notes inside"}</h2><div class="grid">${ks
+     ? `<section class="sec"><h2>Pages inside</h2><div class="grid">${ks
          .map((k) => {
            const kc = kids(k.id).length;
-           return `<a class="card" href="#" data-go="${k.id}"><b>${esc(k.name)}</b>${kc ? `<small>${kc} notes</small>` : ""}</a>`;
+           return `<a class="card" href="#" data-go="${k.id}"><b>${esc(k.name)}</b>${kc ? `<small>${kc} pages</small>` : ""}</a>`;
          })
          .join("")}</div></section>`
      : ""
- }
- ${lf.length ? `<section class="sec"><h2>Linked from</h2><div class="chips">${lf.map((x) => `<a class="chip" href="#" data-go="${x.id}">${esc(x.name)}</a>`).join("")}</div></section>` : ""}
- ${tot > 0 ? `<footer class="time"><span>Time</span><b>${f1(tot)} h</b><span>this week${fa || ks.length ? ", including everything inside" : ""}</span></footer>` : ""}</div>`;
+ }</div>${side}</div></div>`;
+}
+
+// "From agents": every source agents reported on, as a searchable list.
+let agentSearch = "";
+let agentSort = "active";
+function agentListHtml(ks) {
+  return `<div class="tools"><input class="rsq" id="faq" type="search" placeholder="Search sources" aria-label="Search sources" value="${esc(agentSearch)}"><span class="li-seg" role="group" aria-label="Sort by">${[
+    ["active", "Last active"],
+    ["name", "Name"],
+    ["reports", "Reports"],
+  ]
+    .map(
+      ([k, label]) =>
+        `<button type="button" data-sort="${k}" aria-pressed="${agentSort === k}">${label}</button>`,
+    )
+    .join("")}</span></div><div class="sec lrows" id="fa-list" role="table" aria-label="Agent sources"></div>`;
+}
+function paintAgents(ks) {
+  const box = $("#fa-list");
+  if (!box) return;
+  const f = norm(agentSearch);
+  const list = ks.filter((k) => !f || norm(k.name).includes(f));
+  if (agentSort === "name") list.sort(byNameSort);
+  else if (agentSort === "reports")
+    list.sort((a, b) => b.reports - a.reports || byNameSort(a, b));
+  else list.sort((a, b) => b.last.localeCompare(a.last) || byNameSort(a, b));
+  box.innerHTML = list.length
+    ? `<div class="lrow h" role="row"><span role="columnheader">Name</span><span role="columnheader">Last active</span><span role="columnheader">Reports</span></div>${list
+        .map(
+          (k) =>
+            `<div class="lrow" role="row"><span role="cell"><a href="#" data-go="${k.id}">${esc(k.name)}</a></span><span role="cell">${k.last ? esc(fmtDate(k.last)) : "–"}</span><span role="cell">${k.reports || "–"}</span></div>`,
+        )
+        .join("")}`
+    : '<p class="empty">No sources match.</p>';
 }
 
 async function loadDetail() {
@@ -769,13 +844,13 @@ async function flush(e) {
           if (await settleConflict(e, text, error)) continue;
           break;
         } else if (error.status === 403)
-          setStatus("Unlock changes on Daily, then try again.", true);
+          setStatus("Changes are locked. Unlock above, then try again.", true);
         else if (error.status === 401) {
           signedOut();
           setStatus("You are signed out. Your text is still here.", true);
         } else if (error.status === 0) {
-          $("#sp-offline").hidden = false;
-          setStatus("Not saved. Log Inbox could not be reached.", true);
+          showNotice("offline", { onRetry: () => void boot() });
+          setStatus("Not saved. Your text is still here.", true);
         } else setStatus(error.message, true);
         break;
       }
@@ -1144,7 +1219,21 @@ function ensureOpen(id) {
   }
 }
 
-function select(id, focusTree) {
+// Places push, so Back returns to the previous page; reload and the first
+// default selection replace instead.
+const urlFor = () =>
+  view === "page"
+    ? sel
+      ? `/space?node=${sel}`
+      : "/space"
+    : `/space?view=${view}`;
+function writeUrl(push) {
+  const url = urlFor();
+  if (url === `${location.pathname}${location.search}`) return;
+  history[push ? "pushState" : "replaceState"]({ space: true }, "", url);
+}
+
+function select(id, focusTree, fromHistory) {
   const n = get(id);
   if (!n) return;
   if (ed && ed.id !== id) void leaveEditor();
@@ -1156,10 +1245,11 @@ function select(id, focusTree) {
   if (!q) ensureOpen(id);
   if (!q && n.type !== "agent" && N.some((x) => x.p === id || n.type === "fa"))
     open.add(id);
-  drawer = false;
+  closeRail();
   detail = null;
+  if (!fromHistory) writeUrl(true);
   renderAll(focusTree);
-  $("#content").scrollTop = 0;
+  window.scrollTo(0, 0);
   void loadDetail();
 }
 
@@ -1241,8 +1331,9 @@ async function newPage(pid) {
     sel = String(r.id);
     foc = sel;
     view = "page";
-    drawer = false;
+    closeRail();
     renaming = sel;
+    writeUrl(true);
     renderAll();
     toast(
       `Created a new page${par ? ` inside ${par.name}` : ""}. Name it, then write.`,
@@ -1256,6 +1347,8 @@ async function newPage(pid) {
 function startRename(id) {
   const n = get(id);
   if (!n || n.type === "fa" || id.startsWith("more:")) return;
+  if (matchMedia("(max-width: 959px)").matches)
+    document.querySelector(".li-menu")?.click();
   renaming = id;
   renderTree();
 }
@@ -1316,7 +1409,10 @@ $("#menu").addEventListener("click", (e) => {
   const n = get(id);
   if (k === "new") void newPage(n.agent ? n.p : id);
   else if (k === "move" || k === "merge") pick(id, k);
-  else if (k === "rename") startRename(id);
+  else if (k === "hist") {
+    startEdit(id);
+    void showHistory();
+  } else if (k === "rename") startRename(id);
   else if (k === "fold") void mergeInto(id, n.p, "Folded");
   else if (k === "remove") openRemove(id);
 });
@@ -1863,35 +1959,29 @@ document.addEventListener("keydown", (e) => {
     e.preventDefault();
     return startEdit(sel);
   }
-  if (e.key === "/" && !typing && !e.metaKey && !e.ctrlKey) {
-    e.preventDefault();
-    const b = $(".browse");
-    if (b && getComputedStyle(b).display !== "none" && !drawer) {
-      drawer = true;
-      $("#layout").classList.add("drawer");
-    }
+});
+registerKeys({
+  search: () => {
     $("#q").focus();
     $("#q").select();
-  }
-  if (e.key === "Escape" && drawer && $("#menu").hidden && $("#dlg").hidden) {
-    drawer = false;
-    $("#layout").classList.remove("drawer");
-  }
+  },
 });
 $("#tidyLink").onclick = (e) => {
   e.preventDefault();
   view = "tidy";
-  drawer = false;
+  closeRail();
+  writeUrl(true);
   renderAll();
-  $("#content").scrollTop = 0;
-};
-$("#scrim").onclick = () => {
-  drawer = false;
-  $("#layout").classList.remove("drawer");
+  window.scrollTo(0, 0);
 };
 
 document.addEventListener("click", (e) => {
-  if (!e.target.closest("#menu") && !e.target.closest(".more") && menuFor)
+  if (
+    !e.target.closest("#menu") &&
+    !e.target.closest(".more") &&
+    !e.target.closest("[data-act=pagemenu]") &&
+    menuFor
+  )
     closeMenu();
   const tb = e.target.closest("[data-tab]");
   if (tb && ed) {
@@ -1908,6 +1998,15 @@ document.addEventListener("click", (e) => {
   if (fm) fmtMd(fm.dataset.fmt);
   const rs = e.target.closest("[data-restore]");
   if (rs) void restore(+rs.dataset.restore);
+  const srt = e.target.closest("[data-sort]");
+  if (srt) {
+    agentSort = srt.dataset.sort;
+    for (const b of $$("[data-sort]"))
+      b.setAttribute("aria-pressed", String(b === srt));
+    const n = get(sel);
+    if (n && n.type === "fa") paintAgents(ags(n.p));
+    return;
+  }
   const go = e.target.closest("[data-go]");
   if (go) {
     e.preventDefault();
@@ -1917,12 +2016,12 @@ document.addEventListener("click", (e) => {
   if (!a) return;
   const k = a.dataset.act;
   const id = a.dataset.id;
-  if (k === "browse") {
-    drawer = true;
-    $("#layout").classList.add("drawer");
-  } else if (k === "import") {
+  if (k === "import") {
     e.preventDefault();
     void importNotes();
+  } else if (k === "pagemenu") {
+    if (menuFor) closeMenu();
+    else openPageMenu(a);
   } else if (k === "edit") startEdit(sel);
   else if (k === "done") void done();
   else if (k === "keepmine") void keepMine();
@@ -1946,9 +2045,10 @@ document.addEventListener("click", (e) => {
   else if (k === "gone") {
     e.preventDefault();
     view = "removed";
-    drawer = false;
+    closeRail();
+    writeUrl(true);
     renderAll();
-    $("#content").scrollTop = 0;
+    window.scrollTo(0, 0);
   } else if (k === "restore") void restorePage(id);
   else if (k === "restoresnap" || k === "restoresnapno") {
     confirmSnap = k === "restoresnap";
@@ -1961,6 +2061,49 @@ document.addEventListener("click", (e) => {
     e.preventDefault();
     openStartOver();
   }
+});
+
+addEventListener("popstate", async () => {
+  if (!loaded) return;
+  const params = new URLSearchParams(location.search);
+  const wanted = params.get("view");
+  if (ed) await leaveEditor();
+  if (wanted === "tidy" || wanted === "removed") {
+    view = wanted;
+    closeRail();
+    renderAll();
+    return;
+  }
+  const node = params.get("node");
+  if (node && get(node)) select(node, false, true);
+  else {
+    view = "page";
+    sel = null;
+    detail = null;
+    renderAll();
+  }
+});
+
+function openPageMenu(button) {
+  const n = get(sel);
+  if (!n || n.type === "fa") return;
+  const grp = n.kind === "group";
+  menuFor = sel;
+  renderTree();
+  const m = $("#menu");
+  m.innerHTML = `<button role="menuitem" data-m="rename">Rename</button>${grp ? "" : '<button role="menuitem" data-m="move">Move to…</button><button role="menuitem" data-m="merge">Merge into…</button><button role="menuitem" data-m="hist">History</button><hr role="separator"><button role="menuitem" data-m="remove" class="mute">Remove…</button>'}`;
+  m.hidden = false;
+  const r = button.getBoundingClientRect();
+  m.style.left = `${Math.max(6, Math.min(r.right - m.offsetWidth, window.innerWidth - m.offsetWidth - 8))}px`;
+  m.style.top = `${Math.max(6, Math.min(r.bottom + 4, window.innerHeight - m.offsetHeight - 8))}px`;
+  $("button", m).focus();
+}
+
+document.addEventListener("input", (e) => {
+  if (e.target.id !== "faq") return;
+  agentSearch = e.target.value;
+  const n = get(sel);
+  if (n && n.type === "fa") paintAgents(ags(n.p));
 });
 
 // Re-render the editor shell (view switch) without losing the text.
@@ -2000,59 +2143,13 @@ async function importNotes() {
     const r = await api("/api/v2/space/import", { method: "POST", body: "{}" });
     await reload();
     toast(
-      r.notes ? `Brought in ${r.notes} notes.` : "No notes found to bring in.",
+      r.notes ? `Imported ${r.notes} pages.` : "No pages found to import.",
       r.tidy_id,
     );
   } catch (error) {
     fail(error);
   }
 }
-
-// ---- Resize ----
-
-const lay = $("#layout");
-const rz = $("#rz");
-function setW(w, save) {
-  W = Math.max(220, Math.min(480, Math.round(w)));
-  lay.style.setProperty("--tw", `${W}px`);
-  rz.setAttribute("aria-valuenow", W);
-  if (save)
-    try {
-      localStorage.setItem("li.space.w", W);
-    } catch {
-      // width is a nicety
-    }
-}
-let drag = false;
-rz.onpointerdown = (e) => {
-  drag = true;
-  rz.setPointerCapture(e.pointerId);
-  rz.classList.add("drag");
-  e.preventDefault();
-};
-rz.onpointermove = (e) => {
-  if (drag) setW(e.clientX - lay.getBoundingClientRect().left);
-};
-rz.onpointerup = () => {
-  drag = false;
-  rz.classList.remove("drag");
-  setW(W, 1);
-};
-rz.ondblclick = () => {
-  setW(280);
-  try {
-    localStorage.removeItem("li.space.w");
-  } catch {
-    // ignore
-  }
-};
-rz.onkeydown = (e) => {
-  const d = { ArrowLeft: -16, ArrowRight: 16 }[e.key];
-  if (d) {
-    setW(W + d, 1);
-    e.preventDefault();
-  }
-};
 
 // ---- Loading ----
 
@@ -2069,7 +2166,7 @@ function loadOpen() {
 }
 
 async function reload(selectId) {
-  $("#sp-offline").hidden = true;
+  hideNotice("offline");
   const [space, tidy, hidden] = await Promise.all([
     api("/api/v2/space"),
     api("/api/v2/space/suggestions").catch(() => ({ suggestions: [] })),
@@ -2099,8 +2196,11 @@ async function reload(selectId) {
     const products = N.filter((n) => n.kind === "product").sort((a, b) =>
       b.last.localeCompare(a.last),
     );
-    const want = new URLSearchParams(location.search).get("node");
+    const params = new URLSearchParams(location.search);
+    const want = params.get("node");
     if (want && get(want)) sel = want;
+    if (["tidy", "removed"].includes(params.get("view")))
+      view = params.get("view");
     if (!sel && hasCurated() && products[0]) sel = products[0].id;
     if (!stored && products[0]) {
       ensureOpen(products[0].id);
@@ -2117,15 +2217,14 @@ async function reload(selectId) {
   }
   $("#layout").hidden = false;
   $("#sp-status").textContent = "";
+  writeUrl(false);
   renderAll();
   await loadDetail();
 }
 
 async function boot() {
-  $("#sp-retry").addEventListener("click", () => {
-    $("#sp-offline").hidden = true;
-    void boot();
-  });
+  hideNotice("offline");
+  hideNotice("signedout");
   try {
     const session = await api("/api/v2/auth/session");
     csrf = session.csrf_token || null;
@@ -2134,9 +2233,8 @@ async function boot() {
     fail(error);
     return;
   }
-  $("#sp-locked").hidden = Boolean(csrf);
+  setLocked(!csrf, { onSignedIn: () => boot() });
   $("#sp-status").textContent = "Loading…";
-  setW(W);
   try {
     await reload();
   } catch (error) {

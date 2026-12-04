@@ -1677,6 +1677,8 @@ pub fn variant_hints(snapshot: &Snapshot) -> Vec<(i64, i64)> {
 /// What one node (own events only) did in the window.
 #[derive(Debug, Clone, Default)]
 pub struct NodeStats {
+    /// Agent reports (not session start/stop signals) in the window.
+    pub reports: u64,
     pub last_activity: Option<DateTime<Utc>>,
     pub outcomes: Vec<(DateTime<Utc>, String)>,
     /// Outcomes with the repo that reported them.
@@ -1739,6 +1741,9 @@ pub fn activity(
         if let Some(id) = node {
             let stats = out.by_node.entry(id).or_default();
             stats.last_activity = stats.last_activity.max(Some(e.timestamp));
+            if !is_lifecycle_signal(e) {
+                stats.reports += 1;
+            }
             if let Some(repo) = text(e, "repo") {
                 stats.repos.insert(repo);
             }
@@ -1789,6 +1794,7 @@ pub fn activity(
 #[derive(Debug, Clone, Default)]
 pub struct Rollup {
     pub minutes: i64,
+    pub reports: u64,
     pub last_activity: Option<DateTime<Utc>>,
     pub outcomes: Vec<String>,
     /// The latest few outcomes with their time and repo, newest first.
@@ -1806,10 +1812,12 @@ impl Activity {
         let mut recent: Vec<(DateTime<Utc>, String, Option<String>)> = Vec::new();
         let mut repos = std::collections::BTreeSet::new();
         let mut last = None;
+        let mut reports = 0;
         for id in ids {
             let Some(s) = self.by_node.get(id) else {
                 continue;
             };
+            reports += s.reports;
             spans.extend(s.spans.iter().copied());
             for (d, v) in &s.day_spans {
                 day_spans.entry(*d).or_default().extend(v.iter().copied());
@@ -1842,6 +1850,7 @@ impl Activity {
         days.sort_by_key(|a| std::cmp::Reverse(a.0));
         days.truncate(7);
         Rollup {
+            reports,
             minutes: crate::time_report::merge_minutes(spans),
             last_activity: last,
             outcomes,

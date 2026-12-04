@@ -1303,6 +1303,7 @@ async fn refocus_space(
                     "aliases": aliases.get(&node.id).cloned().unwrap_or_default(),
                     "last_activity": space_date(rollup.last_activity, &profile.timezone),
                     "minutes_this_week": rollup.minutes,
+                    "reports": rollup.reports,
                 })
             })
             .collect::<Vec<_>>();
@@ -6705,6 +6706,7 @@ async fn dashboard_asset(AxumPath(name): AxumPath<String>) -> Response {
         ),
         "space.js" => ("text/javascript", include_str!("../assets/space.js")),
         "space.css" => ("text/css", include_str!("../assets/space.css")),
+        "daily-rail.js" => ("text/javascript", include_str!("../assets/daily-rail.js")),
         "daily-helpers.js" => (
             "text/javascript",
             include_str!("../assets/daily-helpers.js"),
@@ -6918,6 +6920,7 @@ mod knowledge_destination_tests {
             ("daily.js", "text/javascript"),
             ("daily-navigation.js", "text/javascript"),
             ("daily-helpers.js", "text/javascript"),
+            ("daily-rail.js", "text/javascript"),
             ("daily-recap.js", "text/javascript"),
             ("quick-add.js", "text/javascript"),
             ("time-report.js", "text/javascript"),
