@@ -86,6 +86,41 @@
           <div id="dopts" hidden></div>
         </div>
       </div>
+      <div id="sodlg" hidden>
+        <div class="box" role="dialog" aria-modal="true" aria-labelledby="sot">
+          <h2 id="sot">Start over with Space?</h2>
+          <p class="lead">
+            Pages created from agent activity are rebuilt from your history.
+          </p>
+          <label class="chk"
+            ><input type="checkbox" id="sokw" checked /><span
+              ><b>Keep pages I wrote</b
+              ><small>Your own notes stay exactly as they are.</small></span
+            ></label
+          >
+          <label class="chk"
+            ><input type="checkbox" id="sokm" checked /><span
+              ><b>Keep merges and names I chose</b
+              ><small>Pages you merged or renamed keep that.</small></span
+            ></label
+          >
+          <p class="cnt" id="socnt" aria-live="polite"></p>
+          <label class="chk ack" id="soackw" hidden
+            ><input type="checkbox" id="soack" /><span
+              >Your written pages move to Recently removed; nothing is
+              deleted.</span
+            ></label
+          >
+          <p class="sorr" id="soerr" role="alert" hidden></p>
+          <div class="foot">
+            <button type="button" id="soc">Cancel</button
+            ><button type="button" class="primary" id="sogo">
+              Rebuild Space
+            </button>
+          </div>
+          <p class="fine">You can undo this for 24 hours.</p>
+        </div>
+      </div>
       <div id="toast" role="status" hidden></div>
     </div>
     <script type="module" src="/assets/space.js"></script>

@@ -56,6 +56,7 @@ async function mockSpace(page, options = {}) {
     putStatus = 200,
     tidyStatus = 200,
     suggestions = null,
+    prevSpace = null,
   } = options;
   const calls = [];
   const state = {
@@ -73,6 +74,7 @@ async function mockSpace(page, options = {}) {
     lostResponse: false,
     copies: [],
     removed: [],
+    prevSpace,
   };
   const files = {
     "/space": ["text/html", await asset("space.html")],
@@ -189,7 +191,40 @@ async function mockSpace(page, options = {}) {
       return route.fulfill({ json: { undone: Number(m[1]) } });
     }
     if (p === "/api/v2/space/removed")
-      return route.fulfill({ json: { removed: state.removed } });
+      return route.fulfill({
+        json: { removed: state.removed, snapshot: state.prevSpace || null },
+      });
+    if (p === "/api/v2/space/start-over/preview") {
+      state.previews = [...(state.previews || []), url.search];
+      return route.fulfill({
+        json: {
+          pages_to_rebuild: 63,
+          events: 1050,
+          written_pages: 14,
+          merges: 9,
+        },
+      });
+    }
+    if (p === "/api/v2/space/start-over" && method === "POST") {
+      state.before = JSON.parse(JSON.stringify(state.nodes));
+      state.nodes = state.nodes.filter((n) => n.origin !== "agent");
+      state.prevSpace = {
+        id: 7,
+        created_at: "2026-12-04T14:32:00+00:00",
+        expires_at: "2026-12-05T14:32:00+00:00",
+        pages_rebuilt: 63,
+        written_pages: 14,
+        events: 1050,
+      };
+      return route.fulfill({
+        json: { snapshot_id: 7, pages_to_rebuild: 63, events: 1050 },
+      });
+    }
+    if (p === "/api/v2/space/snapshots/7/restore" && method === "POST") {
+      if (state.before) state.nodes = state.before;
+      state.prevSpace = null;
+      return route.fulfill({ json: { restored: 7 } });
+    }
     m = p.match(/^\/api\/v2\/space\/(\d+)\/body$/);
     if (m && method === "PUT" && body.reason) {
       state.copies.push(body);
@@ -1032,4 +1067,91 @@ test("Delete on a tree row opens the dialog and Escape closes it", async ({
   await page.keyboard.press("Enter");
   await expect(row(page, 4)).toHaveCount(0);
   expect(removeCall(calls).body.node_id).toBe(4);
+});
+
+test("Start over: dialog counts, fresh-start acknowledgement, rebuild and undo", async ({
+  page,
+}) => {
+  const { calls } = await open(page);
+  await page.getByRole("link", { name: "Start over…" }).click();
+  const dlg = page.locator("#sodlg");
+  await expect(dlg).toBeVisible();
+  await expect(page.locator("#sokw")).toBeChecked();
+  await expect(page.locator("#sokm")).toBeChecked();
+  await expect(page.locator("#sokw")).toBeFocused();
+  await expect(page.locator("#socnt")).toContainText(
+    "63 pages will be rebuilt from 1,050 events",
+  );
+  await expect(page.locator("#socnt")).toContainText("14 written pages stay");
+  await expect(page.locator("#soackw")).toBeHidden();
+  await expect(dlg).toContainText("You can undo this for 24 hours.");
+  // Focus stays inside the dialog.
+  for (let i = 0; i < 8; i++) {
+    await page.keyboard.press("Tab");
+    expect(
+      await page.evaluate(() => !!document.activeElement.closest("#sodlg")),
+    ).toBe(true);
+  }
+  await page.locator("#sokw").uncheck();
+  await page.locator("#sokm").uncheck();
+  await expect(page.locator("#soackw")).toBeVisible();
+  await expect(page.locator("#sogo")).toBeDisabled();
+  await expect(page.locator("#socnt")).toContainText(
+    "move to Recently removed",
+  );
+  await page.locator("#soack").check();
+  await expect(page.locator("#sogo")).toBeEnabled();
+  await page.keyboard.press("Escape");
+  await expect(dlg).toBeHidden();
+  expect(calls.some((c) => c.path === "/api/v2/space/start-over")).toBe(false);
+
+  await page.getByRole("link", { name: "Start over…" }).click();
+  await page.getByRole("button", { name: "Rebuild Space" }).click();
+  await expect(dlg).toBeHidden();
+  const post = calls.find(
+    (c) => c.path === "/api/v2/space/start-over" && c.method === "POST",
+  );
+  expect(post.body).toEqual({ keep_written: true, keep_merges: true });
+  await expect(page.locator("#toast")).toContainText("Space rebuilt.");
+  await expect(page.locator("#content")).toContainText(
+    "Space rebuilt from 1,050 events. Pages you wrote are unchanged.",
+  );
+  await expect(row(page, 6)).toHaveCount(0);
+
+  await page.locator("#toast").getByRole("button", { name: "Undo" }).click();
+  await expect(page.locator("#toast")).toContainText(
+    "Previous Space restored.",
+  );
+  expect(
+    calls.some((c) => c.path === "/api/v2/space/snapshots/7/restore"),
+  ).toBe(true);
+});
+
+test("Recently removed offers the previous Space until it expires", async ({
+  page,
+}) => {
+  const { calls } = await open(page, {
+    prevSpace: {
+      id: 7,
+      created_at: "2026-12-04T14:32:00+00:00",
+      expires_at: "2026-12-05T14:32:00+00:00",
+      pages_rebuilt: 63,
+      written_pages: 14,
+      events: 1050,
+    },
+  });
+  await page.getByText("Recently removed (1)").click();
+  await expect(page.locator("#content")).toContainText("Previous Space");
+  await page.getByRole("button", { name: "Restore previous Space" }).click();
+  await expect(page.locator("#content")).toContainText(
+    "Space goes back to how it was before the rebuild. Text you wrote since is kept.",
+  );
+  expect(calls.some((c) => c.path.includes("/snapshots/"))).toBe(false);
+  await page.getByRole("button", { name: "Restore", exact: true }).click();
+  expect(
+    calls.some(
+      (c) =>
+        c.path === "/api/v2/space/snapshots/7/restore" && c.method === "POST",
+    ),
+  ).toBe(true);
 });
