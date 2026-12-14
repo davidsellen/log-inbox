@@ -1474,7 +1474,12 @@ test("Failed preparation keeps activity scrollable, searchable and navigable", a
   await expect(page.locator("#activity-empty")).toBeVisible();
   await expect(page.getByRole("button", { name: "Next activity", exact: true })).toBeDisabled();
   await page.getByLabel("Search automated activity").fill("");
+  // Scrolling the activity list stays inside it; the page and the failure notice do not move.
+  // (Activity sits in its own column, so the notice's exact fold position depends on fonts.)
+  const pageScroll = await page.evaluate(() => scrollY);
   await page.locator("#evidence").evaluate(node => { node.scrollTop = node.scrollHeight; });
+  expect(await page.evaluate(() => scrollY)).toBe(pageScroll);
+  await page.locator("#generation-status").scrollIntoViewIfNeeded();
   await expect(page.locator("#generation-status")).toBeInViewport();
   await expect(page.locator("#generation-message")).toContainText("The last attempt didn't finish");
   await expect(page.getByRole("button", { name: "Try again", exact: true })).toBeVisible();
