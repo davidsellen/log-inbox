@@ -1193,7 +1193,7 @@ mod tests {
             day
         };
         let chat = json!({"product": "Sweet Next", "feature": "Chat"});
-        let days = vec![
+        let days = [
             day(
                 "2026-11-02",
                 vec![

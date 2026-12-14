@@ -4237,7 +4237,11 @@ mod tests {
         let before = delete_for_good_preview(&store, &ws, noise).unwrap();
         assert_eq!(
             before,
-            DeleteCounts { reports: 2, pages: 1, kept_pages: 0 }
+            DeleteCounts {
+                reports: 2,
+                pages: 1,
+                kept_pages: 0
+            }
         );
         assert_eq!(count_events(&store, "%"), 4, "preview changes nothing");
 
@@ -4250,7 +4254,11 @@ mod tests {
         let gone: i64 = store
             .connect()
             .unwrap()
-            .query_row("SELECT COUNT(*) FROM space_nodes WHERE id=?1", params![noise], |r| r.get(0))
+            .query_row(
+                "SELECT COUNT(*) FROM space_nodes WHERE id=?1",
+                params![noise],
+                |r| r.get(0),
+            )
             .unwrap();
         assert_eq!(gone, 0);
         assert!(list_removed(&store, &ws).unwrap().is_empty());
@@ -4275,7 +4283,10 @@ mod tests {
     fn delete_for_good_keeps_written_text_hidden_and_deletes_its_reports() {
         let (store, ws) = setup();
         ev(&store, json!({"product":"P","feature":"Noise"}));
-        ev(&store, json!({"product":"P","feature":"Noise","modules":["Deep"]}));
+        ev(
+            &store,
+            json!({"product":"P","feature":"Noise","modules":["Deep"]}),
+        );
         owner_note(&store, json!({"product":"P","feature":"Noise"}));
         let snap = snapshot(&store, &ws).unwrap();
         let noise = find(&snap, "Noise");

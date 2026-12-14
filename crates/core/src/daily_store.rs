@@ -5470,7 +5470,7 @@ mod tests {
         // A stale revision is refused.
         assert!(
             store
-                .defer_daily_evidence_batch(&workspace, date, "stale", &[a.id.clone()])
+                .defer_daily_evidence_batch(&workspace, date, "stale", std::slice::from_ref(&a.id))
                 .is_err()
         );
 
@@ -5498,12 +5498,12 @@ mod tests {
             .unwrap();
         assert_eq!(new_count(&store), 2);
         store
-            .defer_daily_evidence_batch(&workspace, date, &first.id, &[b.id.clone()])
+            .defer_daily_evidence_batch(&workspace, date, &first.id, std::slice::from_ref(&b.id))
             .unwrap();
 
         // A rebuilt draft that includes a keeps b skipped.
         let snapshot = store
-            .create_evidence_snapshot(&workspace, date, &[a.id.clone()])
+            .create_evidence_snapshot(&workspace, date, std::slice::from_ref(&a.id))
             .expect("snapshot stores");
         let second = store
             .create_proposal_revision(
