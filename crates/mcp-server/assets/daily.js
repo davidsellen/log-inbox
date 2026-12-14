@@ -266,6 +266,10 @@ async function loadDay() {
     state.contextDraft = null;
     setDayLoadState(false);
     render();
+    if (state.openUpdatesFor === date) {
+      state.openUpdatesFor = null;
+      openUpdates();
+    }
     return true;
   } catch (error) {
     if (version === dayLoadVersion && date === state.date)
@@ -289,9 +293,13 @@ function renderDaily() {
     day: "numeric",
   });
   $("destination").textContent = data.destination_path || "";
-  const freshness =
-    data.candidate_freshness === "update_available"
-      ? " · New evidence is available"
+  const newCount = newUpdates(data).length;
+  const notesChanged =
+    data.candidate_freshness === "update_available" && !newCount;
+  const freshness = newCount
+    ? ` · ${updatesLabel(newCount)}`
+    : notesChanged
+      ? " · Notes changed since this summary"
       : "";
   const expiry = data.expired_evidence_count
     ? ` · ${data.expired_evidence_count} source event${data.expired_evidence_count === 1 ? " has" : "s have"} expired`
@@ -349,9 +357,27 @@ function renderDaily() {
   }
   $("review-apply").hidden =
     !data.current_revision || dismissed || !settings.syncOn;
-  $("review-apply").textContent = applied
-    ? "Review & reapply"
-    : "Review & save";
+  $("review-apply").textContent = newCount
+    ? `Review ${updatesLabel(newCount)}`
+    : applied
+      ? "Review & reapply"
+      : "Review & save";
+  const showUpdates =
+    Boolean(data.current_revision) &&
+    !dismissed &&
+    !pending &&
+    (newCount > 0 || notesChanged) &&
+    !activeAttempt();
+  $("updates-notice").hidden = !showUpdates;
+  if (showUpdates) {
+    $("updates-notice-text").textContent = newCount
+      ? `${newCount === 1 ? "1 update" : `${newCount} updates`} arrived after this summary was ${applied ? "saved" : "drafted"}.`
+      : "Your notes changed since this summary.";
+    $("updates-review").textContent = newCount
+      ? `Review ${updatesLabel(newCount)}`
+      : "Update summary";
+    $("updates-review").disabled = !state.csrf || state.saving;
+  }
   $("review-apply").disabled =
     !state.csrf || state.saving || pending || invalidContext;
 }
@@ -385,6 +411,12 @@ function renderAttentionDays() {
     scheduled: "Scheduled",
     update_available: "New activity available",
   };
+  const labelFor = (day) =>
+    day.status === "update_available"
+      ? day.new_evidence_count
+        ? `${updatesLabel(day.new_evidence_count)} · Review`
+        : "Notes changed · Review"
+      : labels[day.status] || "Needs attention";
   $("attention-summary").textContent = `Needs attention (${days.length})`;
   const list = $("attention-list");
   list.className = "attention-list";
@@ -402,9 +434,13 @@ function renderAttentionDays() {
           day: "numeric",
         }),
       ),
-      el("small", "", labels[day.status] || "Needs attention"),
+      el("small", "", labelFor(day)),
     );
-    button.addEventListener("click", () => selectDay(day.local_date));
+    button.addEventListener("click", () =>
+      day.status === "update_available"
+        ? openDayUpdates(day.local_date)
+        : selectDay(day.local_date),
+    );
     list.append(button);
   }
 }
@@ -949,7 +985,7 @@ function renderEvidence(events, decisions, deferrals) {
   const signalCount = events.filter(isLifecycleSignal).length;
   const workCount = events.length - signalCount;
   $("evidence-count").textContent =
-    `${workCount} work update${workCount === 1 ? "" : "s"}${signalCount ? ` · ${signalCount} session signal${signalCount === 1 ? "" : "s"}` : ""}${deferredCount ? ` · ${deferredCount} left for later` : ""}`;
+    `${workCount} work update${workCount === 1 ? "" : "s"}${signalCount ? ` · ${signalCount} session signal${signalCount === 1 ? "" : "s"}` : ""}${deferredCount ? ` · ${deferredCount} skipped` : ""}`;
   // Session start/stop pings fold into one group so reported work comes first.
   const signals = document.createElement("details");
   signals.className = "signal-group";
@@ -1155,12 +1191,12 @@ function renderEvidence(events, decisions, deferrals) {
     const controls = el("div", "evidence-controls");
     if (deferralsById.has(event.id)) {
       const reopen = action(
-        "Reopen",
+        "Undo skip",
         () => toggleLateEvidence(event.id, true),
         { disabled: !state.csrf },
       );
       controls.append(
-        el("span", "subtle", "Left for later — not part of this revision"),
+        el("span", "subtle", "Skipped — not part of this summary"),
         reopen,
       );
       row.append(controls);
@@ -1206,15 +1242,10 @@ function renderEvidence(events, decisions, deferrals) {
       controls.append(select, apply);
       row.append(controls);
     } else if (state.data.current_revision) {
-      const defer = action(
-        "Leave for later",
-        () => toggleLateEvidence(event.id, false),
-        { disabled: !state.csrf },
-      );
-      controls.append(
-        el("span", "subtle", "Arrived after this revision"),
-        defer,
-      );
+      const defer = action("Skip", () => toggleLateEvidence(event.id, false), {
+        disabled: !state.csrf,
+      });
+      controls.append(el("span", "subtle", "New since this summary"), defer);
       row.append(controls);
     }
     if (isLifecycleSignal(event)) signals.append(row);
@@ -1418,8 +1449,8 @@ async function toggleLateEvidence(eventId, reopen) {
     await loadDay();
     notice(
       reopen
-        ? "Late evidence reopened. Regenerate after restoring any expired source evidence."
-        : "Late evidence left for later. The preserved revision can now be reviewed and applied.",
+        ? "Update brought back. Review it to add it to the summary."
+        : "Update skipped. The summary stays as it is and can be saved.",
     );
   } catch (error) {
     notice(error.message, true);
@@ -1700,8 +1731,251 @@ async function saveCandidate() {
   }
 }
 
-async function reviewApply() {
+// New updates since the summary: choose which to add (rebuild, then review
+// before/after) and which to skip. Owner notes never appear here.
+function newUpdates(data = state.data) {
+  const ids = new Set(data?.new_event_ids || []);
+  return (data?.automated_evidence?.events || []).filter((event) =>
+    ids.has(event.id),
+  );
+}
+
+function updatesLabel(count) {
+  return `${count} new update${count === 1 ? "" : "s"}`;
+}
+
+function pendingUpdateChoice(data = state.data) {
+  return (
+    Boolean(data?.current_revision) &&
+    data.day?.review_status !== "dismissed" &&
+    (newUpdates(data).length > 0 ||
+      data.candidate_freshness === "update_available")
+  );
+}
+
+function openDayUpdates(date) {
+  if (date === state.date && state.data && !state.loadingDay) {
+    if (pendingUpdateChoice()) openUpdates();
+    else $("draft-card").scrollIntoView({ block: "start" });
+    return;
+  }
+  state.openUpdatesFor = date;
+  selectDay(date);
+}
+
+function updateTime(event) {
+  const time = new Date(event.timestamp).toLocaleTimeString(undefined, {
+    hour: "2-digit",
+    minute: "2-digit",
+  });
+  const who = String(event.source || "").split("/")[0];
+  return `${time} ${who}`.trim();
+}
+
+function openUpdates() {
+  if (!pendingUpdateChoice()) return;
+  if (hasPendingChanges()) {
+    notice(
+      "Save or cancel your pending edits before updating the summary.",
+      true,
+    );
+    return;
+  }
+  const updates = newUpdates();
+  const day = new Date(`${state.date}T12:00:00`).toLocaleDateString(undefined, {
+    weekday: "short",
+    month: "short",
+    day: "numeric",
+  });
+  $("updates-title").textContent = `Update ${day}`;
+  $("updates-intro").textContent = updates.length
+    ? `${updates.length === 1 ? "1 update" : `${updates.length} updates`} arrived after this summary was saved. Ticked ones go into the summary; unticked ones are skipped.`
+    : "Your notes changed since this summary. Update it to include them.";
+  const list = $("updates-list");
+  list.replaceChildren();
+  for (const event of updates) {
+    const row = el("label", "updates-row");
+    const box = document.createElement("input");
+    box.type = "checkbox";
+    box.checked = true;
+    box.value = event.id;
+    box.addEventListener("change", renderUpdateChoice);
+    row.append(
+      box,
+      el("span", "updates-meta", updateTime(event)),
+      el("span", "updates-text", event.message || ""),
+    );
+    list.append(row);
+  }
+  list.hidden = !updates.length;
+  $("updates-skip-all").hidden = !updates.length;
+  $("updates-edit-warning").hidden =
+    state.data.current_revision?.origin !== "structured_edit";
+  $("updates-step").hidden = !settings.syncOn;
+  $("updates-status").textContent = "";
+  renderUpdateChoice();
+  openDialog($("updates-dialog"));
+}
+
+function updateChoice() {
+  const boxes = [...$("updates-list").querySelectorAll("input")];
+  return {
+    include: boxes.filter((box) => box.checked).map((box) => box.value),
+    skip: boxes.filter((box) => !box.checked).map((box) => box.value),
+  };
+}
+
+function renderUpdateChoice() {
+  const { include, skip } = updateChoice();
+  const notesOnly = !include.length && !skip.length;
+  const busy = state.saving || Boolean(state.updateFlow);
+  $("updates-confirm").textContent = notesOnly
+    ? "Update summary"
+    : include.length
+      ? `Update summary with ${include.length}`
+      : skip.length === 1
+        ? "Skip this update"
+        : "Skip these updates";
+  $("updates-confirm").disabled = !state.csrf || busy;
+  $("updates-skip-all").disabled = !state.csrf || busy;
+}
+
+async function skipUpdates(ids) {
+  const revisionId = state.data.current_revision.id;
+  await api(`/api/v2/daily/${state.date}/late-evidence`, {
+    method: "POST",
+    body: JSON.stringify({ expected_revision_id: revisionId, event_ids: ids }),
+  });
+  return { date: state.date, revisionId, ids };
+}
+
+async function finishSkip(skipped) {
+  closeDialog($("updates-dialog"), true);
+  await loadDay();
+  const count = skipped.ids.length;
+  noticeWithUndo(
+    `${count === 1 ? "1 update" : `${count} updates`} skipped. Your summary is unchanged.`,
+    () => undoSkip(skipped),
+  );
+}
+
+function noticeWithUndo(message, undo) {
+  notice(message);
+  const button = el("button", "notice-action", "Undo");
+  button.type = "button";
+  button.addEventListener("click", undo, { once: true });
+  $("notice").append(button);
+}
+
+async function undoSkip(skipped) {
+  try {
+    await api(`/api/v2/daily/${skipped.date}/late-evidence`, {
+      method: "DELETE",
+      body: JSON.stringify({
+        expected_revision_id: skipped.revisionId,
+        event_ids: skipped.ids,
+      }),
+    });
+    if (state.date === skipped.date) await loadDay();
+    notice("Skipped updates are back.");
+  } catch (error) {
+    notice(error.message, true);
+  }
+}
+
+async function skipAllUpdates() {
+  const ids = newUpdates().map((event) => event.id);
+  if (!ids.length) return;
+  await runUpdateStep(async () => finishSkip(await skipUpdates(ids)));
+}
+
+async function confirmUpdates() {
+  const { include, skip } = updateChoice();
+  await runUpdateStep(async () => {
+    const skipped = skip.length ? await skipUpdates(skip) : null;
+    const notesChanged =
+      state.data.candidate_freshness === "update_available" &&
+      !newUpdates().length;
+    if (!include.length && !notesChanged && skipped) {
+      await finishSkip(skipped);
+      return;
+    }
+    if (skipped) await loadDay();
+    // Rebuild the draft with the ticked updates, then show before/after.
+    state.updateFlow = {
+      date: state.date,
+      previousRevisionId: state.data.current_revision?.id,
+      priorAttemptId: state.data.generation_attempt?.id || null,
+    };
+    $("updates-status").textContent = "Updating the summary…";
+    // generate() owns state.saving from here; updateFlow keeps buttons busy.
+    state.saving = false;
+    renderUpdateChoice();
+    await generate();
+  });
+  continueUpdateFlow();
+}
+
+async function runUpdateStep(step) {
+  $("updates-status").textContent = "";
+  state.saving = true;
+  renderUpdateChoice();
+  try {
+    await step();
+  } catch (error) {
+    state.updateFlow = null;
+    $("updates-status").textContent = error.message;
+  } finally {
+    state.saving = false;
+    renderUpdateChoice();
+  }
+}
+
+function failUpdateFlow(message) {
+  state.updateFlow = null;
+  $("updates-status").textContent =
+    message ||
+    "The summary could not be updated. Your saved summary is unchanged.";
+  renderUpdateChoice();
+}
+
+// Called on every render: once the rebuilt draft is in, move to step 2.
+function continueUpdateFlow() {
+  const flow = state.updateFlow;
+  if (!flow || state.saving) return;
+  if (flow.date !== state.date) {
+    state.updateFlow = null;
+    return;
+  }
+  if (state.retryError) {
+    failUpdateFlow(state.retryError.message);
+    return;
+  }
+  const attempt = state.data?.generation_attempt;
+  if (activeAttempt()) return;
+  if (state.data?.current_revision?.id === flow.previousRevisionId) {
+    const ended =
+      attempt &&
+      attempt.id !== flow.priorAttemptId &&
+      attempt.state !== "succeeded";
+    if (ended) failUpdateFlow();
+    return;
+  }
+  state.updateFlow = null;
+  closeDialog($("updates-dialog"), true);
+  if ($("review-apply").hidden) {
+    notice("Summary updated. Copy the draft to use it.");
+    return;
+  }
+  reviewApply({ afterUpdate: true });
+}
+
+async function reviewApply(options = {}) {
   if (state.saving) return;
+  if (!options.afterUpdate && pendingUpdateChoice()) {
+    openUpdates();
+    return;
+  }
   if (!$("save-candidate").hidden) {
     notice("Save your candidate edits before reviewing Apply.", true);
     return;
@@ -1722,6 +1996,7 @@ async function reviewApply() {
       previous_block || "(No managed block yet)";
     $("apply-after-raw").textContent = next_block;
     $("apply-technical-details").open = false;
+    $("apply-step").hidden = !options.afterUpdate;
     openDialog($("apply-dialog"));
   } catch (error) {
     notice(error.message, true);
@@ -2277,6 +2552,7 @@ function renderIntake(intake) {
 function render() {
   renderDaily();
   renderGeneration();
+  continueUpdateFlow();
   rail.update();
   $("copy-draft").hidden = !state.data?.current_revision;
   $("copy-draft").disabled = Boolean(state.editingDraft);
@@ -2556,7 +2832,16 @@ function bindDailyEvents() {
   $("cancel-comparison").addEventListener("click", closeComparison);
   $("finish-comparison").addEventListener("click", closeComparison);
   $("save-candidate").addEventListener("click", saveCandidate);
-  $("review-apply").addEventListener("click", reviewApply);
+  $("review-apply").addEventListener("click", () => reviewApply());
+  $("updates-review").addEventListener("click", openUpdates);
+  $("updates-confirm").addEventListener("click", confirmUpdates);
+  $("updates-skip-all").addEventListener("click", skipAllUpdates);
+  const closeUpdates = () => {
+    state.updateFlow = null;
+    closeDialog($("updates-dialog"), true);
+  };
+  $("close-updates").addEventListener("click", closeUpdates);
+  $("updates-cancel").addEventListener("click", closeUpdates);
   $("confirm-apply").addEventListener("click", confirmApply);
   $("retry-apply").addEventListener("click", retryApply);
   const closeApply = () => closeDialog($("apply-dialog"));

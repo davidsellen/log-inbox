@@ -109,6 +109,14 @@ Where you see it: Daily > Daily draft; options under Draft options.
 One saved version of a draft. Editing or regenerating makes a new revision; old ones are never changed.
 Where you see it: Daily > Daily draft (for example "Generated without reference notes").
 
+**New updates**
+Agent reports that arrived after the day's summary was made. Your own notes never count. The day shows "N new updates" and appears under Needs attention until you add or skip them.
+Where you see it: Daily > Daily draft (top row and Review button); Needs attention.
+
+**Skip (an update)**
+Leaves a new update out of the summary so the day stops asking about it. Nothing is deleted, the summary stays as it is, and skips stay skipped when the draft is rebuilt. Undo brings it back. (Formerly "Leave for later".)
+Where you see it: Daily > Review N new updates (step 1, untick or Skip all); Activity > Choose what to include > Skip.
+
 **Mark as reviewed (coming)**
 Planned for days without a notes folder: confirms the draft as the day's summary without writing a file, and the time report then uses that text.
 Where you see it: nowhere yet (Daily > Daily draft, once built).

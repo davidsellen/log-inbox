@@ -9,6 +9,7 @@ use axum::{
 };
 use chrono::{DateTime, Duration, NaiveDate, NaiveTime, Utc};
 use log_inbox_core::{
+    DAILY_EVIDENCE_LIMIT,
     auth::{
         DASHBOARD_SCOPES, generate_session_credentials, hash_owner_secret, verify_owner_secret,
     },
@@ -619,6 +620,11 @@ fn build_router(state: AppState) -> Router {
         .route(
             "/api/v2/daily/{date}/evidence/{event_id}/metadata",
             put(refocus_save_evidence_metadata).delete(refocus_remove_evidence_metadata),
+        )
+        .route(
+            "/api/v2/daily/{date}/late-evidence",
+            post(refocus_defer_daily_evidence_batch)
+                .delete(refocus_reopen_deferred_daily_evidence_batch),
         )
         .route(
             "/api/v2/daily/{date}/late-evidence/{event_id}",
@@ -2014,7 +2020,7 @@ async fn refocus_save_evidence_metadata(
         effective_daily_window(date, &profile, day.as_ref()).map_err(ApiError::bad_request)?;
     let events = state
         .store
-        .get_events_between(window.start_utc, window.end_utc, 500)
+        .get_events_between(window.start_utc, window.end_utc, DAILY_EVIDENCE_LIMIT)
         .map_err(|error| ApiError::internal(error.to_string()))?;
     let event = events
         .events
@@ -2100,7 +2106,7 @@ async fn refocus_remove_evidence_metadata(
         effective_daily_window(date, &profile, day.as_ref()).map_err(ApiError::bad_request)?;
     let events = state
         .store
-        .get_events_between(window.start_utc, window.end_utc, 500)
+        .get_events_between(window.start_utc, window.end_utc, DAILY_EVIDENCE_LIMIT)
         .map_err(|error| ApiError::internal(error.to_string()))?;
     if !events.events.iter().any(|event| event.id == event_id) {
         return Err(ApiError::not_found(
@@ -2973,7 +2979,7 @@ async fn refocus_daily_day(
         .map_err(ApiError::bad_request)?;
     let mut evidence = state
         .store
-        .get_events_between(window.start_utc, window.end_utc, 500)
+        .get_events_between(window.start_utc, window.end_utc, DAILY_EVIDENCE_LIMIT)
         .map_err(|error| ApiError::internal(error.to_string()))?;
     let owner_note_events = take_owner_notes(&mut evidence.events);
     let space_snapshot = log_inbox_core::space::snapshot(&state.store, &profile.id).ok();
@@ -3105,21 +3111,22 @@ async fn refocus_daily_day(
         .iter()
         .filter(|item| !item.available)
         .count();
-    let new_evidence_count = if current_revision.is_some() {
-        current_snapshot
-            .as_ref()
-            .map(|snapshot| {
-                live_event_ids
-                    .iter()
-                    .filter(|event_id| {
-                        !snapshot.event_ids.iter().any(|stored| stored == **event_id)
-                    })
-                    .count()
+    // Agent updates that arrived after the current revision and were not
+    // skipped. Owner notes were taken out above: they are never "new activity".
+    let new_event_ids: Vec<&str> = if current_revision.is_some() {
+        live_event_ids
+            .iter()
+            .copied()
+            .filter(|event_id| {
+                current_snapshot.as_ref().is_none_or(|snapshot| {
+                    !snapshot.event_ids.iter().any(|stored| stored == event_id)
+                })
             })
-            .unwrap_or(live_event_ids.len())
+            .collect()
     } else {
-        0
+        Vec::new()
     };
+    let new_evidence_count = new_event_ids.len();
     let apply_status = state
         .store
         .latest_apply_operation(&profile.id, local_date)
@@ -3153,6 +3160,7 @@ async fn refocus_daily_day(
         "active_late_evidence_deferrals": active_deferrals,
         "candidate_freshness": candidate_freshness,
         "new_evidence_count": new_evidence_count,
+        "new_event_ids": new_event_ids,
         "expired_evidence_count": expired_evidence_count,
         "evidence_complete": expired_evidence_count == 0,
         "preview_markdown": preview_markdown,
@@ -4615,7 +4623,7 @@ fn daily_apply_material(
     };
     let mut live = state
         .store
-        .get_events_between(day.start_utc, day.end_utc, 500)
+        .get_events_between(day.start_utc, day.end_utc, DAILY_EVIDENCE_LIMIT)
         .map_err(|error| ApiError::internal(error.to_string()))?;
     take_owner_notes(&mut live.events);
     if live.truncated {
@@ -4877,7 +4885,7 @@ fn create_activity_record(state: &AppState, date: NaiveDate) -> Result<ProposalR
     ensure_refocus_daily_day(state, &profile, &workspace, date, &window.destination_path)?;
     let mut evidence = state
         .store
-        .get_events_between(window.start_utc, window.end_utc, 500)
+        .get_events_between(window.start_utc, window.end_utc, DAILY_EVIDENCE_LIMIT)
         .map_err(generation::database_error)?;
     take_owner_notes(&mut evidence.events);
     state
@@ -5534,7 +5542,7 @@ async fn generate_daily_candidate_inner(
     )?;
     let mut evidence = state
         .store
-        .get_events_between(window.start_utc, window.end_utc, 500)
+        .get_events_between(window.start_utc, window.end_utc, DAILY_EVIDENCE_LIMIT)
         .map_err(|error| ApiError::internal(error.to_string()))?;
     // Notes typed in by the owner feed the draft as "My notes", not as evidence.
     take_owner_notes(&mut evidence.events);
@@ -6151,6 +6159,61 @@ async fn refocus_reopen_deferred_daily_evidence(
         )
         .map_err(|error| ApiError::conflict(error.to_string()))?;
     Ok(Json(json!({ "deferral": deferral })))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LateEvidenceBatchRequest {
+    expected_revision_id: String,
+    event_ids: Vec<String>,
+}
+
+/// Skip several new updates in one step; all succeed or none do.
+async fn refocus_defer_daily_evidence_batch(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxumPath(date): AxumPath<String>,
+    Json(input): Json<LateEvidenceBatchRequest>,
+) -> Result<Json<Value>, ApiError> {
+    authorize_refocus(&state, &headers, "review:write", true)?;
+    require_cutover_for_daily_mutation(&state)?;
+    let local_date = NaiveDate::parse_from_str(&date, "%Y-%m-%d")
+        .map_err(|_| ApiError::bad_request("date must use YYYY-MM-DD"))?;
+    let profile = active_refocus_workspace(&state)?;
+    let skipped = state
+        .store
+        .defer_daily_evidence_batch(
+            &profile.id,
+            local_date,
+            &input.expected_revision_id,
+            &input.event_ids,
+        )
+        .map_err(|error| ApiError::conflict(error.to_string()))?;
+    Ok(Json(json!({ "skipped": skipped })))
+}
+
+/// Undo a batch skip.
+async fn refocus_reopen_deferred_daily_evidence_batch(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxumPath(date): AxumPath<String>,
+    Json(input): Json<LateEvidenceBatchRequest>,
+) -> Result<Json<Value>, ApiError> {
+    authorize_refocus(&state, &headers, "review:write", true)?;
+    require_cutover_for_daily_mutation(&state)?;
+    let local_date = NaiveDate::parse_from_str(&date, "%Y-%m-%d")
+        .map_err(|_| ApiError::bad_request("date must use YYYY-MM-DD"))?;
+    let profile = active_refocus_workspace(&state)?;
+    let reopened = state
+        .store
+        .reopen_deferred_daily_evidence_batch(
+            &profile.id,
+            local_date,
+            &input.expected_revision_id,
+            &input.event_ids,
+        )
+        .map_err(|error| ApiError::conflict(error.to_string()))?;
+    Ok(Json(json!({ "reopened": reopened })))
 }
 
 async fn refocus_dismiss_daily(
@@ -6911,7 +6974,10 @@ mod knowledge_destination_tests {
             Some("/settings?section=overview")
         );
         assert_eq!(super::settings_redirect(&q(&[("view", "knowledge")])), None);
-        assert_eq!(super::settings_redirect(&q(&[("date", "2026-09-08")])), None);
+        assert_eq!(
+            super::settings_redirect(&q(&[("date", "2026-09-08")])),
+            None
+        );
     }
 
     #[tokio::test]
@@ -7279,9 +7345,15 @@ mod knowledge_destination_tests {
         .await;
         let days = month["days"].as_array().unwrap();
         assert_eq!(days.len(), 30);
-        let busy = days.iter().find(|day| day["local_date"] == "2026-09-09").unwrap();
+        let busy = days
+            .iter()
+            .find(|day| day["local_date"] == "2026-09-09")
+            .unwrap();
         assert_eq!(busy["event_count"], 1);
-        let quiet = days.iter().find(|day| day["local_date"] == "2026-09-10").unwrap();
+        let quiet = days
+            .iter()
+            .find(|day| day["local_date"] == "2026-09-10")
+            .unwrap();
         assert_eq!(quiet["event_count"], 0);
         assert_eq!(
             json_response(

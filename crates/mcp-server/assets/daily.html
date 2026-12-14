@@ -73,6 +73,12 @@
                   <p id="draft-intro" class="draft-intro">
                     Turn today's notes and activity into a draft you can edit.
                   </p>
+                  <div id="updates-notice" class="updates-notice" hidden>
+                    <span id="updates-notice-text"></span>
+                    <button id="updates-review" class="primary">
+                      Review new updates
+                    </button>
+                  </div>
                   <div class="draft-start">
                     <button id="generate" class="primary">Create draft</button>
                     <p class="subtle draft-safety">
@@ -985,6 +991,7 @@
         <div class="dialog-head">
           <div>
             <h2>Apply to Markdown</h2>
+            <div id="apply-step" class="subtle" hidden>Step 2 of 2</div>
             <div id="apply-target" class="subtle"></div>
           </div>
           <button
@@ -1023,6 +1030,37 @@
           ><button type="button" id="confirm-apply" class="primary">
             Save to note
           </button>
+        </div>
+      </div>
+    </dialog>
+    <dialog id="updates-dialog" aria-labelledby="updates-title">
+      <div class="dialog-body">
+        <div class="dialog-head">
+          <div>
+            <h2 id="updates-title">Update this day</h2>
+            <div id="updates-step" class="subtle">Step 1 of 2</div>
+          </div>
+          <button type="button" id="close-updates" aria-label="Close updates">
+            Close
+          </button>
+        </div>
+        <p id="updates-intro"></p>
+        <div id="updates-list" class="updates-list"></div>
+        <p id="updates-edit-warning" class="subtle updates-warning" hidden>
+          Updating rebuilds the draft and replaces your edits to it. You'll see
+          the before and after next; nothing is written yet.
+        </p>
+        <p id="updates-status" class="subtle" role="status"></p>
+        <div class="dialog-actions updates-actions">
+          <button type="button" id="updates-skip-all" class="link-button">
+            Skip all
+          </button>
+          <span class="updates-actions-end">
+            <button type="button" id="updates-cancel">Cancel</button
+            ><button type="button" id="updates-confirm" class="primary">
+              Update summary
+            </button>
+          </span>
         </div>
       </div>
     </dialog>

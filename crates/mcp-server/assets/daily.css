@@ -380,6 +380,78 @@ button.primary:not(:disabled):hover {
   color: var(--red);
   border-color: var(--line);
 }
+/* New updates since the saved summary: one calm row, one action. */
+.updates-notice {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin: 0 0 16px;
+  padding: 12px 14px;
+  border: 1px solid #e7c77d;
+  border-radius: 8px;
+  background: #fff8e8;
+}
+.updates-list {
+  display: grid;
+  gap: 8px;
+  max-height: 50vh;
+  overflow-y: auto;
+}
+.updates-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-height: 44px;
+  padding: 8px 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  cursor: pointer;
+}
+.updates-row input {
+  width: 18px;
+  height: 18px;
+  accent-color: var(--green);
+  flex: none;
+}
+.updates-row .updates-meta {
+  flex: none;
+  width: 9rem;
+  color: var(--muted);
+  font-size: 0.85rem;
+}
+.updates-row .updates-text {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.updates-warning {
+  color: var(--amber);
+}
+.updates-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+.updates-actions-end {
+  display: flex;
+  gap: 10px;
+}
+.link-button {
+  background: transparent;
+  border-color: transparent;
+  color: var(--green);
+  font-weight: 600;
+  min-height: 44px;
+  text-decoration: underline;
+}
+.notice-action {
+  margin-left: 12px;
+  min-height: 44px;
+}
 .draft-save {
   display: flex;
   flex-wrap: wrap;
