@@ -1,5 +1,17 @@
 # Daily Engineering Knowledge Roadmap
 
+## Current delivery — 2026-12-15
+
+- **Delivered in [PR #6](https://github.com/davidsellen/log-inbox/pull/6).** Daily is the entry point. The [shared navigation](navigation.md) connects Daily, Space and Time report, with Settings on its own page. Space organizes work by product and feature. Time report supports editable estimates and CSV export. Daily lets the owner select new agent updates, compare a rebuilt summary, or skip updates with Undo.
+- **Navigation polish.** Signed-out Settings identifies the selected section and keeps protected controls hidden. Back and Forward revisit distinct sections while retaining unsaved values. A closed mobile drawer leaves the keyboard tab order and restores access at desktop width.
+- **Validated.** The [personal pilot](#personal-pilot-result--2026-12-03) passed M3 over 23 active days. Review time and factual editing effort were not measured. The pilot did not establish the benefit of reference context.
+- **Next.** Check whether the default local workspace supports review without a personal vault. Then design first-run onboarding and Daily review/export, each subject to owner approval before implementation. Keep existing Markdown destinations and explicit Confirm Apply.
+- **Before an external pilot.** Evaluate model setup, summary quality, speed and review effort on representative days. Separately test approved Space excerpts against a no-context baseline. Agent read access remains gated. The collector stays ingestion-only.
+
+Dated entries below preserve prior decisions, experiments and validation evidence. The December navigation standard supersedes the earlier single-column layout. Space supersedes the proposed Projects and Knowledge administration flows. Historical proposals do not authorize new integrations.
+
+## Historical status — 2026-10-28
+
 Status: latest-report human recap generation deployed locally, with owner-approved Azure default and two source-reviewed example drafts. Raw output still needs review; broader usefulness and agent recall remain unproven. Updated 2026-10-28. Initial baseline inspected: `ae46de99fd0e80fa4d70ef92a953d076bcf04057`.
 
 This roadmap defines the target direction, delivered foundation, and remaining delivery order. The [README](../README.md) and runtime specs describe the active Daily release; milestone checkboxes record implemented and pending work.
@@ -287,7 +299,7 @@ Prioritize reliable generation and direct actions on Daily before expanding Know
 
 Make the current revision readable before editing, offer Copy summary, and preserve exact reviewed Markdown writes. Move optional Reference notes into Settings while retaining existing configuration and Knowledge deep links. Context setup must demonstrate a benefit to the daily draft rather than become another inbox to maintain.
 
-Use bounded intake receipt aggregates and content-free timing diagnostics. The opt-in [generation benchmark](generation-performance.md) separates real-model measurement from deterministic workflow tests. Real-day speed/quality comparisons and the ten-day pilot remain validation work; implementation alone does not satisfy those gates.
+Use bounded intake receipt aggregates and content-free timing diagnostics. The opt-in [generation benchmark](generation-performance.md) separates real-model measurement from deterministic workflow tests. The personal pilot passed M3. Representative real-model comparisons, review effort and factual correction rates still need measurement.
 
 The service operates on a workspace available to its Docker host. Signing in from another device does not make that device's local folder available. Synchronization, if needed, remains an explicitly configured external responsibility.
 
@@ -301,7 +313,7 @@ The service operates on a workspace available to its Docker host. Signing in fro
 - Glossary at `docs/glossary.md` and `/glossary`.
 - Navigation standard (docs/navigation.md): one shared header, full-height left rail and footer on every page; Daily calendar rail and two columns; Space Edit page with a more menu and a From agents list; Time report weeks rail with linkable week/view/space; Settings as its own page (Agents, Daily draft, Markdown sync, Overview, Account).
 - Needs attention: update or skip new activity (2026-12-14). The phantom "New activity available" is fixed: owner notes (and deleted notes) no longer count as new activity, and the overview reads the same 500-event window as the day. Review now opens a step 1 that lists the new updates (ticked = add to the summary, unticked = skip), rebuilds, then shows the before/after (step 2). Skip all clears the day in one click with Undo. Skips survive a rebuild; a batch skip endpoint is all-or-nothing. "Leave for later" is now **Skip**. Chosen by three designs and a UX/UI/domain vote; mockup in the session artifact.
-- Next: onboarding (first-run setup with real agent keys, separate plan), then Markdown sync and export.
+- The current delivery sequence is maintained at the top of this roadmap.
 
 ## Recall and navigation delivery
 
@@ -1547,7 +1559,9 @@ now: local implementation, independent review and fresh quality report for units
 Future ingestion, canonical promotion, recall, publication and deployment require
 their own authorized delivery stages.
 
-Keep Daily quiet: one date toolbar and Search history, without a recent-day list or permanent sidebar.
+### Earlier Daily layout and retained-history search
+
+The original layout used one date toolbar and Search history without a permanent sidebar. The [navigation standard](navigation.md) now defines the calendar rail and responsive columns. The search validation items below remain open.
 
 - [x] Calendar previous/next, Today, date picker and browser history without a page refresh. Removed the recent-day strip after owner feedback; retained-history search remains the path for finding past work.
 - [x] Full-page Settings with General, Markdown destination and Preparation & retention sections; independent saves, retained edits across sections, and return to the same Daily context. Optional diagnostics stay collapsed instead of expanding a configuration popup.
@@ -1745,7 +1759,10 @@ Exit gate: representative cases show improved factual usefulness or reduced edit
 
 ### M5 — Broader Integration, Only When Justified
 
-- [ ] Add a read-only, authenticated period activity JSON API for time-report
+- [x] Deliver the owner-facing Time report with Days and Week views, Space grouping, editable hours and descriptions, and CSV export.
+- [ ] Review destination mappings and obtain separate authorization before adding a read-only agent interface. The original request below was partly superseded by the interactive report.
+
+  Original request for a read-only, authenticated period activity JSON API for time-report
   preparation (requested 2026-10-23). Accept inclusive dates, workspace timezone,
   optional weekdays-only selection and exclusions by repository, product/module
   or source; for example, exclude `log-inbox` before grouping and summarizing.

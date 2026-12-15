@@ -263,3 +263,48 @@ test("Below 960px the rail is a drawer opened from the header", async ({ page })
   await page.keyboard.press("Escape");
   await expect(rail).not.toBeInViewport();
 });
+
+
+test("Signed-out Settings keeps its frame and section without protected reads", async ({ page }) => {
+  await mock(page, { signedIn: false });
+  const reads = [];
+  page.on("request", request => { if (new URL(request.url()).pathname.startsWith("/api/")) reads.push(new URL(request.url()).pathname); });
+  await page.goto(`${ORIGIN}/settings?section=draft`);
+  await expect(page.getByRole("heading", { name: "Settings", exact: true })).toBeVisible();
+  await expect(page).toHaveTitle("Log Inbox · Settings");
+  await expect(page.locator("#settings-context")).toHaveText("Daily draft");
+  await expect(page.locator('[data-settings-link="draft"]')).toHaveAttribute("aria-current", "page");
+  await expect(page.locator(".settings-layout")).toBeHidden();
+  await page.locator('[data-settings-link="overview"]').click();
+  await expect(page.locator("#settings-context")).toHaveText("Overview");
+  await expect(page).toHaveURL(`${ORIGIN}/settings?section=overview`);
+  await page.goBack();
+  await expect(page.locator("#settings-context")).toHaveText("Daily draft");
+  expect(reads.filter(path => !["/api/v2/auth/session", "/api/v2/activity/latest"].includes(path))).toEqual([]);
+});
+
+test("Closed mobile rail is inert, Escape returns focus and resize restores access", async ({ page }) => {
+  await page.setViewportSize({ width: 800, height: 700 });
+  await mock(page);
+  await page.goto(`${ORIGIN}/space`);
+  const rail = page.locator("#li-rail");
+  await expect(page.locator("#tree [role=treeitem]").first()).toBeAttached();
+  await expect(rail).toHaveJSProperty("inert", true);
+  await page.getByRole("link", { name: "Settings", exact: true }).focus();
+  await page.keyboard.press("Tab");
+  expect(await rail.evaluate(el => el.contains(document.activeElement))).toBe(false);
+  await page.getByRole("button", { name: "Open navigation" }).click();
+  await expect(rail).toHaveJSProperty("inert", false);
+  await page.getByRole("searchbox", { name: "Filter pages" }).focus();
+  await page.keyboard.press("Escape");
+  await expect(page.getByRole("button", { name: "Open navigation" })).toBeFocused();
+  await expect(rail).toHaveJSProperty("inert", true);
+  await page.keyboard.press("/");
+  await expect(page.getByRole("searchbox", { name: "Filter pages" })).toBeFocused();
+  await page.getByRole("treeitem", { name: /Sweet Next/ }).click();
+  await expect(rail).toHaveJSProperty("inert", true);
+  await page.setViewportSize({ width: 1100, height: 800 });
+  await expect(rail).toHaveJSProperty("inert", false);
+  await page.setViewportSize({ width: 800, height: 700 });
+  await expect(rail).toHaveJSProperty("inert", true);
+});

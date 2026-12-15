@@ -333,7 +333,7 @@ export function createSettings({
   }
   function showSection(section) {
     section = canonicalSection(section);
-    if (section === "draft") void generationModels.load();
+    if (app.authenticated && section === "draft") void generationModels.load();
     if (section === "sync") renderSync();
     app.settingsSection = section;
     for (const panel of document.querySelectorAll("[data-settings-section]"))

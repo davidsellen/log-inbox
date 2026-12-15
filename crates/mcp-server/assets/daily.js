@@ -33,6 +33,7 @@ import {
 // Daily owns the selected day, draft edits, generation, and polling.
 const state = {
   csrf: null,
+  authenticated: false,
   data: null,
   overview: null,
   contextDetails: null,
@@ -158,6 +159,7 @@ async function boot() {
   );
   try {
     const session = await api("/api/v2/auth/session");
+    state.authenticated = true;
     state.csrf = session.csrf_token;
     hideNotice("signedout");
     setLocked(!state.csrf, { onSignedIn: signedIn });
@@ -208,7 +210,7 @@ async function boot() {
       );
     }
   } catch (error) {
-    if (error.status === 401) showLogin();
+    if (error.status === 401) await showLogin();
     else {
       $("daily-app").hidden = false;
       notice(error.message, true);
@@ -224,9 +226,20 @@ async function signedIn(result) {
   await boot();
 }
 
-function showLogin() {
-  $("main-shell").hidden = false;
-  $("settings-page").hidden = true;
+async function showLogin() {
+  state.authenticated = false;
+  state.csrf = null;
+  clearTimeout(refreshTimer);
+  const url = new URL(location.href);
+  state.date = validDate(url.searchParams.get("date"))
+    ? url.searchParams.get("date")
+    : state.date || localDate();
+  await selectView(
+    url.pathname === "/settings" ? "settings" : url.searchParams.get("view"),
+    false,
+    canonicalSection(url.searchParams.get("section")),
+    true,
+  );
   $("daily-app").hidden = true;
   setLocked(false);
   showNotice("signedout", { onSignedIn: signedIn });
@@ -237,7 +250,7 @@ async function retryConnection() {
   try {
     await api("/api/v2/auth/session");
   } catch (error) {
-    if (error.status === 401) showLogin();
+    if (error.status === 401) await showLogin();
   }
 }
 
@@ -2571,6 +2584,7 @@ function scheduleRefresh() {
 }
 
 async function refreshStatus() {
+  if (!state.authenticated) return;
   if (state.loadingDay || state.dayLoadError || !state.data) {
     scheduleRefresh();
     return;
