@@ -171,3 +171,54 @@ test("lost committed save response verifies and reloads setup without another PU
  expect(state.requests.filter(x=>x.method==="PUT")).toHaveLength(1);
  expect(state.requests.filter(x=>x.p.endsWith("/workspace/preview"))).toHaveLength(1);
 });
+
+for (const selection of ["selected", "deep-linked"]) test(`setup retry preserves a ${selection} non-today day and its browser history`,async({page})=>{
+ await page.clock.setFixedTime(new Date("2026-12-15T12:00:00Z"));
+ const state=await fixture(page);let unavailable=true;
+ await page.route(`${origin}/api/v2/settings/automation`,route=>unavailable?route.fulfill({status:503,json:{error:"Temporary setup read failure"}}):route.fallback());
+ await page.goto(selection==="deep-linked"?`${origin}/?date=2026-12-14`:origin);
+ await guide(page).getByRole("button",{name:"Confirm local setup",exact:true}).click();
+ await expect(guide(page).getByRole("alert")).toContainText("Local setup is saved, but couldn’t finish loading");
+ await guide(page).getByRole("button",{name:"Skip guide",exact:true}).click();
+ await page.locator("header").getByRole("link",{name:"Daily",exact:true}).click();
+ if(selection==="selected")await page.locator("#previous-day").click();
+ await expect(page.locator("#day")).toHaveValue("2026-12-14");
+ const before={url:page.url(),history:await page.evaluate(()=>({length:history.length,state:history.state}))};
+ expect(new URL(before.url).searchParams.get("date")).toBe("2026-12-14");
+ unavailable=false;
+ await page.locator("#local-setup-recovery").getByRole("button",{name:"Retry loading setup",exact:true}).click();
+ await expect(page.locator("#local-setup-recovery")).toBeHidden();
+ await expect(page.locator("#day")).toHaveValue("2026-12-14");
+ await expect(page.locator("#day-title")).toContainText("14");
+ expect(state.requests.filter(x=>/^\/api\/v2\/daily\/\d{4}-\d{2}-\d{2}$/.test(x.p)).at(-1).p).toBe("/api/v2/daily/2026-12-14");
+ expect(page.url()).toBe(before.url);
+ expect(await page.evaluate(()=>({length:history.length,state:history.state}))).toEqual(before.history);
+ await page.goBack();expect(page.url()).not.toBe(before.url);
+ await page.goForward();await expect(page).toHaveURL(before.url);
+ await expect(page.locator("#day")).toHaveValue("2026-12-14");
+ await expect(page.locator("#day-title")).toContainText("14");
+ expect(state.requests.filter(x=>x.method==="PUT")).toHaveLength(1);
+});
+test("setup retry preserves draft edits started while its reads are pending",async({page})=>{
+ await page.clock.setFixedTime(new Date("2026-12-15T12:00:00Z"));
+ const state=await fixture(page);let unavailable=true,releaseRead,enteredRead,dayLoads=0;
+ const entered=new Promise(resolve=>{enteredRead=resolve;});
+ await page.route(`${origin}/api/v2/settings/automation`,async route=>{
+  if(unavailable)return route.fulfill({status:503,json:{error:"Temporary setup read failure"}});
+  enteredRead();await new Promise(resolve=>{releaseRead=resolve;});return route.fallback();
+ });
+ await page.route(`${origin}/api/v2/daily/2026-12-14`,route=>{dayLoads++;return route.fulfill({json:{local_date:"2026-12-14",workspace_id:"fixture",timezone:"Europe/Stockholm",day:{generation_status:"ready"},automated_evidence:{events:[],returned_count:0},manual_entries:[],new_evidence_count:0,current_revision:{id:"revision",revision_number:1,origin:"structured_edit",content:{schema_version:1,manual_entry_ids:[],open_questions:[],workstreams:[{id:"work",title:"Search",evidence_event_ids:[],canonical_links:[],outcome:[{text:"Original draft",evidence_event_ids:[]}],decision:[],trade_off:[],validation:[],blocker:[],follow_up:[]}]}}}});});
+ await page.goto(origin);await guide(page).getByRole("button",{name:"Confirm local setup",exact:true}).click();
+ await expect(guide(page).getByRole("alert")).toContainText("Local setup is saved, but couldn’t finish loading");
+ await guide(page).getByRole("button",{name:"Skip guide",exact:true}).click();
+ await page.locator("header").getByRole("link",{name:"Daily",exact:true}).click();await page.locator("#previous-day").click();
+ await expect(page.locator("#edit-draft")).toBeVisible();const url=page.url();
+ const loads=dayLoads;expect(loads).toBe(1);
+ unavailable=false;await page.locator("#local-setup-recovery").getByRole("button",{name:"Retry loading setup",exact:true}).click();await entered;
+ await page.locator("#edit-draft").click();await page.getByLabel("Workstream 1 title").fill("My unsaved draft title");releaseRead();
+ await expect(page.locator("#local-setup-recovery")).toContainText("Save or discard your Daily edits");
+ await expect(page.getByLabel("Workstream 1 title")).toHaveValue("My unsaved draft title");
+ expect(page.url()).toBe(url);await expect(page.locator("#day")).toHaveValue("2026-12-14");
+ expect(dayLoads).toBe(loads);
+ expect(state.requests.filter(x=>x.method==="PUT")).toHaveLength(1);
+});

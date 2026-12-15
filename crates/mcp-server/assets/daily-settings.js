@@ -4,6 +4,7 @@ import {
   action,
   isPlainLinkClick,
   preparationRunLabel,
+  validDate,
 } from "./daily-helpers.js";
 import { setActive, setRailLabel } from "./shell.js";
 import { canonicalSection } from "./daily-navigation.js";
@@ -132,9 +133,15 @@ export function createSettings({
     await loadAutomation();
     await loadAgentGuidance({ required: true });
     app.overview = await api("/api/v2/daily/overview");
-    app.date = app.overview.today;
+    // Navigation owns the selected day and its URL/history, including deep links.
+    if (!validDate(app.date)) app.date = app.overview.today;
     $("day").value = app.date;
     await loadMigration();
+    // The owner may have started editing while the setup reads were pending.
+    if (hasPendingChanges())
+      throw new Error(
+        "Save or discard your Daily edits before retrying setup loading. Your draft is unchanged.",
+      );
     if (!(await loadDay()))
       throw new Error(
         "Daily could not load. Check the service connection and try again.",
