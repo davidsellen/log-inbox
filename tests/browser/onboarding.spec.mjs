@@ -7,7 +7,7 @@ const files = Object.fromEntries(await Promise.all(["daily.js","daily-navigation
 const profile = { id:"fixture", timezone:"Europe/Stockholm", daily_root:"Work Log", daily_pattern:"{date}.md", root_binding:"binding", updated_at:"2026-12-15T10:00:00Z" };
 async function fixture(page, { existing=false, mismatch=false, locked=false, signedOut=false }={}) {
   let authenticated = !signedOut;
-  const state = { profile:existing?{...profile}:null, failSave:false, failReports:false, report:null, requests:[] };
+  const state = { profile:existing?{...profile}:null, failSave:false, loseSaveResponse:false, failReports:false, report:null, requests:[] };
   await page.route(`${origin}/**`, async route => {
     const req=route.request(), p=new URL(req.url()).pathname, method=req.method();
     const body=req.postData()?req.postDataJSON():null;
@@ -21,7 +21,9 @@ async function fixture(page, { existing=false, mismatch=false, locked=false, sig
     if(p.endsWith("/workspace/preview")) return ok({settings:body,preview_digest:"digest",destination_example:"Work Log/day.md"});
     if(p==="/api/v2/settings/workspace"&&method==="PUT") {
       if(state.failSave) return route.fulfill({status:503,json:{error:"Service unavailable"}});
-      state.profile={...profile,...body.settings}; return ok({active_profile:state.profile});
+      state.profile={...profile,...body.settings};
+      if(state.loseSaveResponse) return route.abort("failed");
+      return ok({active_profile:state.profile});
     }
     if(p==="/api/v2/settings/agent-connections") {
       if(state.failReports) return route.fulfill({status:503,json:{error:"Unavailable"}});
@@ -120,4 +122,52 @@ test("signing in before Settings does not initialize onboarding for an establish
  await page.getByLabel("Owner secret").fill("fixture owner secret");await page.getByRole("button",{name:"Sign in",exact:true}).click();
  await page.locator("header").getByRole("link",{name:"Settings",exact:true}).click();
  await expect(guide(page)).toBeHidden();await expect(page.locator("#agent-connect")).toBeVisible();await expect(page.locator("#settings-agents-title")).toBeVisible();
+});
+
+for (const endpoint of ["/api/v2/settings/automation", "/api/v2/settings/agent-connections", "/api/v2/daily/2026-12-15"]) test(`saved local setup recovers a failed ${endpoint} read without another save`, async ({page})=>{
+ const state=await fixture(page);
+ state.report={id:"received-report",source:"codex/fixture",received_at:"2026-12-15T10:00:00Z",timestamp:"2026-12-15T10:00:00Z",message:"Setup recovery fixture report."};
+ let unavailable=true;
+ await page.route(`${origin}${endpoint}`, route=>unavailable?route.fulfill({status:503,json:{error:"Temporary setup read failure"}}):route.fallback());
+ await page.goto(origin);
+ await guide(page).getByRole("button",{name:"Confirm local setup",exact:true}).click();
+ await expect(guide(page).getByRole("alert")).toContainText("Local setup is saved, but couldn’t finish loading");
+ expect(state.profile.markdown_sync_enabled).toBe(false);
+ expect(state.requests.filter(x=>x.method==="PUT")).toHaveLength(1);
+ await guide(page).getByRole("button",{name:"Skip guide",exact:true}).click();
+ await page.locator("header").getByRole("link",{name:"Daily",exact:true}).click();
+ await expect(page.locator("#local-setup-recovery")).toBeVisible();
+ await page.locator("#local-setup-recovery").getByRole("button",{name:"Retry loading setup",exact:true}).click();
+ await expect(page.locator("#local-setup-recovery")).toContainText("Local setup is saved, but couldn’t finish loading");
+ await expect(page.locator("#local-setup-recovery").getByRole("button",{name:"Retry loading setup",exact:true})).toBeEnabled();
+ unavailable=false;
+ await page.locator("#local-setup-recovery").getByRole("button",{name:"Retry loading setup",exact:true}).click();
+ await expect(page.locator("#local-setup-recovery")).toBeHidden();
+ await expect(page.locator("#day")).toHaveValue("2026-12-15");
+ await expect(page.locator("#activity-card")).toContainText("Setup recovery fixture report.");
+ await page.locator("header").getByRole("link",{name:"Settings",exact:true}).click();
+ await expect(page.locator("#agent-connect-steps")).toContainText("codex mcp add log-inbox");
+ expect(state.requests.filter(x=>x.method==="PUT")).toHaveLength(1);
+ expect(state.requests.filter(x=>x.p.endsWith("/workspace/preview"))).toHaveLength(1);
+});
+test("lost committed save response verifies and reloads setup without another PUT",async({page})=>{
+ const state=await fixture(page);state.loseSaveResponse=true;
+ let profileUnavailable=true;
+ await page.route(`${origin}/api/v2/settings/workspace`,route=>route.request().method()==="GET"&&state.profile&&profileUnavailable?route.fulfill({status:503,json:{error:"Profile read unavailable"}}):route.fallback());
+ await page.goto(origin);await page.locator("#onboarding-timezone").fill("Europe/Paris");
+ await guide(page).getByRole("button",{name:"Confirm local setup",exact:true}).click();
+ await expect(guide(page).getByRole("alert")).toContainText("Couldn’t confirm whether local setup was saved");
+ await expect(guide(page).getByRole("button",{name:"Confirm local setup",exact:true})).toBeDisabled();
+ expect(state.profile.timezone).toBe("Europe/Paris");
+ expect(state.requests.filter(x=>x.method==="PUT")).toHaveLength(1);
+ profileUnavailable=false;
+ await guide(page).getByRole("button",{name:"Retry loading setup",exact:true}).click();
+ await expect(guide(page)).toContainText("Let your agent bring the activity.");
+ await expect(guide(page).getByRole("alert")).toHaveCount(0);
+ await expect(page.locator("#agent-connect-steps")).toContainText("codex mcp add log-inbox");
+ await page.locator("header").getByRole("link",{name:"Daily",exact:true}).click();
+ await expect(page.locator("#day")).toHaveValue("2026-12-15");
+ await expect(page.locator("#day-load-status")).toBeHidden();
+ expect(state.requests.filter(x=>x.method==="PUT")).toHaveLength(1);
+ expect(state.requests.filter(x=>x.p.endsWith("/workspace/preview"))).toHaveLength(1);
 });

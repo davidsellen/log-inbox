@@ -106,6 +106,81 @@ export function createSettings({
   let guideReport = null;
   let guideReportDate = null;
   let guideBusy = false;
+  // A committed profile and a fully loaded page are separate outcomes. Recovery
+  // only reads; an uncertain save response must never silently repeat the PUT.
+  let setupRecovery = null;
+  async function finishLocalSetup() {
+    await loadWorkspaceSettings();
+    const profile = state.workspaceSettings.active_profile;
+    if (!profile) {
+      setupRecovery = null;
+      guideStep = "setup";
+      throw new Error(
+        "No saved local setup was found. Check your choices and confirm again.",
+      );
+    }
+    setupRecovery.saved = true;
+    if (!state.workspaceSettings.binding_matches)
+      throw new Error(
+        "The mounted workspace changed. Review workspace binding in Markdown sync settings.",
+      );
+    if (hasPendingChanges())
+      throw new Error(
+        "Save or discard your Daily edits before retrying setup loading. Your draft is unchanged.",
+      );
+    state.initialized = false;
+    await loadAutomation();
+    await loadAgentGuidance({ required: true });
+    app.overview = await api("/api/v2/daily/overview");
+    app.date = app.overview.today;
+    $("day").value = app.date;
+    await loadMigration();
+    if (!(await loadDay()))
+      throw new Error(
+        "Daily could not load. Check the service connection and try again.",
+      );
+    setupRecovery = null;
+    setGuide("connect");
+    prepare();
+  }
+  function setupRecoveryMessage() {
+    return `${setupRecovery.saved ? "Local setup is saved, but couldn’t finish loading." : "Couldn’t confirm whether local setup was saved."} ${setupRecovery.error || ""} Retry loading setup checks the saved profile and reloads the page data without saving again.`;
+  }
+  async function retryLocalSetup() {
+    if (guideBusy || !app.csrf || !setupRecovery) return;
+    guideBusy = true;
+    renderGuide();
+    try {
+      await finishLocalSetup();
+    } catch (error) {
+      if (setupRecovery) setupRecovery.error = error.message;
+      else guideError = error.message;
+    } finally {
+      guideBusy = false;
+      renderGuide();
+    }
+  }
+  function renderSetupRecovery() {
+    let notice = $("local-setup-recovery");
+    if (!notice) {
+      notice = el("div", "notice error");
+      notice.id = "local-setup-recovery";
+      notice.setAttribute("role", "alert");
+      $("daily-panel").insertBefore(
+        notice,
+        $("daily-panel").querySelector(".date-nav"),
+      );
+    }
+    notice.hidden = !app.authenticated || !setupRecovery;
+    if (!notice.hidden)
+      notice.replaceChildren(
+        el("p", "", setupRecoveryMessage()),
+        action("Retry loading setup", retryLocalSetup, {
+          primary: true,
+          disabled: guideBusy || !app.csrf,
+        }),
+      );
+  }
   const guideKey = () =>
     `logInbox.firstRun.${state.workspaceSettings?.active_profile?.id || "new"}`;
   function setGuide(step) {
@@ -116,9 +191,13 @@ export function createSettings({
     renderGuide();
   }
   function guideButton(label, fn, primary = false) {
-    return action(label, fn, { primary, disabled: guideBusy || !app.csrf });
+    return action(label, fn, {
+      primary,
+      disabled: guideBusy || !app.csrf || Boolean(setupRecovery),
+    });
   }
   function renderGuide() {
+    renderSetupRecovery();
     const root = $("first-run-guide");
     const connection = $("agent-connect");
     $("agent-connect-home").after(connection);
@@ -129,6 +208,7 @@ export function createSettings({
       guideScope = null;
       guideReport = null;
       guideReportDate = null;
+      setupRecovery = null;
       root.hidden = true;
       resume.hidden = true;
       $("onboarding-page").hidden = true;
@@ -159,6 +239,8 @@ export function createSettings({
             : "connect"
           : "closed");
     }
+    if (setupRecovery && profile && guideStep !== "closed")
+      guideStep = "connect";
     root.hidden =
       !app.authenticated || Boolean(mismatch) || guideStep === "closed";
     const examples =
@@ -263,12 +345,23 @@ export function createSettings({
       action("Skip guide", () => setGuide("closed")),
     );
     root.replaceChildren(head, el("h2", "", titles[guideStep]));
-    if (guideError) {
-      const error = el("p", "notice error", guideError);
+    if (guideError || setupRecovery) {
+      const error = el(
+        "p",
+        "notice error",
+        setupRecovery ? setupRecoveryMessage() : guideError,
+      );
       error.setAttribute("role", "alert");
       root.append(error);
     }
     const actions = el("div", "actions");
+    if (setupRecovery)
+      actions.append(
+        action("Retry loading setup", retryLocalSetup, {
+          primary: true,
+          disabled: guideBusy || !app.csrf,
+        }),
+      );
     if (guideStep === "setup") {
       root.append(
         el(
@@ -303,7 +396,7 @@ export function createSettings({
         guideBusy ? "Saving…" : "Confirm local setup",
       );
       confirm.type = "submit";
-      confirm.disabled = guideBusy || !app.csrf;
+      confirm.disabled = guideBusy || !app.csrf || Boolean(setupRecovery);
       form.append(
         label,
         el("h3", "onboarding-choice", "Default local workspace"),
@@ -322,7 +415,7 @@ export function createSettings({
       );
       form.addEventListener("submit", async (event) => {
         event.preventDefault();
-        if (guideBusy || !app.csrf) return;
+        if (guideBusy || !app.csrf || setupRecovery) return;
         state.localTimezone = input.value;
         guideBusy = true;
         guideError = "";
@@ -340,6 +433,7 @@ export function createSettings({
               markdown_sync_enabled: false,
             }),
           });
+          setupRecovery = { saved: false, error: "" };
           await api("/api/v2/settings/workspace", {
             method: "PUT",
             body: JSON.stringify({
@@ -349,24 +443,22 @@ export function createSettings({
               expected_updated_at: null,
             }),
           });
-          await loadWorkspaceSettings();
-          state.initialized = false;
-          await loadAutomation();
-          await loadAgentGuidance();
-          app.overview = await api("/api/v2/daily/overview");
-          app.date = app.overview.today;
-          $("day").value = app.date;
-          await loadMigration();
-          await loadDay();
-          setGuide("connect");
-          prepare();
+          setupRecovery.saved = true;
+          await finishLocalSetup();
         } catch (error) {
-          guideError = `Couldn’t save local setup. Your choices are still here. ${error.message}`;
-          // A lost save response may have succeeded. Refresh readiness, but never retry a write silently.
-          try {
-            await loadWorkspaceSettings();
-            if (state.workspaceSettings.active_profile) guideStep = "connect";
-          } catch {}
+          if (setupRecovery) {
+            try {
+              await loadWorkspaceSettings();
+              if (state.workspaceSettings.active_profile)
+                setupRecovery.saved = true;
+              else setupRecovery = null;
+            } catch {
+              /* The save outcome is still uncertain. Retry only reads. */
+            }
+          }
+          if (setupRecovery) setupRecovery.error = error.message;
+          else
+            guideError = `Couldn’t save local setup. Your choices are still here. ${error.message}`;
         } finally {
           guideBusy = false;
           renderGuide();
@@ -699,8 +791,9 @@ export function createSettings({
     $("save-agent-guidance").disabled =
       !app.csrf || state.saving || !agentGuidanceDirty();
   }
-  async function loadAgentGuidance() {
-    loadAgentConnections();
+  async function loadAgentGuidance({ required = false } = {}) {
+    if (required) await loadAgentConnections({ required: true });
+    else void loadAgentConnections();
     try {
       state.agentGuidance = await api("/api/v2/settings/agent-guidance");
       state.agentFieldsDraft = [...state.agentGuidance.fields];
@@ -709,9 +802,10 @@ export function createSettings({
       $("agent-guidance-coverage").textContent =
         `Agent metadata guidance is unavailable: ${error.message}`;
       $("save-agent-guidance").disabled = true;
+      if (required) throw error;
     }
   }
-  async function loadAgentConnections() {
+  async function loadAgentConnections({ required = false } = {}) {
     $("agent-connect-status").textContent = "Checking…";
     try {
       state.agentConnections = await api("/api/v2/settings/agent-connections");
@@ -719,6 +813,7 @@ export function createSettings({
       state.agentConnections = null;
       $("agent-connect-status").textContent =
         `Setup steps are unavailable: ${error.message}`;
+      if (required) throw error;
       return;
     }
     renderAgentConnections();
