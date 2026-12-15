@@ -3218,3 +3218,78 @@ test("Daily activity is grouped by Space page, collapsible, with Other last", as
   await expect(other.locator(".evidence-item")).toBeVisible();
   await expect(page.locator("#evidence .evidence-group:visible")).toHaveCount(1);
 });
+
+
+test("Settings section history preserves dirty forms and cancelled Back restores the route", async ({ page }) => {
+  await mockDaily(page);
+  await openDaily(page);
+  await settingsLink(page).click();
+  await settingsSection(page, "sync");
+  await page.getByLabel("Daily folder").fill("Keep this journal");
+  await settingsSection(page, "draft");
+  await page.getByLabel("Preparation time").fill("06:45");
+  await page.goBack();
+  await expect(page).toHaveURL(/settings\?section=sync$/);
+  await expect(page.getByLabel("Daily folder")).toHaveValue("Keep this journal");
+  await page.goForward();
+  await expect(page).toHaveURL(/settings\?section=draft$/);
+  await expect(page.getByLabel("Preparation time")).toHaveValue("06:45");
+  await page.goBack();
+  await page.goBack();
+  await expect(page).toHaveURL(/settings\?section=agents$/);
+  const dismissed = new Promise(resolve => page.once("dialog", async dialog => { await dialog.dismiss(); resolve(); }));
+  await page.evaluate(() => history.back());
+  await dismissed;
+  await expect(page).toHaveURL(/settings\?section=agents$/);
+  await settingsSection(page, "sync");
+  await expect(page.getByLabel("Daily folder")).toHaveValue("Keep this journal");
+});
+
+
+test("Sign-in keeps the selected Settings destination and loads its real values", async ({ page }) => {
+  const requests = await mockDaily(page);
+  await page.goto("http://daily.log-inbox.test/settings?section=draft");
+  await expect(page.locator("#settings-context")).toHaveText("Daily draft");
+  await expect(page.locator(".settings-layout")).toBeHidden();
+  await page.locator('[data-settings-link="sync"]').click();
+  await expect(page).toHaveURL(/settings\?section=sync$/);
+  expect(requests.filter(request => request.path.startsWith("/api/") && !["/api/v2/auth/session", "/api/v2/activity/latest"].includes(request.path))).toEqual([]);
+  await page.getByLabel("Owner secret").fill("fixture owner secret");
+  await page.getByRole("button", { name: "Sign in" }).click();
+  await expect(page.locator(".settings-layout")).toBeVisible();
+  await expect(page).toHaveURL(/settings\?section=sync$/);
+  await expect(page.getByLabel("Daily folder")).toHaveValue("Work Log");
+  await expect(page.locator('[data-settings-link="sync"]')).not.toContainText("Unsaved");
+});
+
+
+for (const path of ["/", "/?focus=note", "/?date=2026-09-07"]) {
+  test(`Signed-out Daily preserves ${path} and resumes its destination on sign-in`, async ({ page }) => {
+    await mockDaily(page);
+    await page.goto(`http://daily.log-inbox.test${path}`);
+    await expect(page.getByLabel("Owner secret")).toBeVisible();
+    await expect(page).toHaveURL(`http://daily.log-inbox.test${path}`);
+    await page.getByLabel("Owner secret").fill("fixture owner secret");
+    await page.getByRole("button", { name: "Sign in" }).click();
+    await expect(page.locator("#day")).toHaveValue(path.includes("2026-09-07") ? "2026-09-07" : "2026-09-08");
+    if (path.includes("focus")) await expect(page.locator("#note-quick-add input")).toBeFocused();
+  });
+}
+
+
+test("Expired Daily session hides protected Settings and stops reads while signed out", async ({ page }) => {
+  const requests = await mockDaily(page);
+  await openDaily(page);
+  await settingsLink(page).click();
+  await settingsSection(page, "sync");
+  await page.route("**/api/v2/daily/2026-09-08", route => route.fulfill({ status: 401, json: { error: "Sign in required" } }));
+  await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+  await expect(page.getByLabel("Owner secret")).toBeVisible();
+  await expect(page.locator(".settings-layout")).toBeHidden();
+  await expect(page.locator("#settings-page-notice")).toBeHidden();
+  await expect(page.locator("#daily-app")).toBeHidden();
+  const count = requests.length;
+  await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+  await page.waitForTimeout(100);
+  expect(requests.length).toBe(count);
+});

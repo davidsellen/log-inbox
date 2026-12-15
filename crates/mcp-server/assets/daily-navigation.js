@@ -58,12 +58,12 @@ export function createNavigation({
     };
   }
 
-  function writeHistory(route, push) {
+  function writeHistory(route, push, url = routeUrl(route)) {
     if (push) navigationIndex++;
     history[push ? "pushState" : "replaceState"](
       { logInboxIndex: navigationIndex, route },
       "",
-      routeUrl(route),
+      url,
     );
   }
 
@@ -132,6 +132,12 @@ export function createNavigation({
     const settings = state.view === "settings";
     $("main-shell").hidden = settings;
     $("settings-page").hidden = !settings;
+    $("settings-page").querySelector(".settings-layout").hidden =
+      !state.authenticated;
+    if (!state.authenticated) {
+      $("settings-page-notice").hidden = true;
+      $("settings-readonly").hidden = true;
+    }
     $("rail-daily").hidden = settings;
     $("rail-settings").hidden = !settings;
     $("daily-panel").hidden = knowledge || settings;
@@ -185,19 +191,20 @@ export function createNavigation({
     }
     showView(route.view);
     if (route.view === "settings") {
-      getSettings().prepare();
+      if (state.authenticated) getSettings().prepare();
       getSettings().showSection(route.section);
       route.section = state.settingsSection;
       updateSettingsContext();
     }
-    if (route.view === "settings" && state.settingsSection === "overview")
+    if (
+      state.authenticated &&
+      route.view === "settings" &&
+      state.settingsSection === "overview"
+    )
       void getDashboard().load();
     if (fromHistory) navigationIndex = index;
     else if (JSON.stringify(previous) !== JSON.stringify(route))
-      writeHistory(
-        route,
-        !(previous.view === "settings" && route.view === "settings"),
-      );
+      writeHistory(route, true);
     if (route.dialog) {
       const dialog = $(route.dialog);
       if (dialog instanceof HTMLDialogElement)
@@ -205,12 +212,14 @@ export function createNavigation({
     } else if (previous.dialog) {
       dialogOpeners.get($(previous.dialog))?.focus();
     }
-    const loaded = changedDay
-      ? await loadDay()
-      : !state.loadingDay &&
-        !state.dayLoadError &&
-        state.data?.local_date === state.date;
+    const loaded =
+      changedDay && state.authenticated
+        ? await loadDay()
+        : !state.loadingDay &&
+          !state.dayLoadError &&
+          state.data?.local_date === state.date;
     if (
+      state.authenticated &&
       state.view === "knowledge" &&
       !referenceNotes.isLoaded() &&
       !referenceNotes.isLoading()
@@ -272,7 +281,12 @@ export function createNavigation({
     return navigateRoute({ date, view: "daily", target });
   }
 
-  async function selectView(view, updateUrl = true, section = null) {
+  async function selectView(
+    view,
+    updateUrl = true,
+    section = null,
+    preserveUrl = false,
+  ) {
     if (view === "dashboard") {
       view = "settings";
       section = "overview";
@@ -286,15 +300,24 @@ export function createNavigation({
       });
     showView(view);
     if (view === "settings") {
-      getSettings().prepare();
+      if (state.authenticated) getSettings().prepare();
       getSettings().showSection(section);
       $("settings-title").focus({ preventScroll: true });
       updateSettingsContext();
     }
-    if (view === "settings" && state.settingsSection === "overview")
-      void getDashboard().load();
-    writeHistory(currentRoute(), false);
     if (
+      state.authenticated &&
+      view === "settings" &&
+      state.settingsSection === "overview"
+    )
+      void getDashboard().load();
+    writeHistory(
+      currentRoute(),
+      false,
+      preserveUrl ? location.href : undefined,
+    );
+    if (
+      state.authenticated &&
       state.view === "knowledge" &&
       !referenceNotes.isLoaded() &&
       !referenceNotes.isLoading()
