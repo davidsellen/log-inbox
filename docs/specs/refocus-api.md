@@ -223,7 +223,11 @@ Requires `review:write` and CSRF. Body contains the exact `expected_revision_id`
 
 ### `POST|DELETE /api/v2/daily/{YYYY-MM-DD}/late-evidence/{event_id}`
 
-Requires `review:write` and CSRF. POST explicitly leaves one live event that arrived after the named current revision for later; DELETE reopens that exact deferral. Snapshot evidence cannot be deferred through this route. A deferral never deletes or marks the event reviewed, never changes candidate content, and applies only while its bound revision remains current. Replacing the revision automatically closes its deferrals.
+Requires `review:write` and CSRF. POST explicitly leaves one live event that arrived after the named current revision for later; DELETE reopens that exact deferral. Snapshot evidence cannot be deferred through this route. A deferral never deletes or marks the event reviewed, never changes candidate content, and applies only while its bound revision remains current. Replacing the revision closes its deferrals and carries active ones onto the new revision unless its snapshot includes the event.
+
+### `POST|DELETE /api/v2/daily/{YYYY-MM-DD}/late-evidence`
+
+Requires `review:write` and CSRF. Body: `{expected_revision_id, event_ids}`. POST skips every listed event in one transaction or none (owner notes, snapshot evidence, events of another day or a stale revision are refused with `409`). DELETE undoes those exact skips, also all or none. A new revision carries active skips forward for events its snapshot does not include. `GET /api/v2/daily/{date}` returns `new_event_ids`, the agent events after the current snapshot that are not skipped; the overview's `new_evidence_count` uses the same rules (owner notes excluded, same 500-event window).
 
 ### `POST /api/v2/daily/{YYYY-MM-DD}/dismiss`
 

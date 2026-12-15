@@ -153,3 +153,26 @@ export function reviewedFactText(fact, excluded) {
     ? visible.map((clause) => clause.text).join("; ")
     : null;
 }
+
+// A lifecycle signal says only that an agent session started, ended or
+// finished a turn; it carries no work outcome to summarize.
+export function isLifecycleSignal(event) {
+  const type = event?.metadata?.event_type;
+  if (type === "start" || type === "session_end") return true;
+  return /^[\w .-]{1,40} (turn completed|session started|session ended)\.?$/i.test(
+    (event?.message || "").trim(),
+  );
+}
+
+// ISO 8601 week of a YYYY-MM-DD date, written like the Time report URL: 2026-W49.
+export function isoWeekKey(date) {
+  const day = new Date(`${date}T12:00:00Z`);
+  day.setUTCDate(day.getUTCDate() - ((day.getUTCDay() + 6) % 7) + 3);
+  const jan4 = new Date(Date.UTC(day.getUTCFullYear(), 0, 4, 12));
+  const week =
+    1 +
+    Math.round(
+      ((day - jan4) / 86400000 - 3 + ((jan4.getUTCDay() + 6) % 7)) / 7,
+    );
+  return `${day.getUTCFullYear()}-W${String(week).padStart(2, "0")}`;
+}

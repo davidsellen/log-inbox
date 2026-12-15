@@ -4,16 +4,19 @@ mod context_store;
 pub use context_store::validate_context_snapshot_payload;
 pub mod daily;
 mod daily_store;
-pub use daily_store::validate_daily_evidence_content;
+pub use daily_store::{DAILY_EVIDENCE_LIMIT, validate_daily_evidence_content};
 pub mod generation_settings;
 mod generation_store;
 pub mod history;
 pub mod knowledge_capture;
 pub mod knowledge_promotion;
+pub mod manual_entry;
 pub mod models;
 pub mod redaction;
 pub mod settings;
+pub mod space;
 pub mod store;
+pub mod time_report;
 pub mod workspace;
 
 /// Classify only SQLite lock contention, including errors wrapped with context.

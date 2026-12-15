@@ -38,7 +38,15 @@ with a consistent `id` and/or HTTP(S) `url` are also supported; contradictory
 objects and multi-identity lists do not authorize a merge. A task can inherit its
 one unambiguous external identity across start/completion events. With no external
 identity, an exact feature branch can associate related tasks; common integration
-branches do not. Branch names alone never join distinct explicit work items.
+branches do not. A task that reports several feature branches is split per branch;
+its events on integration branches stay with the task. `project` stands in for
+`repo` when only the folder name is known. Branch names alone never join distinct
+explicit work items.
+
+Lifecycle hooks (for example a Claude Code `Stop` hook) should send `repo` and
+`branch`, and put a short, bounded outcome in `message` (such as the first few
+hundred characters of the agent's final reply, with code removed). A fixed string
+like "turn completed" gives the daily recap nothing to summarize.
 
 Describe what changed and why in `message`, and retain the actual scope of checks
 in `tests` or `validation`. Keep accepted plans, implementation, verification,
@@ -70,7 +78,7 @@ supported, and original messages remain in source history.
 
 The product resolver compares normalized repository identifiers with wiki-link targets in the configured product navigation. For example, `CustomerPortal`, `customer-portal`, and `Customer Portal` can match the same existing note. A repository may contain several products, so changed modules and an explicitly confirmed `product` take precedence over guessing from the repository name.
 
-Settings → General → Agent metadata shows recent field coverage grouped by incoming `source`, lets the owner choose which fields to recommend, and provides a copyable guidance snippet. Coverage gaps are advisory and some fields may not apply to every event. Daily evidence exposes the received, redacted metadata separately from owner corrections. Corrections are reversible workspace overlays scoped to a correlated task (`task_id`, then `session_id`) and affect future grouping/generation only; Log Inbox never edits agent-local instruction files or changes original evidence.
+Settings → General → **Connect an agent** gives ready-to-copy setup per agent type (Claude Code, Codex, other scripts) with the chosen Log Inbox address filled in, and shows when that agent type last reported. **Recommended fields and coverage** shows recent field coverage grouped by incoming `source` and lets the owner choose which fields to recommend; the reporting rules in Connect an agent include them. Coverage gaps are advisory and some fields may not apply to every event. Daily evidence exposes the received, redacted metadata separately from owner corrections. Corrections are reversible workspace overlays scoped to a correlated task (`task_id`, then `session_id`) and affect future grouping/generation only; Log Inbox never edits agent-local instruction files or changes original evidence.
 
 Do not send secrets, access tokens, complete diffs, source files, personal data, or huge command output. Reference an artifact path and digest when detailed evidence must remain elsewhere.
 
@@ -189,3 +197,15 @@ content conflicts. Confirm the product from product navigation before reporting
 it. Do not submit a guessed product, generated Daily prose, secrets, source files,
 full diffs, or personal details. Artifact paths/digests are references; the service
 does not fetch them or treat a supplied digest as independent verification.
+
+## Time report
+
+`/time-report` on the dashboard turns recorded activity into rows of day × project (× `work_item` when reported) for a time sheet.
+
+- **Hours are estimated observed agent activity, a lower bound.** Time is the span between consecutive updates of one session, ignoring gaps over 30 minutes. Overlapping sessions on the same row count once; a gap is credited to the later update's row. Single-update sessions, work before a session's first update, long silent agent runs and your own work without agents are not counted. Per-project totals can exceed the day's "agents active" figure when agents work on different projects at the same time.
+- **Descriptions** come from the day's reviewed daily draft only when that workstream's evidence belongs to the row alone; otherwise from the first sentences of reported outcomes. Rows with only session start/stop signals are hidden and left out of exports.
+- **Your changes** to hours (saved in quarter hours) and descriptions are stored as overrides and never change the activity. If attribution later changes, your entry stays visible as its own row instead of disappearing.
+- **Rewrite with AI** sends only that row's reported outcomes, with secrets redacted, to your default Daily model, under the same cloud-consent rule as Daily. It never replaces a description you wrote unless you confirm, rewrites at most 12 rows a day per click, and can be undone.
+- **Export:** Copy as table pastes into a spreadsheet; Download CSV (UTF-8 with byte-order mark) gives `date,space,project,work_item,hours,hours_source,description`, rounding each row to a quarter hour.
+
+The same data is available to a signed-in dashboard session at `GET /api/v2/time-report?from=YYYY-MM-DD&to=YYYY-MM-DD` (at most 31 days) with optional `weekdays_only=true`, comma-separated `exclude_projects` and `exclude_sources`, and `format=csv`. Exclusions apply to that request only; excluded work also stays out of descriptions. Projects come from metadata `product`, then `repo`, then `project`, so report those fields to get clean rows.

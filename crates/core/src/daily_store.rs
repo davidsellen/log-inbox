@@ -1,5 +1,6 @@
 use crate::{
     daily::resolve_day,
+    manual_entry::MANUAL_SOURCE,
     models::{
         ApplyOperation, ContextComparison, ContextComparisonDecision, DailyAutomationSettings,
         DailyDay, DailyDismissal, DailyEvidenceDeferral, DailyOverviewFacts, DailyRevisionContent,
@@ -16,6 +17,10 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use uuid::Uuid;
+
+/// How many events of one day the Daily view, generation and Apply load.
+/// The overview's "new updates" count reads the same window so both agree.
+pub const DAILY_EVIDENCE_LIMIT: usize = 500;
 
 impl Store {
     pub fn daily_overview_facts(
@@ -46,20 +51,16 @@ impl Store {
                     (day.start_utc, day.end_utc)
                 }
             };
+            // Agent reports only: owner notes are counted as manual entries.
             let event_count = transaction.query_row(
-                "SELECT COUNT(*) FROM log_events WHERE timestamp >= ?1 AND timestamp < ?2",
-                params![resolved.0.to_rfc3339(), resolved.1.to_rfc3339()],
+                "SELECT COUNT(*) FROM log_events WHERE timestamp >= ?1 AND timestamp < ?2 AND source != ?3",
+                params![resolved.0.to_rfc3339(), resolved.1.to_rfc3339(), MANUAL_SOURCE],
                 |row| row.get(0),
             )?;
-            let mut manual_statement = transaction.prepare(
-                "SELECT id FROM manual_daily_entries WHERE workspace_id = ?1 AND local_date = ?2 AND deleted_at IS NULL ORDER BY created_at, id",
-            )?;
-            let manual_ids = manual_statement
-                .query_map(params![workspace_id, local_date.to_string()], |row| {
-                    row.get(0)
-                })?
-                .collect::<rusqlite::Result<Vec<String>>>()?;
-            drop(manual_statement);
+            let manual_ids = manual_entries_on(&transaction, workspace_id, local_date)?
+                .into_iter()
+                .map(|entry| entry.id)
+                .collect::<Vec<String>>();
             let revision = match day
                 .as_ref()
                 .and_then(|day| day.current_revision_id.as_deref())
@@ -84,9 +85,17 @@ impl Store {
             let manual_entries_changed = revision.is_some() && stored_manual_ids != manual_ids;
             let (new_evidence_count, expired_evidence_count) = match revision.as_ref() {
                 Some(revision) => {
+                    // Must match the Daily day view exactly: it loads the first
+                    // DAILY_EVIDENCE_LIMIT events of the window, then removes owner
+                    // notes (tracked as manual entries, never snapshot evidence).
                     let new_count = transaction.query_row(
-                        r#"SELECT COUNT(*) FROM log_events AS event
-                           WHERE event.timestamp >= ?1 AND event.timestamp < ?2
+                        r#"SELECT COUNT(*) FROM (
+                               SELECT id, source FROM log_events
+                               WHERE timestamp >= ?1 AND timestamp < ?2
+                               ORDER BY timestamp ASC, received_at ASC
+                               LIMIT ?7
+                           ) AS event
+                           WHERE event.source != ?8
                              AND NOT EXISTS (
                                  SELECT 1 FROM evidence_snapshot_events AS evidence
                                  WHERE evidence.snapshot_id = ?3 AND evidence.event_id = event.id
@@ -106,6 +115,8 @@ impl Store {
                             workspace_id,
                             local_date.to_string(),
                             revision.id,
+                            DAILY_EVIDENCE_LIMIT as i64,
+                            MANUAL_SOURCE,
                         ],
                         |row| row.get(0),
                     )?;
@@ -1020,6 +1031,154 @@ impl Store {
             .map_err(Into::into)
     }
 
+    /// Skip several new updates at once: every one is skipped, or none is.
+    /// Each must belong to the day, be outside the current snapshot and not
+    /// be an owner note (notes are part of the summary, never "new activity").
+    pub fn defer_daily_evidence_batch(
+        &self,
+        workspace_id: &str,
+        local_date: NaiveDate,
+        expected_revision_id: &str,
+        event_ids: &[String],
+    ) -> Result<usize> {
+        anyhow::ensure!(!event_ids.is_empty(), "choose at least one update to skip");
+        anyhow::ensure!(
+            event_ids.len() <= DAILY_EVIDENCE_LIMIT,
+            "too many updates in one request"
+        );
+        let day = self
+            .daily_day(workspace_id, local_date)?
+            .context("daily day was not found")?;
+        let revision = self
+            .current_proposal_revision(workspace_id, local_date)?
+            .context("daily candidate was not found")?;
+        anyhow::ensure!(
+            revision.id == expected_revision_id,
+            "current proposal revision changed"
+        );
+        let snapshot_ids: HashSet<String> = match revision.snapshot_id.as_deref() {
+            Some(snapshot_id) => self
+                .evidence_snapshot(snapshot_id)?
+                .context("current evidence snapshot is missing")?
+                .event_ids
+                .into_iter()
+                .collect(),
+            None => HashSet::new(),
+        };
+        let unique: Vec<String> = event_ids
+            .iter()
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .cloned()
+            .collect();
+        let events = self.get_events_by_ids(&unique)?;
+        anyhow::ensure!(
+            events.len() == unique.len(),
+            "late evidence event does not exist"
+        );
+        let mut rows = Vec::with_capacity(events.len());
+        for event in &events {
+            anyhow::ensure!(
+                event.source != MANUAL_SOURCE,
+                "notes are part of the summary and cannot be skipped"
+            );
+            anyhow::ensure!(
+                !snapshot_ids.contains(&event.id),
+                "snapshot evidence must be reviewed instead of deferred"
+            );
+            anyhow::ensure!(
+                event.timestamp >= day.start_utc && event.timestamp < day.end_utc,
+                "late evidence belongs to a different day"
+            );
+            rows.push((event.id.clone(), evidence_event_digest(event)?));
+        }
+        let now = Utc::now().to_rfc3339();
+        let mut conn = self.connect()?;
+        let transaction = conn.transaction()?;
+        let current: Option<String> = transaction
+            .query_row(
+                "SELECT current_revision_id FROM daily_days WHERE workspace_id = ?1 AND local_date = ?2",
+                params![workspace_id, local_date.to_string()],
+                |row| row.get(0),
+            )
+            .optional()?
+            .flatten();
+        anyhow::ensure!(
+            current.as_deref() == Some(expected_revision_id),
+            "current proposal revision changed"
+        );
+        for (event_id, digest) in &rows {
+            transaction.execute(
+                r#"INSERT INTO daily_evidence_deferrals
+                   (workspace_id, local_date, revision_id, event_id, live_event_id,
+                    event_digest, deferred_at, reopened_at)
+                   VALUES (?1, ?2, ?3, ?4, ?4, ?5, ?6, NULL)
+                   ON CONFLICT(revision_id, event_id) DO UPDATE SET
+                     deferred_at = excluded.deferred_at, reopened_at = NULL"#,
+                params![
+                    workspace_id,
+                    local_date.to_string(),
+                    expected_revision_id,
+                    event_id,
+                    digest,
+                    now,
+                ],
+            )?;
+        }
+        transaction.commit()?;
+        Ok(rows.len())
+    }
+
+    /// Undo a batch skip: bring the listed updates back as new, all or none.
+    pub fn reopen_deferred_daily_evidence_batch(
+        &self,
+        workspace_id: &str,
+        local_date: NaiveDate,
+        expected_revision_id: &str,
+        event_ids: &[String],
+    ) -> Result<usize> {
+        anyhow::ensure!(!event_ids.is_empty(), "choose at least one update");
+        let now = Utc::now().to_rfc3339();
+        let mut conn = self.connect()?;
+        let transaction = conn.transaction()?;
+        let current: Option<String> = transaction
+            .query_row(
+                "SELECT current_revision_id FROM daily_days WHERE workspace_id = ?1 AND local_date = ?2",
+                params![workspace_id, local_date.to_string()],
+                |row| row.get(0),
+            )
+            .optional()?
+            .flatten();
+        anyhow::ensure!(
+            current.as_deref() == Some(expected_revision_id),
+            "current proposal revision changed"
+        );
+        let unique: HashSet<&String> = event_ids.iter().collect();
+        let mut changed = 0;
+        for event_id in &unique {
+            changed += transaction.execute(
+                r#"UPDATE daily_evidence_deferrals
+                   SET reopened_at = ?1
+                   WHERE workspace_id = ?2 AND local_date = ?3
+                     AND revision_id = ?4 AND event_id = ?5
+                     AND reopened_at IS NULL"#,
+                params![
+                    now,
+                    workspace_id,
+                    local_date.to_string(),
+                    expected_revision_id,
+                    event_id,
+                ],
+            )?;
+        }
+        anyhow::ensure!(
+            changed == unique.len(),
+            "late evidence deferral is not active"
+        );
+        transaction.commit()?;
+        Ok(changed)
+    }
+
     fn daily_evidence_deferral(
         &self,
         revision_id: &str,
@@ -1089,22 +1248,14 @@ impl Store {
             .context("manual entry missing after creation")
     }
 
+    /// The owner's notes for a day: older Daily notes first, then notes typed
+    /// in with quick add (`owner/manual` events), so the draft can include both.
     pub fn manual_daily_entries(
         &self,
         workspace_id: &str,
         local_date: NaiveDate,
     ) -> Result<Vec<ManualDailyEntry>> {
-        let conn = self.connect()?;
-        let mut statement = conn.prepare(
-            "SELECT id, workspace_id, local_date, text, references_json, created_at, updated_at FROM manual_daily_entries WHERE workspace_id = ?1 AND local_date = ?2 AND deleted_at IS NULL ORDER BY created_at, id",
-        )?;
-        statement
-            .query_map(
-                params![workspace_id, local_date.to_string()],
-                manual_entry_from_row,
-            )?
-            .collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(Into::into)
+        manual_entries_on(&self.connect()?, workspace_id, local_date)
     }
 
     fn manual_daily_entry(&self, id: &str) -> Result<Option<ManualDailyEntry>> {
@@ -1499,6 +1650,7 @@ impl Store {
             "UPDATE daily_days SET current_revision_id = ?1, generation_status = 'ready', review_status = 'in_review', freshness = 'current', updated_at = ?2 WHERE workspace_id = ?3 AND local_date = ?4",
             params![id, now, workspace_id, local_date.to_string()],
         )?;
+        carry_skipped_evidence_forward(&transaction, workspace_id, local_date, &id)?;
         transaction.execute(
             r#"UPDATE daily_evidence_deferrals
                SET reopened_at = ?1
@@ -1924,6 +2076,12 @@ impl Store {
             ],
         )?;
         anyhow::ensure!(changed == 1, "current proposal revision changed");
+        carry_skipped_evidence_forward(
+            &transaction,
+            &workspace_id,
+            local_date,
+            &promoted_revision_id,
+        )?;
         transaction.execute(
             r#"UPDATE daily_evidence_deferrals SET reopened_at = ?1
                WHERE workspace_id = ?2 AND local_date = ?3
@@ -3004,6 +3162,99 @@ fn proposal_revision_from_row(row: &Row<'_>) -> rusqlite::Result<ProposalRevisio
     })
 }
 
+fn manual_entries_on(
+    conn: &rusqlite::Connection,
+    workspace_id: &str,
+    local_date: NaiveDate,
+) -> Result<Vec<ManualDailyEntry>> {
+    let mut statement = conn.prepare(
+        "SELECT id, workspace_id, local_date, text, references_json, created_at, updated_at FROM manual_daily_entries WHERE workspace_id = ?1 AND local_date = ?2 AND deleted_at IS NULL ORDER BY created_at, id",
+    )?;
+    let mut entries = statement
+        .query_map(
+            params![workspace_id, local_date.to_string()],
+            manual_entry_from_row,
+        )?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    // Notes made before `manual_date` existed belong to the local day their
+    // timestamp falls in (the frozen day, else the workspace time zone).
+    let window = conn
+        .query_row(
+            "SELECT start_utc, end_utc FROM daily_days WHERE workspace_id = ?1 AND local_date = ?2",
+            params![workspace_id, local_date.to_string()],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+        )
+        .optional()?
+        .or_else(|| {
+            let timezone: String = conn
+                .query_row(
+                    "SELECT timezone FROM workspace_profiles WHERE id = ?1",
+                    params![workspace_id],
+                    |row| row.get(0),
+                )
+                .optional()
+                .ok()??;
+            let day = resolve_day(local_date, &timezone).ok()?;
+            Some((day.start_utc.to_rfc3339(), day.end_utc.to_rfc3339()))
+        })
+        .unwrap_or_default();
+    let mut statement = conn.prepare(
+        "SELECT id, received_at, message, metadata_json FROM log_events WHERE source = ?1 AND COALESCE(json_extract(metadata_json, '$.manual_entry_deleted'), 0) = 0 AND (json_extract(metadata_json, '$.manual_date') = ?2 OR (json_extract(metadata_json, '$.manual_date') IS NULL AND ?3 != '' AND timestamp >= ?3 AND timestamp < ?4)) ORDER BY timestamp, received_at, id",
+    )?;
+    let owner_notes = statement
+        .query_map(
+            params![
+                crate::manual_entry::MANUAL_SOURCE,
+                local_date.to_string(),
+                window.0,
+                window.1
+            ],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                ))
+            },
+        )?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for (id, received_at, message, metadata_json) in owner_notes {
+        let metadata: serde_json::Map<String, Value> =
+            serde_json::from_str(&metadata_json).unwrap_or_default();
+        let mut details = Vec::new();
+        if let Some(path) = metadata.get("space_path").and_then(Value::as_array) {
+            let names = path.iter().filter_map(Value::as_str).collect::<Vec<_>>();
+            if !names.is_empty() {
+                details.push(names.join(" › "));
+            }
+        }
+        if let Some(minutes) = metadata.get("manual_minutes").and_then(Value::as_i64) {
+            details.push(match (minutes / 60, minutes % 60) {
+                (0, m) => format!("{m}m"),
+                (h, 0) => format!("{h}h"),
+                (h, m) => format!("{h}h {m}m"),
+            });
+        }
+        let text = if details.is_empty() {
+            message
+        } else {
+            format!("{message} ({})", details.join(", "))
+        };
+        let received_at = parse_time(&received_at)?;
+        entries.push(ManualDailyEntry {
+            id,
+            workspace_id: workspace_id.to_owned(),
+            local_date,
+            text,
+            references: Vec::new(),
+            created_at: received_at,
+            updated_at: received_at,
+        });
+    }
+    Ok(entries)
+}
+
 fn manual_entry_from_row(row: &Row<'_>) -> rusqlite::Result<ManualDailyEntry> {
     let local_date: String = row.get(2)?;
     let references: String = row.get(4)?;
@@ -3054,6 +3305,35 @@ fn daily_dismissal_from_row(row: &Row<'_>) -> rusqlite::Result<DailyDismissal> {
             })
             .transpose()?,
     })
+}
+
+/// A skipped update stays skipped when the draft is rebuilt: copy the day's
+/// active skips onto the new revision, except for events the new revision's
+/// snapshot now includes. Callers then retire the old revision's rows.
+fn carry_skipped_evidence_forward(
+    transaction: &Connection,
+    workspace_id: &str,
+    local_date: NaiveDate,
+    new_revision_id: &str,
+) -> rusqlite::Result<usize> {
+    transaction.execute(
+        r#"INSERT OR IGNORE INTO daily_evidence_deferrals
+           (workspace_id, local_date, revision_id, event_id, live_event_id,
+            event_digest, deferred_at, reopened_at)
+           SELECT deferral.workspace_id, deferral.local_date, ?3, deferral.event_id,
+                  deferral.live_event_id, deferral.event_digest, deferral.deferred_at, NULL
+           FROM daily_evidence_deferrals AS deferral
+           JOIN proposal_revisions AS revision ON revision.id = ?3
+           WHERE deferral.workspace_id = ?1 AND deferral.local_date = ?2
+             AND deferral.revision_id != ?3 AND deferral.reopened_at IS NULL
+             AND deferral.live_event_id IS NOT NULL
+             AND NOT EXISTS (
+                 SELECT 1 FROM evidence_snapshot_events AS evidence
+                 WHERE evidence.snapshot_id = revision.snapshot_id
+                   AND evidence.event_id = deferral.event_id
+             )"#,
+        params![workspace_id, local_date.to_string(), new_revision_id],
+    )
 }
 
 fn daily_evidence_deferral_from_row(row: &Row<'_>) -> rusqlite::Result<DailyEvidenceDeferral> {
@@ -4331,6 +4611,102 @@ mod tests {
     }
 
     #[test]
+    fn owner_notes_of_the_day_feed_a_manual_only_draft() {
+        use crate::manual_entry::{ParsedEntry, parse_line_with};
+        let store = Store::open(
+            std::env::temp_dir().join(format!("log-inbox-owner-notes-{}.sqlite3", Uuid::new_v4())),
+        )
+        .expect("store opens");
+        let profile = store
+            .create_pending_workspace_profile(
+                "daily-binding",
+                "Europe/Stockholm",
+                "Work Log",
+                "{date}.md",
+                None,
+                "markdown",
+            )
+            .expect("profile stores");
+        let profile = store.activate_workspace_profile(&profile.id).unwrap();
+        let date = NaiveDate::from_ymd_opt(2026, 3, 29).unwrap();
+        store
+            .ensure_daily_day(date, "Work Log/2026-03-29.md", None)
+            .unwrap();
+        let today = NaiveDate::from_ymd_opt(2026, 12, 4).unwrap();
+        let timed: ParsedEntry = parse_line_with(
+            "[Sweet CRM › Onboarding] customer call 45m",
+            today,
+            Some(date),
+            false,
+        )
+        .unwrap();
+        let note = parse_line_with("[Sweet CRM] pricing idea", today, Some(date), false).unwrap();
+        assert_eq!(note.minutes, None);
+        let other_day = parse_line_with("elsewhere", today, Some(today), false).unwrap();
+        let timed_event = store
+            .add_manual_entry(&profile.id, &profile.timezone, &timed)
+            .unwrap();
+        let note_event = store
+            .add_manual_entry(&profile.id, &profile.timezone, &note)
+            .unwrap();
+        store
+            .add_manual_entry(&profile.id, &profile.timezone, &other_day)
+            .unwrap();
+        assert!(note_event.metadata.get("manual_minutes").is_none());
+
+        let entries = store.manual_daily_entries(&profile.id, date).unwrap();
+        assert_eq!(
+            entries.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(),
+            [timed_event.id.as_str(), note_event.id.as_str()]
+        );
+        assert_eq!(
+            entries[0].text,
+            "customer call (Sweet CRM › Onboarding, 45m)"
+        );
+        // An older quick-add without `manual_date` falls back to its local day.
+        let mut legacy = parse_line_with("legacy call 30m", today, Some(date), false).unwrap();
+        legacy.minutes = Some(30);
+        let legacy_event = store
+            .add_manual_entry(&profile.id, &profile.timezone, &legacy)
+            .unwrap();
+        let conn = store.connect().unwrap();
+        conn.execute(
+            "UPDATE log_events SET metadata_json = json_remove(metadata_json, '$.manual_date') WHERE id = ?1",
+            params![legacy_event.id],
+        )
+        .unwrap();
+        drop(conn);
+        let ids = store
+            .manual_daily_entries(&profile.id, date)
+            .unwrap()
+            .into_iter()
+            .map(|e| e.id)
+            .collect::<Vec<_>>();
+        assert!(ids.contains(&legacy_event.id));
+        assert!(store.delete_manual_entry(&legacy_event.id).unwrap());
+        // A day with only owner notes can store a manual-only draft.
+        store
+            .create_proposal_revision(
+                &profile.id,
+                date,
+                None,
+                "manual",
+                &serde_json::json!({
+                    "schema_version": 1,
+                    "manual_entry_ids": [timed_event.id, note_event.id],
+                    "workstreams": []
+                }),
+            )
+            .expect("owner notes make a manual-only revision");
+        // Removing a note takes it out of the day again.
+        assert!(store.delete_manual_entry(&note_event.id).unwrap());
+        assert_eq!(
+            store.manual_daily_entries(&profile.id, date).unwrap().len(),
+            1
+        );
+    }
+
+    #[test]
     fn keeps_days_snapshots_and_revisions_immutable() {
         let store = Store::open(
             std::env::temp_dir().join(format!("log-inbox-daily-domain-{}.sqlite3", Uuid::new_v4())),
@@ -4985,6 +5361,165 @@ mod tests {
                 .freshness,
             "current"
         );
+    }
+
+    fn freshness_fixture(name: &str) -> (Store, String, NaiveDate) {
+        let store = Store::open(
+            std::env::temp_dir().join(format!("log-inbox-daily-{name}-{}.sqlite3", Uuid::new_v4())),
+        )
+        .expect("store opens");
+        let profile = store
+            .create_pending_workspace_profile(
+                name,
+                "UTC",
+                "Work Log",
+                "{date}.md",
+                None,
+                "markdown",
+            )
+            .and_then(|profile| store.activate_workspace_profile(&profile.id))
+            .expect("profile activates");
+        let date = NaiveDate::from_ymd_opt(2026, 12, 4).unwrap();
+        store
+            .ensure_daily_day(date, "Work Log/2026-12-04.md", None)
+            .expect("day freezes");
+        (store, profile.id, date)
+    }
+
+    fn event_at(store: &Store, source: &str, message: &str) -> crate::models::StoredLogEvent {
+        store
+            .insert_event(LogEventInput {
+                source: source.to_owned(),
+                level: Some("info".to_owned()),
+                timestamp: Some("2026-12-04T12:00:00Z".parse().unwrap()),
+                message: message.to_owned(),
+                metadata: None,
+                fingerprint: None,
+            })
+            .expect("event stores")
+    }
+
+    #[test]
+    fn owner_notes_are_never_counted_as_new_activity() {
+        let (store, workspace, date) = freshness_fixture("owner-note-freshness");
+        store
+            .create_proposal_revision(
+                &workspace,
+                date,
+                None,
+                "advanced_markdown",
+                &serde_json::json!("Reviewed Daily"),
+            )
+            .expect("revision stores");
+        event_at(
+            &store,
+            MANUAL_SOURCE,
+            "Creating the space for knowledge base.",
+        );
+        let facts = &store
+            .daily_overview_facts(&workspace, "UTC", &[date])
+            .unwrap()[0];
+        assert_eq!(facts.new_evidence_count, 0, "a note is not new activity");
+        assert_eq!(facts.event_count, 0, "a note is not an agent report");
+
+        event_at(&store, "codex/test", "agent update");
+        assert_eq!(
+            store
+                .daily_overview_facts(&workspace, "UTC", &[date])
+                .unwrap()[0]
+                .new_evidence_count,
+            1
+        );
+    }
+
+    #[test]
+    fn batch_skip_is_all_or_nothing_and_survives_a_rebuild() {
+        let (store, workspace, date) = freshness_fixture("batch-skip");
+        let first = store
+            .create_proposal_revision(
+                &workspace,
+                date,
+                None,
+                "advanced_markdown",
+                &serde_json::json!("Reviewed Daily"),
+            )
+            .expect("revision stores");
+        let a = event_at(&store, "codex/test", "update a");
+        let b = event_at(&store, "codex/test", "update b");
+        let note = event_at(&store, MANUAL_SOURCE, "my note");
+        let new_count = |store: &Store| {
+            store
+                .daily_overview_facts(&workspace, "UTC", &[date])
+                .unwrap()[0]
+                .new_evidence_count
+        };
+        assert_eq!(new_count(&store), 2);
+
+        // A note in the batch rejects the whole batch.
+        assert!(
+            store
+                .defer_daily_evidence_batch(
+                    &workspace,
+                    date,
+                    &first.id,
+                    &[a.id.clone(), note.id.clone()],
+                )
+                .is_err()
+        );
+        assert_eq!(new_count(&store), 2, "nothing was skipped");
+        // A stale revision is refused.
+        assert!(
+            store
+                .defer_daily_evidence_batch(&workspace, date, "stale", std::slice::from_ref(&a.id))
+                .is_err()
+        );
+
+        assert_eq!(
+            store
+                .defer_daily_evidence_batch(
+                    &workspace,
+                    date,
+                    &first.id,
+                    &[a.id.clone(), b.id.clone()],
+                )
+                .unwrap(),
+            2
+        );
+        assert_eq!(new_count(&store), 0);
+
+        // Undo brings both back, then skip b only.
+        store
+            .reopen_deferred_daily_evidence_batch(
+                &workspace,
+                date,
+                &first.id,
+                &[a.id.clone(), b.id.clone()],
+            )
+            .unwrap();
+        assert_eq!(new_count(&store), 2);
+        store
+            .defer_daily_evidence_batch(&workspace, date, &first.id, std::slice::from_ref(&b.id))
+            .unwrap();
+
+        // A rebuilt draft that includes a keeps b skipped.
+        let snapshot = store
+            .create_evidence_snapshot(&workspace, date, std::slice::from_ref(&a.id))
+            .expect("snapshot stores");
+        let second = store
+            .create_proposal_revision(
+                &workspace,
+                date,
+                Some(&snapshot.id),
+                "advanced_markdown",
+                &serde_json::json!("Updated Daily"),
+            )
+            .expect("replacement revision stores");
+        let carried = store
+            .active_daily_evidence_deferrals(&workspace, date, &second.id)
+            .unwrap();
+        assert_eq!(carried.len(), 1);
+        assert_eq!(carried[0].event_id, b.id);
+        assert_eq!(new_count(&store), 0, "skipped update does not reappear");
     }
 
     #[test]

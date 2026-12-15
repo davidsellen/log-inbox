@@ -1176,6 +1176,304 @@ impl Store {
             transaction.execute("INSERT INTO schema_migrations(version,name,applied_at) VALUES(29,'reviewed Knowledge write journal',?1)", params![Utc::now().to_rfc3339()])?;
             transaction.commit()?;
         }
+        if current < 30 {
+            let transaction = conn.transaction()?;
+            transaction.execute_batch(
+                "CREATE TABLE IF NOT EXISTS time_report_overrides (
+                    workspace_id TEXT NOT NULL REFERENCES workspace_profiles(id) ON DELETE CASCADE,
+                    local_date TEXT NOT NULL,
+                    row_key TEXT NOT NULL,
+                    minutes INTEGER CHECK(minutes IS NULL OR minutes BETWEEN 0 AND 1440),
+                    description TEXT,
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY(workspace_id, local_date, row_key)
+                );",
+            )?;
+            transaction.execute("INSERT INTO schema_migrations(version,name,applied_at) VALUES(30,'time report owner overrides',?1)", params![Utc::now().to_rfc3339()])?;
+            transaction.commit()?;
+        }
+        if current < 31 {
+            let transaction = conn.transaction()?;
+            transaction.execute_batch(
+                "CREATE TABLE IF NOT EXISTS space_nodes (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    workspace_id TEXT NOT NULL REFERENCES workspace_profiles(id) ON DELETE CASCADE,
+                    parent_id INTEGER REFERENCES space_nodes(id),
+                    kind TEXT NOT NULL CHECK(kind IN ('product','feature')),
+                    name TEXT NOT NULL,
+                    name_norm TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    archived_at TEXT
+                );
+                CREATE UNIQUE INDEX IF NOT EXISTS idx_space_nodes_unique_name
+                    ON space_nodes(workspace_id, COALESCE(parent_id, 0), name_norm)
+                    WHERE archived_at IS NULL;
+                CREATE TABLE IF NOT EXISTS space_hint_dismissals (
+                    workspace_id TEXT NOT NULL REFERENCES workspace_profiles(id) ON DELETE CASCADE,
+                    a_id INTEGER NOT NULL REFERENCES space_nodes(id),
+                    b_id INTEGER NOT NULL REFERENCES space_nodes(id),
+                    created_at TEXT NOT NULL,
+                    PRIMARY KEY(workspace_id, a_id, b_id)
+                );
+                CREATE TABLE IF NOT EXISTS space_aliases (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    workspace_id TEXT NOT NULL REFERENCES workspace_profiles(id) ON DELETE CASCADE,
+                    node_id INTEGER NOT NULL REFERENCES space_nodes(id),
+                    raw_field TEXT NOT NULL,
+                    raw_value_norm TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    removed_at TEXT
+                );
+                CREATE INDEX IF NOT EXISTS idx_space_aliases_lookup
+                    ON space_aliases(workspace_id, raw_field, raw_value_norm);
+                CREATE TABLE IF NOT EXISTS space_path_rules (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    workspace_id TEXT NOT NULL REFERENCES workspace_profiles(id) ON DELETE CASCADE,
+                    node_id INTEGER NOT NULL REFERENCES space_nodes(id),
+                    repo TEXT NOT NULL,
+                    path_prefix TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    removed_at TEXT
+                );
+                CREATE TABLE IF NOT EXISTS space_tidy_log (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    workspace_id TEXT NOT NULL REFERENCES workspace_profiles(id) ON DELETE CASCADE,
+                    action TEXT NOT NULL CHECK(action IN ('rename','merge','move','learn_path')),
+                    node_id INTEGER,
+                    payload_json TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    undone_at TEXT
+                );",
+            )?;
+            transaction.execute("INSERT INTO schema_migrations(version,name,applied_at) VALUES(31,'space nodes, aliases, path rules and tidy log',?1)", params![Utc::now().to_rfc3339()])?;
+            transaction.commit()?;
+        }
+        if current < 32 {
+            let transaction = conn.transaction()?;
+            transaction.execute_batch(
+                "CREATE TABLE IF NOT EXISTS space_backfill_state (
+                    workspace_id TEXT PRIMARY KEY REFERENCES workspace_profiles(id) ON DELETE CASCADE,
+                    done_at TEXT NOT NULL,
+                    version INTEGER NOT NULL
+                );",
+            )?;
+            transaction.execute("INSERT INTO schema_migrations(version,name,applied_at) VALUES(32,'space backfill state',?1)", params![Utc::now().to_rfc3339()])?;
+            transaction.commit()?;
+        }
+        if current < 33 {
+            // SQLite cannot alter a CHECK: rebuild the tables. Foreign keys must be
+            // off while the parent table is swapped (the pragma is a no-op inside
+            // a transaction), then verified before commit.
+            conn.pragma_update(None, "foreign_keys", "OFF")?;
+            let result = (|| -> Result<()> {
+                let transaction = conn.transaction()?;
+                transaction.execute_batch(
+                    "CREATE TABLE space_nodes_new (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        workspace_id TEXT NOT NULL REFERENCES workspace_profiles(id) ON DELETE CASCADE,
+                        parent_id INTEGER REFERENCES space_nodes(id),
+                        kind TEXT NOT NULL CHECK(kind IN ('product','feature','group')),
+                        name TEXT NOT NULL,
+                        name_norm TEXT NOT NULL,
+                        created_at TEXT NOT NULL,
+                        archived_at TEXT,
+                        body_md TEXT,
+                        source_note_path TEXT,
+                        source_digest TEXT,
+                        tags_json TEXT
+                    );
+                    INSERT INTO space_nodes_new(id,workspace_id,parent_id,kind,name,name_norm,created_at,archived_at)
+                        SELECT id,workspace_id,parent_id,kind,name,name_norm,created_at,archived_at FROM space_nodes;
+                    DROP TABLE space_nodes;
+                    ALTER TABLE space_nodes_new RENAME TO space_nodes;
+                    CREATE UNIQUE INDEX idx_space_nodes_unique_name
+                        ON space_nodes(workspace_id, COALESCE(parent_id, 0), name_norm)
+                        WHERE archived_at IS NULL;
+                    CREATE INDEX idx_space_nodes_source_note
+                        ON space_nodes(workspace_id, source_note_path)
+                        WHERE source_note_path IS NOT NULL;
+                    CREATE TABLE space_tidy_log_new (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        workspace_id TEXT NOT NULL REFERENCES workspace_profiles(id) ON DELETE CASCADE,
+                        action TEXT NOT NULL CHECK(action IN ('rename','merge','move','learn_path','import')),
+                        node_id INTEGER,
+                        payload_json TEXT NOT NULL,
+                        created_at TEXT NOT NULL,
+                        undone_at TEXT
+                    );
+                    INSERT INTO space_tidy_log_new(id,workspace_id,action,node_id,payload_json,created_at,undone_at)
+                        SELECT id,workspace_id,action,node_id,payload_json,created_at,undone_at FROM space_tidy_log;
+                    DROP TABLE space_tidy_log;
+                    ALTER TABLE space_tidy_log_new RENAME TO space_tidy_log;
+                    CREATE TABLE IF NOT EXISTS kb_import_runs (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        workspace_id TEXT NOT NULL REFERENCES workspace_profiles(id) ON DELETE CASCADE,
+                        started_at TEXT NOT NULL,
+                        finished_at TEXT,
+                        summary_json TEXT
+                    );",
+                )?;
+                ensure_foreign_key_integrity(&transaction)?;
+                transaction.execute("INSERT INTO schema_migrations(version,name,applied_at) VALUES(33,'space vault import: groups, notes and import runs',?1)", params![Utc::now().to_rfc3339()])?;
+                transaction.commit()?;
+                Ok(())
+            })();
+            conn.pragma_update(None, "foreign_keys", "ON")?;
+            result?;
+        }
+        if current < 34 {
+            // Same rebuild pattern as 33: foreign keys off, verify, then on.
+            conn.pragma_update(None, "foreign_keys", "OFF")?;
+            let result = (|| -> Result<()> {
+                let transaction = conn.transaction()?;
+                transaction.execute_batch(
+                "ALTER TABLE space_nodes ADD COLUMN origin TEXT NOT NULL DEFAULT 'agent'
+                    CHECK(origin IN ('agent','written','imported'));
+                ALTER TABLE space_nodes ADD COLUMN body_updated_at TEXT;
+                UPDATE space_nodes SET origin='imported'
+                    WHERE source_note_path IS NOT NULL OR kind='group';
+                UPDATE space_nodes SET origin='written'
+                    WHERE origin='agent' AND id IN (
+                        SELECT node_id FROM space_tidy_log
+                        WHERE action IN ('rename','move') AND undone_at IS NULL AND node_id IS NOT NULL);
+                CREATE TABLE IF NOT EXISTS space_node_revisions (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    node_id INTEGER NOT NULL REFERENCES space_nodes(id),
+                    body_md TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    reason TEXT NOT NULL DEFAULT 'edit'
+                );
+                CREATE INDEX IF NOT EXISTS idx_space_node_revisions_node
+                    ON space_node_revisions(node_id, id);
+                CREATE TABLE space_tidy_log_new (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    workspace_id TEXT NOT NULL REFERENCES workspace_profiles(id) ON DELETE CASCADE,
+                    action TEXT NOT NULL CHECK(action IN ('rename','merge','move','learn_path','import','create','convert')),
+                    node_id INTEGER,
+                    payload_json TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    undone_at TEXT
+                );
+                INSERT INTO space_tidy_log_new(id,workspace_id,action,node_id,payload_json,created_at,undone_at)
+                    SELECT id,workspace_id,action,node_id,payload_json,created_at,undone_at FROM space_tidy_log;
+                DROP TABLE space_tidy_log;
+                ALTER TABLE space_tidy_log_new RENAME TO space_tidy_log;",
+                )?;
+                ensure_foreign_key_integrity(&transaction)?;
+                transaction.execute("INSERT INTO schema_migrations(version,name,applied_at) VALUES(34,'space origin, revisions and page actions',?1)", params![Utc::now().to_rfc3339()])?;
+                transaction.commit()?;
+                Ok(())
+            })();
+            conn.pragma_update(None, "foreign_keys", "ON")?;
+            result?;
+        }
+        if current < 35 {
+            use sha2::Digest;
+            let transaction = conn.transaction()?;
+            transaction
+                .execute_batch("ALTER TABLE space_nodes ADD COLUMN imported_body_digest TEXT;")?;
+            // Pages imported before this column existed: what they hold now
+            // is the best record of what the import wrote.
+            let rows = {
+                let mut stmt = transaction.prepare(
+                    "SELECT id,body_md FROM space_nodes WHERE source_digest IS NOT NULL AND body_md IS NOT NULL",
+                )?;
+                stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?
+            };
+            for (id, body) in rows {
+                transaction.execute(
+                    "UPDATE space_nodes SET imported_body_digest=?1 WHERE id=?2",
+                    params![format!("{:x}", sha2::Sha256::digest(body.as_bytes())), id],
+                )?;
+            }
+            transaction.execute("INSERT INTO schema_migrations(version,name,applied_at) VALUES(35,'space imported body digest',?1)", params![Utc::now().to_rfc3339()])?;
+            transaction.commit()?;
+        }
+        if current < 36 {
+            // Same rebuild pattern as 33/34: foreign keys off, verify, then on.
+            conn.pragma_update(None, "foreign_keys", "OFF")?;
+            let result = (|| -> Result<()> {
+                let transaction = conn.transaction()?;
+                transaction.execute_batch(
+                    "CREATE TABLE IF NOT EXISTS space_ignored (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        workspace_id TEXT NOT NULL REFERENCES workspace_profiles(id) ON DELETE CASCADE,
+                        parent_id INTEGER REFERENCES space_nodes(id),
+                        raw_value_norm TEXT NOT NULL,
+                        created_at TEXT NOT NULL
+                    );
+                    CREATE UNIQUE INDEX IF NOT EXISTS idx_space_ignored_unique
+                        ON space_ignored(workspace_id, COALESCE(parent_id, 0), raw_value_norm);
+                    CREATE TABLE space_tidy_log_new (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        workspace_id TEXT NOT NULL REFERENCES workspace_profiles(id) ON DELETE CASCADE,
+                        action TEXT NOT NULL CHECK(action IN ('rename','merge','move','learn_path','import','create','convert','remove')),
+                        node_id INTEGER,
+                        payload_json TEXT NOT NULL,
+                        created_at TEXT NOT NULL,
+                        undone_at TEXT
+                    );
+                    INSERT INTO space_tidy_log_new(id,workspace_id,action,node_id,payload_json,created_at,undone_at)
+                        SELECT id,workspace_id,action,node_id,payload_json,created_at,undone_at FROM space_tidy_log;
+                    DROP TABLE space_tidy_log;
+                    ALTER TABLE space_tidy_log_new RENAME TO space_tidy_log;",
+                )?;
+                ensure_foreign_key_integrity(&transaction)?;
+                transaction.execute("INSERT INTO schema_migrations(version,name,applied_at) VALUES(36,'space remove: ignored names',?1)", params![Utc::now().to_rfc3339()])?;
+                transaction.commit()?;
+                Ok(())
+            })();
+            conn.pragma_update(None, "foreign_keys", "ON")?;
+            result?;
+        }
+        if current < 37 {
+            let transaction = conn.transaction()?;
+            transaction.execute_batch(
+                "CREATE TABLE IF NOT EXISTS space_snapshots (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    workspace_id TEXT NOT NULL REFERENCES workspace_profiles(id) ON DELETE CASCADE,
+                    created_at TEXT NOT NULL,
+                    expires_at TEXT NOT NULL,
+                    data_json TEXT NOT NULL,
+                    pages_rebuilt INTEGER NOT NULL DEFAULT 0,
+                    written_pages INTEGER NOT NULL DEFAULT 0,
+                    events INTEGER NOT NULL DEFAULT 0
+                );
+                CREATE INDEX IF NOT EXISTS idx_space_snapshots_workspace
+                    ON space_snapshots(workspace_id, expires_at);",
+            )?;
+            transaction.execute("INSERT INTO schema_migrations(version,name,applied_at) VALUES(37,'space start over snapshots',?1)", params![Utc::now().to_rfc3339()])?;
+            transaction.commit()?;
+        }
+        if current < 38 {
+            // Same rebuild pattern as 36: foreign keys off, verify, then on.
+            conn.pragma_update(None, "foreign_keys", "OFF")?;
+            let result = (|| -> Result<()> {
+                let transaction = conn.transaction()?;
+                transaction.execute_batch(
+                    "CREATE TABLE space_tidy_log_new (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        workspace_id TEXT NOT NULL REFERENCES workspace_profiles(id) ON DELETE CASCADE,
+                        action TEXT NOT NULL CHECK(action IN ('rename','merge','move','learn_path','import','create','convert','remove','delete')),
+                        node_id INTEGER,
+                        payload_json TEXT NOT NULL,
+                        created_at TEXT NOT NULL,
+                        undone_at TEXT
+                    );
+                    INSERT INTO space_tidy_log_new(id,workspace_id,action,node_id,payload_json,created_at,undone_at)
+                        SELECT id,workspace_id,action,node_id,payload_json,created_at,undone_at FROM space_tidy_log;
+                    DROP TABLE space_tidy_log;
+                    ALTER TABLE space_tidy_log_new RENAME TO space_tidy_log;",
+                )?;
+                ensure_foreign_key_integrity(&transaction)?;
+                transaction.execute("INSERT INTO schema_migrations(version,name,applied_at) VALUES(38,'space tidy log: delete for good',?1)", params![Utc::now().to_rfc3339()])?;
+                transaction.commit()?;
+                Ok(())
+            })();
+            conn.pragma_update(None, "foreign_keys", "ON")?;
+            result?;
+        }
         ensure_foreign_key_integrity(&conn)?;
         Ok(())
     }
@@ -1657,9 +1955,12 @@ impl Store {
             .map_err(Into::into)
     }
 
-    pub fn insert_event(&self, input: LogEventInput) -> Result<StoredLogEvent> {
+    /// Insert one event inside a transaction the caller owns. Returns its id.
+    pub(crate) fn insert_event_in(
+        transaction: &rusqlite::Connection,
+        input: LogEventInput,
+    ) -> Result<String> {
         validate_event(&input)?;
-
         let now = Utc::now();
         let id = format!("evt_{}", Uuid::new_v4().simple());
         let timestamp = input.timestamp.unwrap_or(now);
@@ -1668,8 +1969,6 @@ impl Store {
         let metadata = redact_metadata(input.metadata.unwrap_or_default());
         let metadata_json = serde_json::to_string(&metadata)?;
 
-        let mut conn = self.connect()?;
-        let transaction = conn.transaction()?;
         transaction.execute(
             r#"
             INSERT INTO log_events
@@ -1705,9 +2004,38 @@ impl Store {
                  )"#,
             params![now.to_rfc3339(), timestamp.to_rfc3339(), id],
         )?;
-        transaction.commit()?;
+        Ok(id)
+    }
 
-        self.get_event(&id)?.context("inserted event missing")
+    pub fn insert_event(&self, input: LogEventInput) -> Result<StoredLogEvent> {
+        let mut conn = self.connect()?;
+        let transaction = conn.transaction()?;
+        let id = Self::insert_event_in(&transaction, input)?;
+        transaction.commit()?;
+        drop(conn);
+
+        let stored = self.get_event(&id)?.context("inserted event missing")?;
+        // Best effort: Space must never make an ingest fail.
+        if let Err(error) = self.grow_space(&stored) {
+            tracing::warn!(%error, event_id = %stored.id, "space could not record this event");
+        }
+        Ok(stored)
+    }
+
+    pub(crate) fn grow_space(&self, event: &StoredLogEvent) -> Result<()> {
+        let (product, feature) =
+            crate::space::identity(&serde_json::Value::Object(event.metadata.clone()));
+        if product.is_none() && feature.is_none() {
+            return Ok(());
+        }
+        if let Some(profile) = self.active_workspace_profile()? {
+            crate::space::ensure_nodes(
+                self,
+                &profile.id,
+                &serde_json::Value::Object(event.metadata.clone()),
+            )?;
+        }
+        Ok(())
     }
 
     pub fn prune_old_events(&self, retention_days: u64) -> Result<usize> {
@@ -2381,7 +2709,7 @@ impl Store {
         .map_err(Into::into)
     }
 
-    fn get_event(&self, event_id: &str) -> Result<Option<StoredLogEvent>> {
+    pub(crate) fn get_event(&self, event_id: &str) -> Result<Option<StoredLogEvent>> {
         let conn = self.connect()?;
         conn.query_row(
             r#"
@@ -2715,10 +3043,28 @@ mod tests {
     #[test]
     fn applies_versioned_schema_migrations_idempotently() {
         let store = temp_store();
-        assert_eq!(store.schema_version().expect("version reads"), 29);
+        assert_eq!(store.schema_version().expect("version reads"), 38);
+        let snapshot_columns: Vec<String> = store
+            .connect()
+            .unwrap()
+            .prepare("SELECT name FROM pragma_table_info('space_snapshots')")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        for column in [
+            "id",
+            "workspace_id",
+            "created_at",
+            "expires_at",
+            "data_json",
+        ] {
+            assert!(snapshot_columns.iter().any(|c| c == column), "{column}");
+        }
 
         store.initialize().expect("reinitialization succeeds");
-        assert_eq!(store.schema_version().expect("version remains"), 29);
+        assert_eq!(store.schema_version().expect("version remains"), 38);
     }
 
     #[test]
@@ -2786,7 +3132,7 @@ mod tests {
         let verification = store
             .create_verified_backup(&backup_path)
             .expect("backup succeeds");
-        assert_eq!(verification.schema_version, 29);
+        assert_eq!(verification.schema_version, 38);
         assert_eq!(verification.event_count, 1);
         assert_eq!(verification.integrity_check, "ok");
         assert!(store.create_verified_backup(&backup_path).is_err());

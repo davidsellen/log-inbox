@@ -349,10 +349,10 @@ export function createDashboard({ api, openDay, openSettings }) {
   }
   $("dashboard-refresh").addEventListener("click", load);
   $("dashboard-preparation-settings").addEventListener("click", () =>
-    openSettings("preparation"),
+    openSettings("draft"),
   );
   $("dashboard-model-settings").addEventListener("click", () =>
-    openSettings("generation"),
+    openSettings("draft"),
   );
   return { load, render };
 }

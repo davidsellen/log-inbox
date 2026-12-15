@@ -1,0 +1,99 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Log Inbox · Space</title>
+    <link rel="stylesheet" href="/assets/space.css" />
+    <link rel="stylesheet" href="/assets/shell.css" />
+  </head>
+  <body data-page="space" data-rail="Space pages">
+    <div data-shell-content class="sp-content">
+      <p id="sp-error" class="sp-error" role="alert" hidden></p>
+      <div id="frame">
+        <div id="sp-status" class="sp-status" role="status">Loading…</div>
+        <div class="layout" id="layout" hidden>
+          <main class="content" id="content"></main>
+        </div>
+      <div id="menu" role="menu" hidden></div>
+      <div id="dlg" hidden>
+        <div class="box" role="dialog" aria-modal="true" aria-labelledby="dt">
+          <h2 id="dt"></h2>
+          <p id="dh"></p>
+          <input
+            id="dq"
+            placeholder="Search"
+            aria-label="Search destinations"
+          />
+          <ul id="dl"></ul>
+          <div id="dopts" hidden></div>
+        </div>
+      </div>
+      <div id="sodlg" hidden>
+        <div class="box" role="dialog" aria-modal="true" aria-labelledby="sot">
+          <h2 id="sot">Start over with Space?</h2>
+          <p class="lead">
+            Pages created from agent activity are rebuilt from your history.
+          </p>
+          <label class="chk"
+            ><input type="checkbox" id="sokw" checked /><span
+              ><b>Keep pages I wrote</b
+              ><small>Your own notes stay exactly as they are.</small></span
+            ></label
+          >
+          <label class="chk"
+            ><input type="checkbox" id="sokm" checked /><span
+              ><b>Keep merges and names I chose</b
+              ><small>Pages you merged or renamed keep that.</small></span
+            ></label
+          >
+          <p class="cnt" id="socnt" aria-live="polite"></p>
+          <label class="chk ack" id="soackw" hidden
+            ><input type="checkbox" id="soack" /><span
+              >Your written pages move to Recently removed; nothing is
+              deleted.</span
+            ></label
+          >
+          <p class="sorr" id="soerr" role="alert" hidden></p>
+          <div class="foot">
+            <button type="button" id="soc">Cancel</button
+            ><button type="button" class="primary" id="sogo">
+              Rebuild Space
+            </button>
+          </div>
+          <p class="fine">You can undo this for 24 hours.</p>
+        </div>
+      </div>
+      <div id="toast" role="status" hidden></div>
+    </div>
+    </div>
+    <div data-shell-rail>
+      <div class="ra">
+        <button
+          class="it act"
+          data-act="newhere"
+          type="button"
+          title="Create a page inside the selected page"
+        >
+          <i class="ic">+</i>New page
+        </button>
+        <a href="#" id="tidyLink" class="it" hidden></a>
+      </div>
+      <div class="sw">
+        <input
+          id="q"
+          class="rsq"
+          type="search"
+          placeholder="Filter pages"
+          aria-label="Filter pages"
+          autocomplete="off"
+        /><kbd>/</kbd>
+      </div>
+      <div class="rl">Your pages</div>
+      <ul id="tree" role="tree" aria-label="Space"></ul>
+      <div id="treefoot" class="rf"></div>
+    </div>
+    <script type="module" src="/assets/shell.js"></script>
+    <script type="module" src="/assets/space.js"></script>
+  </body>
+</html>

@@ -4,11 +4,12 @@ use axum::{
     extract::{Path as AxumPath, Query, State},
     http::{HeaderMap, Request, StatusCode, header},
     middleware::{self, Next},
-    response::{Html, IntoResponse, Response},
+    response::{Html, IntoResponse, Redirect, Response},
     routing::{delete, get, post, put},
 };
 use chrono::{DateTime, Duration, NaiveDate, NaiveTime, Utc};
 use log_inbox_core::{
+    DAILY_EVIDENCE_LIMIT,
     auth::{
         DASHBOARD_SCOPES, generate_session_credentials, hash_owner_secret, verify_owner_secret,
     },
@@ -34,10 +35,12 @@ use std::{
 };
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
+mod agent_setup;
 mod daily_writer;
 #[cfg(test)]
 mod evaluation;
 mod generation;
+mod glossary;
 mod history;
 pub mod knowledge;
 mod knowledge_capture;
@@ -434,6 +437,48 @@ fn build_router(state: AppState) -> Router {
         .merge(knowledge_capture::routes())
         .merge(knowledge_promotion::routes())
         .route("/", get(dashboard_page))
+        .route("/time-report", get(time_report_page))
+        .route("/settings", get(dashboard_page))
+        .route("/glossary", get(glossary_page))
+        .route("/space", get(space_page))
+        .route("/api/v2/space", get(refocus_space))
+        .route(
+            "/api/v2/space/tidy",
+            get(refocus_space_tidy_list).post(refocus_space_tidy),
+        )
+        .route("/api/v2/space/removed", get(refocus_space_removed))
+        .route(
+            "/api/v2/space/start-over/preview",
+            get(refocus_space_start_over_preview),
+        )
+        .route("/api/v2/space/start-over", post(refocus_space_start_over))
+        .route(
+            "/api/v2/space/snapshots/{id}/restore",
+            post(refocus_space_snapshot_restore),
+        )
+        .route(
+            "/api/v2/space/tidy/{id}/undo",
+            post(refocus_space_tidy_undo),
+        )
+        .route(
+            "/api/v2/space/hints/dismiss",
+            post(refocus_space_dismiss_hint),
+        )
+        .route("/api/v2/space/import", post(refocus_space_import))
+        .route("/api/v2/space/suggestions", get(refocus_space_suggestions))
+        .route("/api/v2/space/nodes", post(refocus_space_create))
+        .route("/api/v2/space/{id}", get(refocus_space_node))
+        .route("/api/v2/space/{id}/body", put(refocus_space_save_body))
+        .route("/api/v2/space/{id}/history", get(refocus_space_history))
+        .route(
+            "/api/v2/space/{id}/delete-preview",
+            get(refocus_space_delete_preview),
+        )
+        .route("/api/v2/space/{id}/delete", post(refocus_space_delete))
+        .route(
+            "/api/v2/space/{id}/history/{revision}/restore",
+            post(refocus_space_restore),
+        )
         .route("/assets/{name}", get(dashboard_asset))
         .route("/favicon.ico", get(favicon))
         .route("/health", get(health))
@@ -455,6 +500,27 @@ fn build_router(state: AppState) -> Router {
         .route(
             "/api/v2/settings/agent-guidance",
             get(refocus_agent_guidance).put(refocus_save_agent_guidance),
+        )
+        .route(
+            "/api/v2/settings/agent-connections",
+            get(refocus_agent_connections),
+        )
+        .route("/api/v2/time-report", get(refocus_time_report))
+        .route(
+            "/api/v2/manual-entries",
+            axum::routing::post(refocus_add_quick_add),
+        )
+        .route(
+            "/api/v2/manual-entries/{event_id}",
+            axum::routing::delete(refocus_delete_quick_add).put(refocus_update_quick_add),
+        )
+        .route(
+            "/api/v2/time-report/rewrite",
+            axum::routing::post(refocus_rewrite_time_report),
+        )
+        .route(
+            "/api/v2/time-report/override",
+            axum::routing::put(refocus_save_time_report_override),
         )
         .route(
             "/api/v2/knowledge/collections",
@@ -492,6 +558,8 @@ fn build_router(state: AppState) -> Router {
             get(refocus_cutover_report).post(refocus_commit_cutover),
         )
         .route("/api/v2/daily/overview", get(refocus_daily_overview))
+        .route("/api/v2/daily-months/{month}", get(refocus_daily_month))
+        .route("/api/v2/activity/latest", get(refocus_activity_latest))
         .route("/api/v2/history/search", get(history::search))
         .route("/api/v2/daily/{date}/activity/{id}", get(history::activity))
         .route(
@@ -552,6 +620,11 @@ fn build_router(state: AppState) -> Router {
         .route(
             "/api/v2/daily/{date}/evidence/{event_id}/metadata",
             put(refocus_save_evidence_metadata).delete(refocus_remove_evidence_metadata),
+        )
+        .route(
+            "/api/v2/daily/{date}/late-evidence",
+            post(refocus_defer_daily_evidence_batch)
+                .delete(refocus_reopen_deferred_daily_evidence_batch),
         )
         .route(
             "/api/v2/daily/{date}/late-evidence/{event_id}",
@@ -811,6 +884,1087 @@ async fn refocus_agent_guidance(
     ))
 }
 
+/// Ready-to-copy setup per agent type and when each type last reported.
+async fn refocus_agent_connections(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    authorize_refocus(&state, &headers, "logs:read", false)?;
+    let profile = active_refocus_workspace(&state)?;
+    let fields = state
+        .store
+        .agent_metadata_fields(&profile.id)
+        .map_err(|error| ApiError::internal(error.to_string()))?;
+    let last_seen = state
+        .store
+        .source_last_seen()
+        .map_err(|error| ApiError::internal(error.to_string()))?;
+    let public_ingest_url = std::env::var("LOG_INBOX_PUBLIC_INGEST_URL").ok();
+    Ok(Json(agent_setup::agent_connections(
+        &fields,
+        &last_seen,
+        public_ingest_url.as_deref(),
+        &known_space_names(&state, &profile.id),
+    )))
+}
+
+#[derive(Debug, Deserialize)]
+struct TimeReportQuery {
+    from: NaiveDate,
+    to: NaiveDate,
+    #[serde(default)]
+    weekdays_only: bool,
+    /// Comma-separated projects or repositories to leave out of this request only.
+    #[serde(default)]
+    exclude_projects: String,
+    /// Comma-separated sources or agent prefixes (such as `claude-code`).
+    #[serde(default)]
+    exclude_sources: String,
+    #[serde(default)]
+    format: Option<String>,
+}
+
+fn comma_list(value: &str) -> Vec<String> {
+    value
+        .split(',')
+        .map(str::trim)
+        .filter(|item| !item.is_empty())
+        .take(50)
+        .map(str::to_owned)
+        .collect()
+}
+
+async fn refocus_time_report(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(input): Query<TimeReportQuery>,
+) -> Result<Response, ApiError> {
+    authorize_refocus(&state, &headers, "logs:read", false)?;
+    let profile = active_refocus_workspace(&state)?;
+    let filters = log_inbox_core::time_report::PeriodFilters {
+        weekdays_only: input.weekdays_only,
+        exclude_projects: comma_list(&input.exclude_projects),
+        exclude_sources: comma_list(&input.exclude_sources),
+    };
+    let store = state.store.clone();
+    let report = tokio::task::spawn_blocking(move || {
+        store.time_report(
+            &profile.id,
+            &profile.timezone,
+            input.from,
+            input.to,
+            filters,
+        )
+    })
+    .await
+    .map_err(|error| ApiError::internal(error.to_string()))?
+    .map_err(|error| ApiError::bad_request(error.to_string()))?;
+    if input.format.as_deref() == Some("csv") {
+        let filename = format!("time-report-{}-{}.csv", report.from, report.to);
+        return Ok((
+            [
+                (header::CONTENT_TYPE, "text/csv; charset=utf-8".to_owned()),
+                (
+                    header::CONTENT_DISPOSITION,
+                    format!("attachment; filename=\"{filename}\""),
+                ),
+            ],
+            log_inbox_core::time_report::to_csv(&report),
+        )
+            .into_response());
+    }
+    Ok(Json(report).into_response())
+}
+
+#[derive(Debug, Deserialize)]
+struct TimeReportRewriteRequest {
+    date: NaiveDate,
+    /// Row keys to rewrite; all work rows of the day when empty.
+    #[serde(default)]
+    keys: Vec<String>,
+    /// Also replace descriptions the owner already edited.
+    #[serde(default)]
+    force: bool,
+}
+
+/// Rewrite a day's row descriptions with the default Daily model and save them
+/// as owner-editable overrides. Hours and evidence are unchanged.
+async fn refocus_rewrite_time_report(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(input): Json<TimeReportRewriteRequest>,
+) -> Result<Json<Value>, ApiError> {
+    authorize_refocus(&state, &headers, "draft:generate", true)?;
+    let profile = active_refocus_workspace(&state)?;
+    let report = state
+        .store
+        .time_report(
+            &profile.id,
+            &profile.timezone,
+            input.date,
+            input.date,
+            log_inbox_core::time_report::PeriodFilters::default(),
+        )
+        .map_err(|error| ApiError::bad_request(error.to_string()))?;
+    let candidates = report
+        .days
+        .into_iter()
+        .flat_map(|day| day.rows)
+        .filter(|row| {
+            !row.flags.contains(&"lifecycle_only")
+                && !row.manual
+                && !row.event_ids.is_empty()
+                && (input.keys.is_empty() || input.keys.contains(&row.key))
+        })
+        .collect::<Vec<_>>();
+    let (rows, kept): (Vec<_>, Vec<_>) = candidates
+        .into_iter()
+        .partition(|row| input.force || row.override_description.is_none());
+    let mut skipped = kept.into_iter().map(|row| row.key).collect::<Vec<_>>();
+    let mut rows = rows;
+    if rows.len() > 12 {
+        skipped.extend(rows.split_off(12).into_iter().map(|row| row.key));
+    }
+    if rows.is_empty() {
+        return Err(ApiError::bad_request(
+            "Nothing to rewrite: these rows already have your own description",
+        ));
+    }
+    let resolved = providers::resolve(&state, &profile.id, None, None)
+        .await?
+        .ok_or_else(|| {
+            ApiError::unprocessable("Choose a default model under Settings → Generation first")
+        })?;
+    let mut inputs = Vec::with_capacity(rows.len());
+    for row in &rows {
+        let events = state
+            .store
+            .get_events_by_ids(&row.event_ids)
+            .map_err(|error| ApiError::internal(error.to_string()))?;
+        let reports = events
+            .iter()
+            .rev()
+            .filter(|event| !log_inbox_core::time_report::is_lifecycle_signal(event))
+            .map(|event| {
+                log_inbox_core::redaction::redact_text(
+                    event
+                        .metadata
+                        .get("outcome")
+                        .and_then(Value::as_str)
+                        .unwrap_or(&event.message),
+                )
+            })
+            .collect();
+        inputs.push(llm::TimeSheetRowInput {
+            project: row.project.clone(),
+            work_item: row.work_item.clone(),
+            reports,
+        });
+    }
+    let descriptions = llm::describe_time_sheet_rows(&resolved.config, &inputs)
+        .await
+        .map_err(ApiError::unprocessable)?;
+    let mut saved = Vec::new();
+    for (row, description) in rows.iter().zip(descriptions) {
+        state
+            .store
+            .save_time_report_override(
+                &profile.id,
+                input.date,
+                &row.key,
+                row.override_minutes,
+                Some(&description),
+            )
+            .map_err(|error| ApiError::internal(error.to_string()))?;
+        saved.push(json!({"key": row.key, "description": description}));
+    }
+    Ok(Json(json!({
+        "rows": saved,
+        "skipped_keys": skipped,
+        "model": resolved.provenance["model"],
+        "provider": resolved.provenance["provider"],
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+struct TimeReportOverrideRequest {
+    date: NaiveDate,
+    key: String,
+    minutes: Option<i64>,
+    description: Option<String>,
+}
+
+async fn refocus_save_time_report_override(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(input): Json<TimeReportOverrideRequest>,
+) -> Result<Json<Value>, ApiError> {
+    authorize_refocus(&state, &headers, "review:write", true)?;
+    let profile = active_refocus_workspace(&state)?;
+    state
+        .store
+        .save_time_report_override(
+            &profile.id,
+            input.date,
+            &input.key,
+            input.minutes,
+            input.description.as_deref(),
+        )
+        .map_err(|error| ApiError::bad_request(error.to_string()))?;
+    Ok(Json(json!({"saved": true})))
+}
+
+#[derive(Debug, Deserialize)]
+struct ManualEntryRequest {
+    /// A quick-add line such as `[Product › Feature] customer call 45m yesterday`.
+    line: Option<String>,
+    date: Option<NaiveDate>,
+    minutes: Option<i64>,
+    path: Option<Vec<String>>,
+    description: Option<String>,
+    /// The duration is optional: a line or entry without one is a note that adds no time.
+    note: Option<bool>,
+}
+
+fn parse_manual_entry_request(
+    profile: &WorkspaceProfile,
+    input: &ManualEntryRequest,
+) -> Result<log_inbox_core::manual_entry::ParsedEntry, ApiError> {
+    let timezone: chrono_tz::Tz = profile
+        .timezone
+        .parse()
+        .map_err(|_| ApiError::internal("workspace timezone is invalid"))?;
+    let today = Utc::now().with_timezone(&timezone).date_naive();
+    if let Some(line) = &input.line {
+        log_inbox_core::manual_entry::parse_line_with(
+            line,
+            today,
+            input.date,
+            input.note != Some(true),
+        )
+    } else {
+        match (input.date, input.minutes) {
+            (Some(date), minutes) if minutes.is_some() || input.note == Some(true) => {
+                log_inbox_core::manual_entry::parse_structured_note(
+                    date,
+                    minutes,
+                    input.path.as_deref().unwrap_or_default(),
+                    input.description.as_deref().unwrap_or_default(),
+                    today,
+                )
+            }
+            _ => Err(anyhow::anyhow!(
+                "Send a line, or a date, minutes, path and description"
+            )),
+        }
+    }
+    .map_err(|error| ApiError::bad_request(error.to_string()))
+}
+
+/// Add time by hand. Stored as a normal `owner/manual` event.
+async fn refocus_add_quick_add(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(input): Json<ManualEntryRequest>,
+) -> Result<Json<Value>, ApiError> {
+    authorize_refocus(&state, &headers, "review:write", true)?;
+    let profile = active_refocus_workspace(&state)?;
+    let parsed = parse_manual_entry_request(&profile, &input)?;
+    let store = state.store.clone();
+    let workspace = profile.id.clone();
+    let zone = profile.timezone.clone();
+    let entry = parsed.clone();
+    let event =
+        tokio::task::spawn_blocking(move || store.add_manual_entry(&workspace, &zone, &entry))
+            .await
+            .map_err(|error| ApiError::internal(error.to_string()))?
+            .map_err(|error| ApiError::internal(error.to_string()))?;
+    Ok(Json(json!({"event_id": event.id, "entry": parsed})))
+}
+
+/// Edit a manual entry: a new event supersedes the old one in one transaction.
+async fn refocus_update_quick_add(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxumPath(event_id): AxumPath<String>,
+    Json(input): Json<ManualEntryRequest>,
+) -> Result<Json<Value>, ApiError> {
+    authorize_refocus(&state, &headers, "review:write", true)?;
+    let profile = active_refocus_workspace(&state)?;
+    let parsed = parse_manual_entry_request(&profile, &input)?;
+    let store = state.store.clone();
+    let workspace = profile.id.clone();
+    let zone = profile.timezone.clone();
+    let entry = parsed.clone();
+    let event = tokio::task::spawn_blocking(move || {
+        store.update_manual_entry(&workspace, &zone, &event_id, &entry)
+    })
+    .await
+    .map_err(|error| ApiError::internal(error.to_string()))?
+    .map_err(|error| ApiError::bad_request(error.to_string()))?
+    .ok_or_else(|| ApiError::not_found("That entry no longer exists"))?;
+    Ok(Json(json!({"event_id": event.id, "entry": parsed})))
+}
+
+/// Split owner notes out of Daily evidence; returns the notes.
+fn take_owner_notes(
+    events: &mut Vec<log_inbox_core::models::StoredLogEvent>,
+) -> Vec<log_inbox_core::models::StoredLogEvent> {
+    let notes = events
+        .iter()
+        .filter(|event| log_inbox_core::manual_entry::is_owner_note(event))
+        .cloned()
+        .collect();
+    events.retain(|event| !log_inbox_core::manual_entry::is_owner_note(event));
+    notes
+}
+
+/// Undo a manual entry. Other events cannot be removed here.
+async fn refocus_delete_quick_add(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxumPath(event_id): AxumPath<String>,
+) -> Result<Json<Value>, ApiError> {
+    authorize_refocus(&state, &headers, "review:write", true)?;
+    let store = state.store.clone();
+    let removed = tokio::task::spawn_blocking(move || store.delete_manual_entry(&event_id))
+        .await
+        .map_err(|error| ApiError::internal(error.to_string()))?
+        .map_err(|error| ApiError::bad_request(error.to_string()))?;
+    if !removed {
+        return Err(ApiError::not_found("That entry no longer exists"));
+    }
+    Ok(Json(json!({"deleted": true})))
+}
+
+// ---- Space: the product/feature tree grown from what agents report ----
+
+fn space_date(timestamp: Option<DateTime<Utc>>, timezone: &str) -> Option<String> {
+    let tz: chrono_tz::Tz = timezone.parse().unwrap_or(chrono_tz::UTC);
+    timestamp.map(|t| t.with_timezone(&tz).date_naive().to_string())
+}
+
+/// `(product, features)` pairs for the agent setup text. Best effort.
+fn known_space_names(state: &AppState, workspace: &str) -> Vec<(String, Vec<String>)> {
+    let Ok(snapshot) = log_inbox_core::space::snapshot(&state.store, workspace) else {
+        return Vec::new();
+    };
+    snapshot
+        .nodes
+        .iter()
+        .filter(|node| node.kind == "product")
+        .map(|product| {
+            let features = log_inbox_core::space::subtree(&snapshot, product.id)
+                .into_iter()
+                .skip(1)
+                .filter_map(|id| snapshot.nodes.iter().find(|node| node.id == id))
+                .map(|node| node.name.clone())
+                .take(60)
+                .collect();
+            (product.name.clone(), features)
+        })
+        .collect()
+}
+
+async fn refocus_space(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    authorize_refocus(&state, &headers, "logs:read", false)?;
+    let profile = active_refocus_workspace(&state)?;
+    let store = state.store.clone();
+    let workspace = state.workspace.clone();
+    let body = tokio::task::spawn_blocking(move || -> anyhow::Result<Value> {
+        // One-time (per version) learn from the last 90 days of events.
+        if let Err(error) = log_inbox_core::space::backfill_if_needed(&store, &profile.id, 90) {
+            tracing::warn!(%error, "space backfill failed");
+        }
+        let snapshot = log_inbox_core::space::snapshot(&store, &profile.id)?;
+        let activity =
+            log_inbox_core::space::activity(&store, &profile.timezone, &snapshot, Utc::now())?;
+        let name_of = |id: i64| {
+            snapshot
+                .nodes
+                .iter()
+                .find(|node| node.id == id)
+                .map(|node| node.name.clone())
+                .unwrap_or_default()
+        };
+        let aliases = log_inbox_core::space::alias_map(&snapshot);
+        let nodes = snapshot
+            .nodes
+            .iter()
+            .map(|node| {
+                let ids = log_inbox_core::space::subtree(&snapshot, node.id);
+                let rollup = activity.rollup(&ids);
+                json!({
+                    "id": node.id,
+                    "parent_id": node.parent_id,
+                    "kind": node.kind,
+                    "name": node.name,
+                    "is_new": node.is_new,
+                    "origin": node.origin,
+                    "has_body": node.has_body,
+                    "old": rollup.last_activity.is_none() && rollup.minutes == 0 && !node.is_new,
+                    "aliases": aliases.get(&node.id).cloned().unwrap_or_default(),
+                    "last_activity": space_date(rollup.last_activity, &profile.timezone),
+                    "minutes_this_week": rollup.minutes,
+                    "reports": rollup.reports,
+                })
+            })
+            .collect::<Vec<_>>();
+        let fresh = log_inbox_core::space::fresh_products(&snapshot);
+        let hints = log_inbox_core::space::variant_hints(&snapshot)
+            .into_iter()
+            .map(|(variant, target)| {
+                json!({
+                    "variant_id": variant, "variant_name": name_of(variant),
+                    "target_id": target, "target_name": name_of(target),
+                })
+            })
+            .collect::<Vec<_>>();
+        let import = json!({
+            "vault_connected": space_vault_connected(&workspace),
+            "has_run": log_inbox_core::space::import_has_run(&store, &profile.id)?,
+        });
+        Ok(json!({"nodes": nodes, "variant_hints": hints, "fresh": fresh, "import": import}))
+    })
+    .await
+    .map_err(|error| ApiError::internal(error.to_string()))?
+    .map_err(|error| ApiError::internal(error.to_string()))?;
+    Ok(Json(body))
+}
+
+#[derive(Debug, Deserialize)]
+struct SpaceNodeQuery {
+    /// `agents`: count only the pages grown from agents below this one.
+    scope: Option<String>,
+}
+
+async fn refocus_space_node(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<i64>,
+    Query(query): Query<SpaceNodeQuery>,
+) -> Result<Json<Value>, ApiError> {
+    authorize_refocus(&state, &headers, "logs:read", false)?;
+    let profile = active_refocus_workspace(&state)?;
+    let store = state.store.clone();
+    let body = tokio::task::spawn_blocking(move || -> anyhow::Result<Option<Value>> {
+        let snapshot = log_inbox_core::space::snapshot(&store, &profile.id)?;
+        let Some(node) = snapshot.nodes.iter().find(|node| node.id == id) else {
+            return Ok(None);
+        };
+        let activity = log_inbox_core::space::activity(
+            &store,
+            &profile.timezone,
+            &snapshot,
+            Utc::now(),
+        )?;
+        let ids = if query.scope.as_deref() == Some("agents") {
+            snapshot
+                .nodes
+                .iter()
+                .filter(|child| child.parent_id == Some(node.id) && !child.is_curated())
+                .flat_map(|child| log_inbox_core::space::subtree(&snapshot, child.id))
+                .collect()
+        } else {
+            log_inbox_core::space::subtree(&snapshot, node.id)
+        };
+        let rollup = activity.rollup(&ids);
+        let (body_md, source_note_path) =
+            log_inbox_core::space::node_note(&store, &profile.id, node.id)?;
+        let children = snapshot
+            .nodes
+            .iter()
+            .filter(|child| child.parent_id == Some(node.id))
+            .map(|child| {
+                json!({
+                    "id": child.id, "name": child.name, "is_new": child.is_new, "kind": child.kind,
+                    "origin": child.origin,
+                    "minutes_this_week": activity.rollup(&log_inbox_core::space::subtree(&snapshot, child.id)).minutes,
+                })
+            })
+            .collect::<Vec<_>>();
+        let hint = log_inbox_core::space::variant_hints(&snapshot)
+            .into_iter()
+            .find(|(variant, _)| *variant == node.id)
+            .and_then(|(_, target)| snapshot.nodes.iter().find(|n| n.id == target))
+            .map(|target| json!({"target_id": target.id, "target_name": target.name}));
+        let tidy = log_inbox_core::space::list_tidy(&store, &profile.id, 3, Some(node.id))?
+            .into_iter()
+            .map(space_tidy_json)
+            .collect::<Vec<_>>();
+        let linked_from = log_inbox_core::space::linked_from(&store, &profile.id, &snapshot, node.id)?
+            .into_iter()
+            .filter_map(|id| snapshot.nodes.iter().find(|n| n.id == id))
+            .map(|n| json!({"id": n.id, "name": n.name}))
+            .collect::<Vec<_>>();
+        let updated_at = log_inbox_core::space::node_stamp(&store, &profile.id, node.id)?;
+        let has_history = !log_inbox_core::space::history(&store, &profile.id, node.id, 1)?.is_empty();
+        let recent = rollup
+            .recent
+            .iter()
+            .map(|(at, outcome, repo)| {
+                json!({"date": space_date(Some(*at), &profile.timezone), "outcome": outcome, "repo": repo})
+            })
+            .collect::<Vec<_>>();
+        Ok(Some(json!({
+            "node": {
+                "id": node.id, "parent_id": node.parent_id, "kind": node.kind,
+                "origin": node.origin, "updated_at": updated_at,
+                "name": node.name, "is_new": node.is_new, "created_at": node.created_at,
+                "parent_name": node.parent_id.and_then(|p| snapshot.nodes.iter().find(|n| n.id == p)).map(|p| p.name.clone()),
+                "body_md": body_md, "source_note_path": source_note_path,
+            },
+            "last_activity": space_date(rollup.last_activity, &profile.timezone),
+            "minutes_this_week": rollup.minutes,
+            "summary": rollup.outcomes,
+            "days": rollup.days.iter().map(|(date, minutes)| json!({"date": date.to_string(), "minutes": minutes})).collect::<Vec<_>>(),
+            "repos": rollup.repos,
+            "recent": recent,
+            "linked_from": linked_from,
+            "has_history": has_history,
+            "children": children,
+            "variant_hint": hint,
+            "tidy": tidy,
+        })))
+    })
+    .await
+    .map_err(|error| ApiError::internal(error.to_string()))?
+    .map_err(|error| ApiError::internal(error.to_string()))?;
+    body.map(Json)
+        .ok_or_else(|| ApiError::not_found("space node not found"))
+}
+
+/// The notes folder counts as connected when the mounted workspace holds at
+/// least one of the default import folders.
+fn space_vault_connected(workspace: &InspectedWorkspace) -> bool {
+    let Ok(inspected) = InspectedWorkspace::inspect(workspace.canonical_root()) else {
+        return false;
+    };
+    log_inbox_core::space::DEFAULT_IMPORT_ROOTS
+        .iter()
+        .any(|root| inspected.directory().is_dir(root))
+}
+
+async fn refocus_space_import(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    authorize_refocus(&state, &headers, "settings:write", true)?;
+    let profile = active_refocus_workspace(&state)?;
+    if !space_vault_connected(&state.workspace) {
+        return Err(ApiError::conflict(
+            "No notes folder is connected, so there is nothing to import.",
+        )
+        .with_code("vault_not_connected"));
+    }
+    let store = state.store.clone();
+    let root = state.workspace.canonical_root().to_path_buf();
+    let summary = tokio::task::spawn_blocking(move || {
+        log_inbox_core::space::import_vault(&store, &profile.id, &root, &[])
+    })
+    .await
+    .map_err(|error| ApiError::internal(error.to_string()))?
+    .map_err(|error| {
+        tracing::warn!(%error, "space import failed");
+        space_write_error(error)
+    })?;
+    Ok(Json(summary.to_json()))
+}
+
+fn space_tidy_json(entry: log_inbox_core::space::TidyEntry) -> Value {
+    json!({
+        "id": entry.id, "action": entry.action, "node_id": entry.node_id,
+        "text": entry.text, "created_at": entry.created_at, "undone": entry.undone,
+    })
+}
+
+#[derive(Debug, Deserialize)]
+struct SpaceTidyRequest {
+    action: String,
+    node_id: i64,
+    /// rename
+    name: Option<String>,
+    /// merge
+    target_id: Option<i64>,
+    /// move; `null` moves a feature to the top level
+    parent_id: Option<i64>,
+    /// learn_path
+    repo: Option<String>,
+    path_prefix: Option<String>,
+    /// remove: the owner called it agent noise
+    #[serde(default)]
+    ignore: bool,
+}
+
+async fn refocus_space_removed(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    authorize_refocus(&state, &headers, "logs:read", false)?;
+    let profile = active_refocus_workspace(&state)?;
+    let store = state.store.clone();
+    let (removed, previous) = tokio::task::spawn_blocking(move || {
+        let removed = log_inbox_core::space::list_removed(&store, &profile.id)?;
+        let previous = log_inbox_core::space::latest_snapshot(&store, &profile.id)?;
+        anyhow::Ok((removed, previous))
+    })
+    .await
+    .map_err(|error| ApiError::internal(error.to_string()))?
+    .map_err(|error| ApiError::internal(error.to_string()))?;
+    let snapshot = previous.map(|s| {
+        json!({
+            "id": s.id, "created_at": s.created_at, "expires_at": s.expires_at,
+            "pages_rebuilt": s.pages_rebuilt, "written_pages": s.written_pages,
+            "events": s.events,
+        })
+    });
+    let removed = removed
+        .into_iter()
+        .map(|page| {
+            json!({
+                "tidy_id": page.tidy_id, "node_id": page.node_id, "name": page.name,
+                "kind": page.kind, "removed_at": page.removed_at, "ignored": page.ignored,
+                "has_text": page.has_text, "pages": page.pages,
+            })
+        })
+        .collect::<Vec<_>>();
+    Ok(Json(json!({"removed": removed, "snapshot": snapshot})))
+}
+
+#[derive(Debug, Deserialize)]
+struct SpaceStartOverQuery {
+    #[serde(default = "default_true")]
+    keep_written: bool,
+    #[serde(default = "default_true")]
+    keep_merges: bool,
+}
+
+fn start_over_counts_json(c: &log_inbox_core::space::StartOverCounts) -> Value {
+    json!({
+        "pages_to_rebuild": c.pages_to_rebuild, "events": c.events,
+        "written_pages": c.written_pages, "merges": c.merges,
+    })
+}
+
+async fn refocus_space_start_over_preview(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    axum::extract::Query(q): axum::extract::Query<SpaceStartOverQuery>,
+) -> Result<Json<Value>, ApiError> {
+    authorize_refocus(&state, &headers, "logs:read", false)?;
+    let profile = active_refocus_workspace(&state)?;
+    let store = state.store.clone();
+    let counts = tokio::task::spawn_blocking(move || {
+        log_inbox_core::space::start_over_preview(
+            &store,
+            &profile.id,
+            q.keep_written,
+            q.keep_merges,
+        )
+    })
+    .await
+    .map_err(|error| ApiError::internal(error.to_string()))?
+    .map_err(space_write_error)?;
+    Ok(Json(start_over_counts_json(&counts)))
+}
+
+async fn refocus_space_start_over(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(input): Json<SpaceStartOverQuery>,
+) -> Result<Json<Value>, ApiError> {
+    authorize_refocus(&state, &headers, "settings:write", true)?;
+    let profile = active_refocus_workspace(&state)?;
+    let store = state.store.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        log_inbox_core::space::start_over(
+            &store,
+            &profile.id,
+            input.keep_written,
+            input.keep_merges,
+        )
+    })
+    .await
+    .map_err(|error| ApiError::internal(error.to_string()))?
+    .map_err(space_write_error)?;
+    let mut body = start_over_counts_json(&result.counts);
+    body["snapshot_id"] = json!(result.snapshot_id);
+    body["pages_created"] = json!(result.pages_created);
+    body["written_hidden"] = json!(result.written_hidden);
+    Ok(Json(body))
+}
+
+async fn refocus_space_snapshot_restore(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<i64>,
+) -> Result<Json<Value>, ApiError> {
+    authorize_refocus(&state, &headers, "settings:write", true)?;
+    let profile = active_refocus_workspace(&state)?;
+    let store = state.store.clone();
+    tokio::task::spawn_blocking(move || {
+        log_inbox_core::space::restore_snapshot(&store, &profile.id, id)
+    })
+    .await
+    .map_err(|error| ApiError::internal(error.to_string()))?
+    .map_err(space_write_error)?;
+    Ok(Json(json!({"restored": id})))
+}
+
+fn delete_counts_json(c: &log_inbox_core::space::DeleteCounts) -> Value {
+    json!({"reports": c.reports, "pages": c.pages, "kept_pages": c.kept_pages})
+}
+
+async fn refocus_space_delete_preview(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<i64>,
+) -> Result<Json<Value>, ApiError> {
+    authorize_refocus(&state, &headers, "logs:read", false)?;
+    let profile = active_refocus_workspace(&state)?;
+    let store = state.store.clone();
+    let counts = tokio::task::spawn_blocking(move || {
+        log_inbox_core::space::delete_for_good_preview(&store, &profile.id, id)
+    })
+    .await
+    .map_err(|error| ApiError::internal(error.to_string()))?
+    .map_err(space_write_error)?;
+    Ok(Json(delete_counts_json(&counts)))
+}
+
+async fn refocus_space_delete(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<i64>,
+) -> Result<Json<Value>, ApiError> {
+    authorize_refocus(&state, &headers, "settings:write", true)?;
+    let profile = active_refocus_workspace(&state)?;
+    let store = state.store.clone();
+    let (counts, parent_id) = tokio::task::spawn_blocking(move || {
+        let parent = log_inbox_core::space::snapshot(&store, &profile.id)?
+            .nodes
+            .iter()
+            .find(|n| n.id == id)
+            .and_then(|n| n.parent_id);
+        let (counts, _) = log_inbox_core::space::delete_for_good(&store, &profile.id, id)?;
+        anyhow::Ok((counts, parent))
+    })
+    .await
+    .map_err(|error| ApiError::internal(error.to_string()))?
+    .map_err(space_write_error)?;
+    let mut body = delete_counts_json(&counts);
+    body["parent_id"] = json!(parent_id);
+    Ok(Json(body))
+}
+
+async fn refocus_space_tidy(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(input): Json<SpaceTidyRequest>,
+) -> Result<Json<Value>, ApiError> {
+    authorize_refocus(&state, &headers, "settings:write", true)?;
+    let profile = active_refocus_workspace(&state)?;
+    let store = state.store.clone();
+    let tidy_id = tokio::task::spawn_blocking(move || -> anyhow::Result<i64> {
+        use log_inbox_core::space;
+        match input.action.as_str() {
+            "rename" => space::rename(
+                &store,
+                &profile.id,
+                input.node_id,
+                input.name.as_deref().unwrap_or_default(),
+            ),
+            "merge" => space::merge(
+                &store,
+                &profile.id,
+                input.node_id,
+                input
+                    .target_id
+                    .ok_or_else(|| anyhow::anyhow!("target_id is required"))?,
+            ),
+            "move" => space::move_node(&store, &profile.id, input.node_id, input.parent_id),
+            "fold" => space::fold(&store, &profile.id, input.node_id),
+            "remove" => space::remove_node(&store, &profile.id, input.node_id, input.ignore),
+            "learn_path" => space::learn_path(
+                &store,
+                &profile.id,
+                input.node_id,
+                input.repo.as_deref().unwrap_or_default(),
+                input.path_prefix.as_deref().unwrap_or_default(),
+            ),
+            other => anyhow::bail!("unknown tidy action {other}"),
+        }
+    })
+    .await
+    .map_err(|error| ApiError::internal(error.to_string()))?
+    .map_err(space_write_error)?;
+    Ok(Json(json!({"tidy_id": tidy_id})))
+}
+
+async fn refocus_space_tidy_undo(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxumPath(tidy_id): AxumPath<i64>,
+) -> Result<Json<Value>, ApiError> {
+    authorize_refocus(&state, &headers, "settings:write", true)?;
+    let profile = active_refocus_workspace(&state)?;
+    let store = state.store.clone();
+    tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+        let known = log_inbox_core::space::list_tidy(&store, &profile.id, usize::MAX, None)?;
+        anyhow::ensure!(
+            known.iter().any(|entry| entry.id == tidy_id),
+            "tidy {tidy_id} not found"
+        );
+        log_inbox_core::space::undo(&store, tidy_id)
+    })
+    .await
+    .map_err(|error| ApiError::internal(error.to_string()))?
+    .map_err(space_write_error)?;
+    Ok(Json(json!({"undone": tidy_id})))
+}
+
+/// Plain-language errors for Space writes: conflicts become 409, database
+/// failures never reach the page as raw text.
+fn space_write_error(error: anyhow::Error) -> ApiError {
+    if let Some(message) = log_inbox_core::space::conflict_message(&error) {
+        return ApiError::conflict(message);
+    }
+    if log_inbox_core::space::is_database_error(&error) {
+        tracing::warn!(%error, "space write failed");
+        return ApiError::conflict("Another item here is already called that.");
+    }
+    ApiError::bad_request(error.to_string())
+}
+
+#[derive(Debug, Deserialize)]
+struct SpaceDismissRequest {
+    variant_id: i64,
+    target_id: i64,
+}
+
+async fn refocus_space_dismiss_hint(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(input): Json<SpaceDismissRequest>,
+) -> Result<Json<Value>, ApiError> {
+    authorize_refocus(&state, &headers, "settings:write", true)?;
+    let profile = active_refocus_workspace(&state)?;
+    let store = state.store.clone();
+    tokio::task::spawn_blocking(move || {
+        log_inbox_core::space::dismiss_hint(&store, &profile.id, input.variant_id, input.target_id)
+    })
+    .await
+    .map_err(|error| ApiError::internal(error.to_string()))?
+    .map_err(space_write_error)?;
+    Ok(Json(json!({"dismissed": true})))
+}
+
+#[derive(Debug, Deserialize)]
+struct SpaceTidyQuery {
+    limit: Option<usize>,
+}
+
+async fn refocus_space_tidy_list(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<SpaceTidyQuery>,
+) -> Result<Json<Value>, ApiError> {
+    authorize_refocus(&state, &headers, "logs:read", false)?;
+    let profile = active_refocus_workspace(&state)?;
+    let entries = log_inbox_core::space::list_tidy(
+        &state.store,
+        &profile.id,
+        query.limit.unwrap_or(10).clamp(1, 100),
+        None,
+    )
+    .map_err(|error| ApiError::internal(error.to_string()))?;
+    Ok(Json(json!({
+        "tidy": entries.into_iter().map(space_tidy_json).collect::<Vec<_>>()
+    })))
+}
+
+async fn refocus_space_suggestions(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    authorize_refocus(&state, &headers, "logs:read", false)?;
+    let profile = active_refocus_workspace(&state)?;
+    let store = state.store.clone();
+    let body = tokio::task::spawn_blocking(move || -> anyhow::Result<Value> {
+        let snapshot = log_inbox_core::space::snapshot(&store, &profile.id)?;
+        let name_of = |id: i64| {
+            snapshot
+                .nodes
+                .iter()
+                .find(|node| node.id == id)
+                .map(|node| node.name.clone())
+                .unwrap_or_default()
+        };
+        let list = log_inbox_core::space::suggestions(&snapshot)
+            .into_iter()
+            .map(|s| {
+                json!({
+                    "kind": s.kind,
+                    "src_id": s.src, "src_name": name_of(s.src),
+                    "dst_id": s.dst, "dst_name": name_of(s.dst),
+                })
+            })
+            .collect::<Vec<_>>();
+        Ok(json!({"suggestions": list}))
+    })
+    .await
+    .map_err(|error| ApiError::internal(error.to_string()))?
+    .map_err(|error| ApiError::internal(error.to_string()))?;
+    Ok(Json(body))
+}
+
+#[derive(Debug, Deserialize)]
+struct SpaceCreateRequest {
+    parent_id: Option<i64>,
+    name: Option<String>,
+}
+
+async fn refocus_space_create(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(input): Json<SpaceCreateRequest>,
+) -> Result<Json<Value>, ApiError> {
+    authorize_refocus(&state, &headers, "settings:write", true)?;
+    let profile = active_refocus_workspace(&state)?;
+    let store = state.store.clone();
+    let (id, name, tidy_id) = tokio::task::spawn_blocking(move || {
+        log_inbox_core::space::create_note(
+            &store,
+            &profile.id,
+            input.parent_id,
+            input.name.as_deref().unwrap_or_default(),
+        )
+    })
+    .await
+    .map_err(|error| ApiError::internal(error.to_string()))?
+    .map_err(space_write_error)?;
+    Ok(Json(json!({"id": id, "name": name, "tidy_id": tidy_id})))
+}
+
+#[derive(Debug, Deserialize)]
+struct SpaceBodyRequest {
+    body_md: String,
+    base_updated_at: String,
+    /// `unsaved copy` or `other version`: keep the text as a history entry and leave the page as
+    /// it is (used when the page changed elsewhere and the owner takes theirs).
+    reason: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct SpaceRestoreRequest {
+    base_updated_at: Option<String>,
+}
+
+fn space_saved_json(saved: &log_inbox_core::space::BodySaved) -> Value {
+    json!({
+        "updated_at": saved.updated_at, "changed": saved.changed,
+        "converted": saved.converted, "tidy_id": saved.tidy_id,
+    })
+}
+
+async fn refocus_space_save_body(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<i64>,
+    Json(input): Json<SpaceBodyRequest>,
+) -> Result<Json<Value>, ApiError> {
+    authorize_refocus(&state, &headers, "settings:write", true)?;
+    let profile = active_refocus_workspace(&state)?;
+    let store = state.store.clone();
+    let saved = tokio::task::spawn_blocking(move || {
+        if let Some(reason) = input
+            .reason
+            .as_deref()
+            .filter(|r| matches!(*r, "unsaved copy" | "other version"))
+        {
+            log_inbox_core::space::keep_copy(&store, &profile.id, id, &input.body_md, reason)?;
+            return Ok(log_inbox_core::space::BodySaved {
+                updated_at: log_inbox_core::space::node_stamp(&store, &profile.id, id)?,
+                changed: false,
+                converted: false,
+                tidy_id: None,
+            });
+        }
+        log_inbox_core::space::save_body(
+            &store,
+            &profile.id,
+            id,
+            &input.body_md,
+            &input.base_updated_at,
+        )
+    })
+    .await
+    .map_err(|error| ApiError::internal(error.to_string()))?
+    .map_err(space_write_error)?;
+    Ok(Json(space_saved_json(&saved)))
+}
+
+#[derive(Debug, Deserialize)]
+struct SpaceHistoryQuery {
+    limit: Option<usize>,
+}
+
+async fn refocus_space_history(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<i64>,
+    Query(query): Query<SpaceHistoryQuery>,
+) -> Result<Json<Value>, ApiError> {
+    authorize_refocus(&state, &headers, "logs:read", false)?;
+    let profile = active_refocus_workspace(&state)?;
+    let store = state.store.clone();
+    let limit = query.limit.unwrap_or(3).clamp(1, 30);
+    let entries = tokio::task::spawn_blocking(move || {
+        log_inbox_core::space::history(&store, &profile.id, id, limit)
+    })
+    .await
+    .map_err(|error| ApiError::internal(error.to_string()))?
+    .map_err(|_| ApiError::not_found("space node not found"))?;
+    Ok(Json(json!({
+        "history": entries.into_iter().map(|r| json!({
+            "id": r.id, "created_at": r.created_at, "reason": r.reason,
+            "chars": r.chars, "preview": r.preview,
+        })).collect::<Vec<_>>()
+    })))
+}
+
+async fn refocus_space_restore(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxumPath((id, revision)): AxumPath<(i64, i64)>,
+    input: Option<Json<SpaceRestoreRequest>>,
+) -> Result<Json<Value>, ApiError> {
+    let base = input.and_then(|Json(i)| i.base_updated_at);
+    authorize_refocus(&state, &headers, "settings:write", true)?;
+    let profile = active_refocus_workspace(&state)?;
+    let store = state.store.clone();
+    let (body, saved) = tokio::task::spawn_blocking(move || {
+        log_inbox_core::space::restore_revision(&store, &profile.id, id, revision, base.as_deref())
+    })
+    .await
+    .map_err(|error| ApiError::internal(error.to_string()))?
+    .map_err(space_write_error)?;
+    let mut out = space_saved_json(&saved);
+    out["body_md"] = json!(body);
+    Ok(Json(out))
+}
+
+async fn space_page() -> Response {
+    (
+        [(header::CACHE_CONTROL, "no-cache")],
+        Html(include_str!("../assets/space.html")),
+    )
+        .into_response()
+}
+
 fn metadata_has_value(metadata: &serde_json::Map<String, Value>, field: &str) -> bool {
     metadata.get(field).is_some_and(|value| match value {
         Value::Null => false,
@@ -866,7 +2020,7 @@ async fn refocus_save_evidence_metadata(
         effective_daily_window(date, &profile, day.as_ref()).map_err(ApiError::bad_request)?;
     let events = state
         .store
-        .get_events_between(window.start_utc, window.end_utc, 500)
+        .get_events_between(window.start_utc, window.end_utc, DAILY_EVIDENCE_LIMIT)
         .map_err(|error| ApiError::internal(error.to_string()))?;
     let event = events
         .events
@@ -952,7 +2106,7 @@ async fn refocus_remove_evidence_metadata(
         effective_daily_window(date, &profile, day.as_ref()).map_err(ApiError::bad_request)?;
     let events = state
         .store
-        .get_events_between(window.start_utc, window.end_utc, 500)
+        .get_events_between(window.start_utc, window.end_utc, DAILY_EVIDENCE_LIMIT)
         .map_err(|error| ApiError::internal(error.to_string()))?;
     if !events.events.iter().any(|event| event.id == event_id) {
         return Err(ApiError::not_found(
@@ -1825,8 +2979,10 @@ async fn refocus_daily_day(
         .map_err(ApiError::bad_request)?;
     let mut evidence = state
         .store
-        .get_events_between(window.start_utc, window.end_utc, 500)
+        .get_events_between(window.start_utc, window.end_utc, DAILY_EVIDENCE_LIMIT)
         .map_err(|error| ApiError::internal(error.to_string()))?;
+    let owner_note_events = take_owner_notes(&mut evidence.events);
+    let space_snapshot = log_inbox_core::space::snapshot(&state.store, &profile.id).ok();
     let received_events = evidence.events.clone();
     let mut effective_events = evidence.events.clone();
     state
@@ -1842,6 +2998,10 @@ async fn refocus_daily_day(
             let mut value = serde_json::to_value(received).unwrap_or(Value::Null);
             if let Some(object) = value.as_object_mut() {
                 object.insert("effective_metadata".to_owned(), json!(effective.metadata));
+                object.insert(
+                    "space_path".to_owned(),
+                    daily_space_path(space_snapshot.as_ref(), &effective.metadata),
+                );
             }
             value
         })
@@ -1850,6 +3010,28 @@ async fn refocus_daily_day(
         .store
         .manual_daily_entries(&profile.id, local_date)
         .map_err(|error| ApiError::internal(error.to_string()))?;
+    // Notes typed in with quick add carry hours and a Space path; the rest are older Daily notes.
+    let owner_note_ids = owner_note_events
+        .iter()
+        .map(|event| event.id.as_str())
+        .collect::<HashSet<_>>();
+    let owner_notes = owner_note_events
+        .iter()
+        .filter(|event| event.metadata.get("manual_entry_deleted") != Some(&json!(true)))
+        .map(|event| {
+            json!({
+                "id": event.id,
+                "text": event.message,
+                "minutes": event.metadata.get("manual_minutes").and_then(Value::as_i64),
+                "path": event.metadata.get("space_path").cloned().unwrap_or(Value::Null),
+                "space_path": daily_space_path(space_snapshot.as_ref(), &event.metadata),
+            })
+        })
+        .collect::<Vec<_>>();
+    let legacy_manual_entries = manual_entries
+        .iter()
+        .filter(|entry| !owner_note_ids.contains(entry.id.as_str()))
+        .collect::<Vec<_>>();
     let current_revision = state
         .store
         .current_proposal_revision(&profile.id, local_date)
@@ -1929,21 +3111,22 @@ async fn refocus_daily_day(
         .iter()
         .filter(|item| !item.available)
         .count();
-    let new_evidence_count = if current_revision.is_some() {
-        current_snapshot
-            .as_ref()
-            .map(|snapshot| {
-                live_event_ids
-                    .iter()
-                    .filter(|event_id| {
-                        !snapshot.event_ids.iter().any(|stored| stored == **event_id)
-                    })
-                    .count()
+    // Agent updates that arrived after the current revision and were not
+    // skipped. Owner notes were taken out above: they are never "new activity".
+    let new_event_ids: Vec<&str> = if current_revision.is_some() {
+        live_event_ids
+            .iter()
+            .copied()
+            .filter(|event_id| {
+                current_snapshot.as_ref().is_none_or(|snapshot| {
+                    !snapshot.event_ids.iter().any(|stored| stored == event_id)
+                })
             })
-            .unwrap_or(live_event_ids.len())
+            .collect()
     } else {
-        0
+        Vec::new()
     };
+    let new_evidence_count = new_event_ids.len();
     let apply_status = state
         .store
         .latest_apply_operation(&profile.id, local_date)
@@ -1966,7 +3149,8 @@ async fn refocus_daily_day(
             "truncated": evidence.truncated,
             "limit": evidence.limit
         },
-        "manual_entries": manual_entries,
+        "manual_entries": legacy_manual_entries,
+        "owner_notes": owner_notes,
         "current_revision": current_revision,
         "revision_preparation_mode": current_revision.as_ref().map(|revision| revision_preparation_mode(&state, &revision.id)).transpose()?,
         "revision_reference_mode": current_context_snapshot.as_ref().and_then(|snapshot| snapshot.payload.get("reference_mode")).and_then(Value::as_str).unwrap_or("configured"),
@@ -1976,11 +3160,42 @@ async fn refocus_daily_day(
         "active_late_evidence_deferrals": active_deferrals,
         "candidate_freshness": candidate_freshness,
         "new_evidence_count": new_evidence_count,
+        "new_event_ids": new_event_ids,
         "expired_evidence_count": expired_evidence_count,
         "evidence_complete": expired_evidence_count == 0,
         "preview_markdown": preview_markdown,
         "apply_status": apply_status
     })))
+}
+
+/// Where Space places an event: `[{id, name}, ...]` from product down, or null.
+fn daily_space_path(
+    snapshot: Option<&log_inbox_core::space::Snapshot>,
+    meta: &serde_json::Map<String, Value>,
+) -> Value {
+    let Some(snapshot) = snapshot else {
+        return Value::Null;
+    };
+    let resolved = log_inbox_core::space::resolve(&Value::Object(meta.clone()), snapshot);
+    let mut chain = Vec::new();
+    let mut current = resolved.feature_id.or(resolved.product_id);
+    while let Some(id) = current {
+        let Some(node) = snapshot.nodes.iter().find(|node| node.id == id) else {
+            break;
+        };
+        if matches!(node.kind.as_str(), "product" | "feature") {
+            chain.push(json!({"id": node.id, "name": node.name}));
+        }
+        current = node.parent_id;
+        if chain.len() > 16 {
+            break;
+        }
+    }
+    if chain.is_empty() {
+        return Value::Null;
+    }
+    chain.reverse();
+    Value::Array(chain)
 }
 
 fn public_generation_attempt(
@@ -2533,6 +3748,62 @@ async fn refocus_daily_overview(
         "intake": intake,
         "window_start": today - Duration::days((scan_days - 1) as i64),
         "days": days,
+    })))
+}
+
+/// Per-day activity counts for one calendar month: the Daily rail calendar draws
+/// a dot on every day that has activity or notes.
+async fn refocus_daily_month(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxumPath(month): AxumPath<String>,
+) -> Result<Json<Value>, ApiError> {
+    authorize_refocus(&state, &headers, "logs:read", false)?;
+    let first = NaiveDate::parse_from_str(&format!("{month}-01"), "%Y-%m-%d")
+        .map_err(|_| ApiError::bad_request("month must use YYYY-MM"))?;
+    let profile = state
+        .store
+        .active_workspace_profile()
+        .map_err(|error| ApiError::internal(error.to_string()))?
+        .ok_or_else(|| ApiError::conflict("review Daily settings first"))?;
+    let mut dates = Vec::new();
+    let mut day = first;
+    while day.format("%Y-%m").to_string() == month {
+        dates.push(day);
+        day += Duration::days(1);
+    }
+    let facts = state
+        .store
+        .daily_overview_facts(&profile.id, &profile.timezone, &dates)
+        .map_err(|error| ApiError::internal(error.to_string()))?;
+    let days = facts
+        .into_iter()
+        .map(|facts| {
+            json!({
+                "local_date": facts.local_date,
+                "event_count": facts.event_count,
+                "manual_entry_count": facts.manual_entry_count,
+            })
+        })
+        .collect::<Vec<_>>();
+    Ok(Json(json!({ "month": month, "days": days })))
+}
+
+/// When the newest agent report arrived, for the shared footer. It needs no
+/// workspace setup, so every page can show it.
+async fn refocus_activity_latest(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    authorize_refocus(&state, &headers, "logs:read", false)?;
+    let now = Utc::now();
+    let summary = state
+        .store
+        .intake_summary(now - Duration::days(1), now + Duration::minutes(1))
+        .map_err(|error| ApiError::internal(error.to_string()))?;
+    Ok(Json(json!({
+        "latest_received_at": summary["latest_received_at"],
+        "server_now": now,
     })))
 }
 
@@ -3350,10 +4621,11 @@ fn daily_apply_material(
             .map_err(|error| ApiError::internal(error.to_string()))?,
         None => Vec::new(),
     };
-    let live = state
+    let mut live = state
         .store
-        .get_events_between(day.start_utc, day.end_utc, 500)
+        .get_events_between(day.start_utc, day.end_utc, DAILY_EVIDENCE_LIMIT)
         .map_err(|error| ApiError::internal(error.to_string()))?;
+    take_owner_notes(&mut live.events);
     if live.truncated {
         return Err(ApiError::unprocessable(
             "Daily evidence exceeds the supported 500-event Apply limit.",
@@ -3613,8 +4885,9 @@ fn create_activity_record(state: &AppState, date: NaiveDate) -> Result<ProposalR
     ensure_refocus_daily_day(state, &profile, &workspace, date, &window.destination_path)?;
     let mut evidence = state
         .store
-        .get_events_between(window.start_utc, window.end_utc, 500)
+        .get_events_between(window.start_utc, window.end_utc, DAILY_EVIDENCE_LIMIT)
         .map_err(generation::database_error)?;
+    take_owner_notes(&mut evidence.events);
     state
         .store
         .apply_event_metadata_overrides(&profile.id, &mut evidence.events)
@@ -4269,8 +5542,10 @@ async fn generate_daily_candidate_inner(
     )?;
     let mut evidence = state
         .store
-        .get_events_between(window.start_utc, window.end_utc, 500)
+        .get_events_between(window.start_utc, window.end_utc, DAILY_EVIDENCE_LIMIT)
         .map_err(|error| ApiError::internal(error.to_string()))?;
+    // Notes typed in by the owner feed the draft as "My notes", not as evidence.
+    take_owner_notes(&mut evidence.events);
     state
         .store
         .apply_event_metadata_overrides(&profile.id, &mut evidence.events)
@@ -4886,6 +6161,61 @@ async fn refocus_reopen_deferred_daily_evidence(
     Ok(Json(json!({ "deferral": deferral })))
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LateEvidenceBatchRequest {
+    expected_revision_id: String,
+    event_ids: Vec<String>,
+}
+
+/// Skip several new updates in one step; all succeed or none do.
+async fn refocus_defer_daily_evidence_batch(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxumPath(date): AxumPath<String>,
+    Json(input): Json<LateEvidenceBatchRequest>,
+) -> Result<Json<Value>, ApiError> {
+    authorize_refocus(&state, &headers, "review:write", true)?;
+    require_cutover_for_daily_mutation(&state)?;
+    let local_date = NaiveDate::parse_from_str(&date, "%Y-%m-%d")
+        .map_err(|_| ApiError::bad_request("date must use YYYY-MM-DD"))?;
+    let profile = active_refocus_workspace(&state)?;
+    let skipped = state
+        .store
+        .defer_daily_evidence_batch(
+            &profile.id,
+            local_date,
+            &input.expected_revision_id,
+            &input.event_ids,
+        )
+        .map_err(|error| ApiError::conflict(error.to_string()))?;
+    Ok(Json(json!({ "skipped": skipped })))
+}
+
+/// Undo a batch skip.
+async fn refocus_reopen_deferred_daily_evidence_batch(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxumPath(date): AxumPath<String>,
+    Json(input): Json<LateEvidenceBatchRequest>,
+) -> Result<Json<Value>, ApiError> {
+    authorize_refocus(&state, &headers, "review:write", true)?;
+    require_cutover_for_daily_mutation(&state)?;
+    let local_date = NaiveDate::parse_from_str(&date, "%Y-%m-%d")
+        .map_err(|_| ApiError::bad_request("date must use YYYY-MM-DD"))?;
+    let profile = active_refocus_workspace(&state)?;
+    let reopened = state
+        .store
+        .reopen_deferred_daily_evidence_batch(
+            &profile.id,
+            local_date,
+            &input.expected_revision_id,
+            &input.event_ids,
+        )
+        .map_err(|error| ApiError::conflict(error.to_string()))?;
+    Ok(Json(json!({ "reopened": reopened })))
+}
+
 async fn refocus_dismiss_daily(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -5379,7 +6709,45 @@ fn request_uses_https(headers: &HeaderMap) -> bool {
         .is_some_and(|origin| origin.starts_with("https://"))
 }
 
-async fn dashboard_page() -> Response {
+async fn time_report_page() -> Response {
+    (
+        [(header::CACHE_CONTROL, "no-cache")],
+        Html(include_str!("../assets/time-report.html")),
+    )
+        .into_response()
+}
+
+async fn glossary_page() -> Response {
+    (
+        [(header::CACHE_CONTROL, "no-cache")],
+        Html(glossary::page(include_str!("../assets/glossary.html"))),
+    )
+        .into_response()
+}
+
+/// Old `/?view=settings&section=...` and `/?view=dashboard` links now live on
+/// the Settings page. Reference notes keep their `/?view=knowledge` address.
+fn settings_redirect(query: &std::collections::HashMap<String, String>) -> Option<String> {
+    let view = query.get("view").map(String::as_str)?;
+    let section = match view {
+        "dashboard" => "overview",
+        "settings" => match query.get("section").map(String::as_str) {
+            Some("destination") => "sync",
+            Some("generation" | "preparation") => "draft",
+            Some(other @ ("agents" | "draft" | "sync" | "overview" | "account")) => other,
+            _ => "agents",
+        },
+        _ => return None,
+    };
+    Some(format!("/settings?section={section}"))
+}
+
+async fn dashboard_page(
+    Query(query): Query<std::collections::HashMap<String, String>>,
+) -> Response {
+    if let Some(target) = settings_redirect(&query) {
+        return Redirect::temporary(&target).into_response();
+    }
     (
         [(header::CACHE_CONTROL, "no-cache")],
         Html(include_str!("../assets/daily.html")),
@@ -5391,6 +6759,17 @@ async fn dashboard_asset(AxumPath(name): AxumPath<String>) -> Response {
     let (content_type, body) = match name.as_str() {
         "daily.js" => ("text/javascript", include_str!("../assets/daily.js")),
         "daily-recap.js" => ("text/javascript", include_str!("../assets/daily-recap.js")),
+        "quick-add.js" => ("text/javascript", include_str!("../assets/quick-add.js")),
+        "time-report.js" => ("text/javascript", include_str!("../assets/time-report.js")),
+        "time-report.css" => ("text/css", include_str!("../assets/time-report.css")),
+        "glossary.css" => ("text/css", include_str!("../assets/glossary.css")),
+        "space.html" => (
+            "text/html; charset=utf-8",
+            include_str!("../assets/space.html"),
+        ),
+        "space.js" => ("text/javascript", include_str!("../assets/space.js")),
+        "space.css" => ("text/css", include_str!("../assets/space.css")),
+        "daily-rail.js" => ("text/javascript", include_str!("../assets/daily-rail.js")),
         "daily-helpers.js" => (
             "text/javascript",
             include_str!("../assets/daily-helpers.js"),
@@ -5421,6 +6800,13 @@ async fn dashboard_asset(AxumPath(name): AxumPath<String>) -> Response {
             include_str!("../assets/daily-history.js"),
         ),
         "daily.css" => ("text/css", include_str!("../assets/daily.css")),
+        "glossary.js" => ("text/javascript", include_str!("../assets/glossary.js")),
+        "shell.js" => ("text/javascript", include_str!("../assets/shell.js")),
+        "shell.css" => ("text/css", include_str!("../assets/shell.css")),
+        "claude-code-log-inbox.py" => (
+            "text/x-python; charset=utf-8",
+            include_str!("../assets/claude-code-log-inbox.py"),
+        ),
         _ => return StatusCode::NOT_FOUND.into_response(),
     };
     (
@@ -5561,16 +6947,61 @@ mod knowledge_destination_tests {
         );
     }
 
+    #[test]
+    fn old_settings_and_dashboard_links_redirect_to_the_settings_page() {
+        let q = |pairs: &[(&str, &str)]| {
+            pairs
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                .collect::<std::collections::HashMap<_, _>>()
+        };
+        assert_eq!(
+            super::settings_redirect(&q(&[("view", "settings")])).as_deref(),
+            Some("/settings?section=agents")
+        );
+        assert_eq!(
+            super::settings_redirect(&q(&[("view", "settings"), ("section", "destination")]))
+                .as_deref(),
+            Some("/settings?section=sync")
+        );
+        assert_eq!(
+            super::settings_redirect(&q(&[("view", "settings"), ("section", "generation")]))
+                .as_deref(),
+            Some("/settings?section=draft")
+        );
+        assert_eq!(
+            super::settings_redirect(&q(&[("view", "dashboard")])).as_deref(),
+            Some("/settings?section=overview")
+        );
+        assert_eq!(super::settings_redirect(&q(&[("view", "knowledge")])), None);
+        assert_eq!(
+            super::settings_redirect(&q(&[("date", "2026-09-08")])),
+            None
+        );
+    }
+
     #[tokio::test]
     async fn dashboard_assets_are_embedded_and_explicitly_allowlisted() {
         for (name, content_type) in [
             ("daily.js", "text/javascript"),
             ("daily-navigation.js", "text/javascript"),
             ("daily-helpers.js", "text/javascript"),
+            ("daily-rail.js", "text/javascript"),
             ("daily-recap.js", "text/javascript"),
+            ("quick-add.js", "text/javascript"),
+            ("time-report.js", "text/javascript"),
+            ("time-report.css", "text/css"),
+            ("glossary.css", "text/css"),
+            ("space.html", "text/html; charset=utf-8"),
+            ("space.js", "text/javascript"),
+            ("space.css", "text/css"),
             ("daily-references.js", "text/javascript"),
             ("daily-settings.js", "text/javascript"),
             ("daily.css", "text/css"),
+            ("glossary.js", "text/javascript"),
+            ("shell.js", "text/javascript"),
+            ("shell.css", "text/css"),
+            ("claude-code-log-inbox.py", "text/x-python; charset=utf-8"),
         ] {
             let response = super::dashboard_asset(axum::extract::Path(name.to_owned())).await;
             assert_eq!(response.status(), axum::http::StatusCode::OK);
@@ -5874,6 +7305,84 @@ mod knowledge_destination_tests {
             })
             .unwrap();
         (state, profile, date)
+    }
+
+    #[tokio::test]
+    async fn month_summary_and_latest_report_serve_the_rail_and_footer() {
+        let (state, _profile, _date) = generation_test_state();
+        let credentials = generate_session_credentials();
+        state
+            .store
+            .create_dashboard_session(
+                &credentials,
+                &["logs:read".into()],
+                Utc::now(),
+                Duration::hours(1),
+                Duration::hours(1),
+            )
+            .unwrap();
+        let cookie = format!("log_inbox_session={}", credentials.session_token);
+        let app = build_router(state);
+        for uri in ["/api/v2/daily-months/2026-09", "/api/v2/activity/latest"] {
+            assert_eq!(
+                json_response(app.clone(), "GET", uri, json!({}), None, None)
+                    .await
+                    .status(),
+                StatusCode::UNAUTHORIZED
+            );
+        }
+        let month = response_json(
+            json_response(
+                app.clone(),
+                "GET",
+                "/api/v2/daily-months/2026-09",
+                json!({}),
+                Some(&cookie),
+                None,
+            )
+            .await,
+        )
+        .await;
+        let days = month["days"].as_array().unwrap();
+        assert_eq!(days.len(), 30);
+        let busy = days
+            .iter()
+            .find(|day| day["local_date"] == "2026-09-09")
+            .unwrap();
+        assert_eq!(busy["event_count"], 1);
+        let quiet = days
+            .iter()
+            .find(|day| day["local_date"] == "2026-09-10")
+            .unwrap();
+        assert_eq!(quiet["event_count"], 0);
+        assert_eq!(
+            json_response(
+                app.clone(),
+                "GET",
+                "/api/v2/daily-months/2026-13",
+                json!({}),
+                Some(&cookie),
+                None
+            )
+            .await
+            .status(),
+            StatusCode::BAD_REQUEST
+        );
+        // The fixture event was received just now, so the footer has a time.
+        let latest = response_json(
+            json_response(
+                app,
+                "GET",
+                "/api/v2/activity/latest",
+                json!({}),
+                Some(&cookie),
+                None,
+            )
+            .await,
+        )
+        .await;
+        assert!(latest["latest_received_at"].is_string());
+        assert!(latest["server_now"].is_string());
     }
 
     #[tokio::test]
@@ -8607,6 +10116,667 @@ mod knowledge_destination_tests {
     }
 
     #[tokio::test]
+    async fn space_tree_grows_on_ingest_and_merge_is_undoable() {
+        let (state, _profile, _date) = generation_test_state();
+        let now = Utc::now();
+        for (offset, product, feature) in [
+            (20, "Sweet Forms", Some("Builder")),
+            (10, "SweetForms", None),
+        ] {
+            let mut meta = json!({"product": product, "repo": "SweetOne", "session_id": "s1"});
+            if let Some(feature) = feature {
+                meta["feature"] = json!(feature);
+            }
+            state
+                .store
+                .insert_event(log_inbox_core::models::LogEventInput {
+                    source: "codex/test".into(),
+                    level: None,
+                    timestamp: Some(now - Duration::minutes(offset)),
+                    message: "Added validation messages. More text".into(),
+                    metadata: Some(serde_json::from_value(meta).unwrap()),
+                    fingerprint: None,
+                })
+                .unwrap();
+        }
+        let credentials = generate_session_credentials();
+        state
+            .store
+            .create_dashboard_session(
+                &credentials,
+                &["logs:read".into(), "settings:write".into()],
+                Utc::now(),
+                Duration::hours(1),
+                Duration::hours(1),
+            )
+            .unwrap();
+        let cookie = format!("log_inbox_session={}", credentials.session_token);
+        let csrf = credentials.csrf_token.clone();
+        let app = build_router(state.clone());
+
+        let anonymous =
+            json_response(app.clone(), "GET", "/api/v2/space", json!({}), None, None).await;
+        assert_eq!(anonymous.status(), StatusCode::UNAUTHORIZED);
+
+        let tree = json_response(
+            app.clone(),
+            "GET",
+            "/api/v2/space",
+            json!({}),
+            Some(&cookie),
+            None,
+        )
+        .await;
+        assert_eq!(tree.status(), StatusCode::OK);
+        let tree = response_json(tree).await;
+        let nodes = tree["nodes"].as_array().unwrap();
+        let find = |name: &str| nodes.iter().find(|n| n["name"] == name).unwrap().clone();
+        let forms = find("Sweet Forms");
+        let variant = find("SweetForms");
+        assert_eq!(find("Builder")["parent_id"], forms["id"]);
+        assert_eq!(forms["kind"], "product");
+        assert_eq!(forms["is_new"], true);
+        assert!(forms["last_activity"].is_string());
+        assert_eq!(tree["variant_hints"][0]["variant_id"], variant["id"]);
+        assert_eq!(tree["variant_hints"][0]["target_id"], forms["id"]);
+        assert!(forms["minutes_this_week"].as_i64().unwrap() >= 0);
+
+        let detail = json_response(
+            app.clone(),
+            "GET",
+            &format!("/api/v2/space/{}", forms["id"]),
+            json!({}),
+            Some(&cookie),
+            None,
+        )
+        .await;
+        assert_eq!(detail.status(), StatusCode::OK);
+        let detail = response_json(detail).await;
+        assert_eq!(detail["summary"][0], "Added validation messages.");
+        assert_eq!(detail["repos"][0], "SweetOne");
+        assert_eq!(detail["children"][0]["name"], "Builder");
+        let missing = json_response(
+            app.clone(),
+            "GET",
+            "/api/v2/space/9999",
+            json!({}),
+            Some(&cookie),
+            None,
+        )
+        .await;
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+
+        // Writes need the CSRF token.
+        let body = json!({"action":"merge","node_id":variant["id"],"target_id":forms["id"]});
+        let no_csrf = json_response(
+            app.clone(),
+            "POST",
+            "/api/v2/space/tidy",
+            body.clone(),
+            Some(&cookie),
+            None,
+        )
+        .await;
+        assert_eq!(no_csrf.status(), StatusCode::FORBIDDEN);
+        let merged = json_response(
+            app.clone(),
+            "POST",
+            "/api/v2/space/tidy",
+            body,
+            Some(&cookie),
+            Some(&csrf),
+        )
+        .await;
+        assert_eq!(merged.status(), StatusCode::OK);
+        let tidy_id = response_json(merged).await["tidy_id"].clone();
+        let after = response_json(
+            json_response(
+                app.clone(),
+                "GET",
+                "/api/v2/space",
+                json!({}),
+                Some(&cookie),
+                None,
+            )
+            .await,
+        )
+        .await;
+        assert!(
+            after["nodes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|n| n["name"] != "SweetForms")
+        );
+        assert!(after["variant_hints"].as_array().unwrap().is_empty());
+        let log = response_json(
+            json_response(
+                app.clone(),
+                "GET",
+                "/api/v2/space/tidy?limit=10",
+                json!({}),
+                Some(&cookie),
+                None,
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(
+            log["tidy"][0]["text"],
+            "Merged \"SweetForms\" into Sweet Forms"
+        );
+
+        let undo_path = format!("/api/v2/space/tidy/{tidy_id}/undo");
+        let undo = json_response(
+            app.clone(),
+            "POST",
+            &undo_path,
+            json!({}),
+            Some(&cookie),
+            Some(&csrf),
+        )
+        .await;
+        assert_eq!(undo.status(), StatusCode::OK);
+        let again = json_response(
+            app.clone(),
+            "POST",
+            &undo_path,
+            json!({}),
+            Some(&cookie),
+            Some(&csrf),
+        )
+        .await;
+        assert_eq!(again.status(), StatusCode::BAD_REQUEST);
+        let restored = response_json(
+            json_response(
+                app.clone(),
+                "GET",
+                "/api/v2/space",
+                json!({}),
+                Some(&cookie),
+                None,
+            )
+            .await,
+        )
+        .await;
+        assert!(
+            restored["nodes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|n| n["name"] == "SweetForms")
+        );
+
+        // Ingest never fails for a bad tidy, and the agent setup text lists the tree.
+        let bad = json_response(
+            app.clone(),
+            "POST",
+            "/api/v2/space/tidy",
+            json!({"action":"rename","node_id":forms["id"],"name":"  "}),
+            Some(&cookie),
+            Some(&csrf),
+        )
+        .await;
+        assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
+        let page = super::space_page().await;
+        assert_eq!(page.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn space_pages_can_be_written_moved_folded_and_restored() {
+        let (state, _profile, _date) = generation_test_state();
+        let now = Utc::now();
+        for (offset, feature, repo) in [
+            (30, "Login", "R1"),
+            (20, "Login", "R1"),
+            (10, "Authentication", "R2"),
+        ] {
+            state
+                .store
+                .insert_event(log_inbox_core::models::LogEventInput {
+                    source: "codex/test".into(),
+                    level: None,
+                    timestamp: Some(now - Duration::minutes(offset)),
+                    message: "Fixed the thing. More".into(),
+                    metadata: Some(
+                        serde_json::from_value(json!({
+                            "product": "Forms", "feature": feature, "repo": repo, "session_id": "s"
+                        }))
+                        .unwrap(),
+                    ),
+                    fingerprint: None,
+                })
+                .unwrap();
+        }
+        let credentials = generate_session_credentials();
+        state
+            .store
+            .create_dashboard_session(
+                &credentials,
+                &["logs:read".into(), "settings:write".into()],
+                Utc::now(),
+                Duration::hours(1),
+                Duration::hours(1),
+            )
+            .unwrap();
+        let cookie = format!("log_inbox_session={}", credentials.session_token);
+        let csrf = credentials.csrf_token.clone();
+        let app = build_router(state.clone());
+        let get = |path: String| {
+            let app = app.clone();
+            let cookie = cookie.clone();
+            async move {
+                let r = json_response(app, "GET", &path, json!({}), Some(&cookie), None).await;
+                (r.status(), response_json(r).await)
+            }
+        };
+        let send = |method: &'static str, path: String, body: Value, token: Option<String>| {
+            let app = app.clone();
+            let cookie = cookie.clone();
+            async move {
+                let r =
+                    json_response(app, method, &path, body, Some(&cookie), token.as_deref()).await;
+                (r.status(), response_json(r).await)
+            }
+        };
+        let tree = get("/api/v2/space".into()).await.1;
+        let nodes = tree["nodes"].as_array().unwrap();
+        let find = |name: &str| nodes.iter().find(|n| n["name"] == name).unwrap().clone();
+        let (forms, login, auth) = (find("Forms"), find("Login"), find("Authentication"));
+        assert_eq!(login["origin"], "agent");
+        assert_eq!(login["has_body"], false);
+        assert_eq!(login["old"], false);
+        assert!(tree["fresh"].as_array().unwrap().contains(&forms["id"]));
+
+        // Writing needs CSRF; the first real save turns an agent page into a written one.
+        let id = login["id"].as_i64().unwrap();
+        let detail = get(format!("/api/v2/space/{id}")).await.1;
+        assert_eq!(detail["recent"][0]["repo"], "R1");
+        assert_eq!(detail["recent"][0]["outcome"], "Fixed the thing. More.");
+        assert_eq!(detail["has_history"], false);
+        let stamp = detail["node"]["updated_at"].as_str().unwrap().to_owned();
+        let body_path = format!("/api/v2/space/{id}/body");
+        let nocsrf = send(
+            "PUT",
+            body_path.clone(),
+            json!({"body_md": "Hi", "base_updated_at": stamp}),
+            None,
+        )
+        .await;
+        assert_eq!(nocsrf.0, StatusCode::FORBIDDEN);
+        let saved = send(
+            "PUT",
+            body_path.clone(),
+            json!({"body_md": "See [[Authentication]]", "base_updated_at": stamp}),
+            Some(csrf.clone()),
+        )
+        .await;
+        assert_eq!(saved.0, StatusCode::OK);
+        assert_eq!(saved.1["converted"], true);
+        let stale = send(
+            "PUT",
+            body_path.clone(),
+            json!({"body_md": "Other", "base_updated_at": stamp}),
+            Some(csrf.clone()),
+        )
+        .await;
+        assert_eq!(stale.0, StatusCode::CONFLICT);
+        let stamp = saved.1["updated_at"].as_str().unwrap().to_owned();
+        let big = send(
+            "PUT",
+            body_path.clone(),
+            json!({"body_md": "x".repeat(200 * 1024 + 1), "base_updated_at": stamp}),
+            Some(csrf.clone()),
+        )
+        .await;
+        assert_eq!(big.0, StatusCode::BAD_REQUEST);
+        let again = send(
+            "PUT",
+            body_path.clone(),
+            json!({"body_md": "Rewritten", "base_updated_at": stamp}),
+            Some(csrf.clone()),
+        )
+        .await;
+        assert_eq!(again.1["converted"], false);
+
+        // History and restore.
+        let history = get(format!("/api/v2/space/{id}/history?limit=3")).await.1;
+        assert_eq!(history["history"].as_array().unwrap().len(), 1);
+        assert_eq!(history["history"][0]["preview"], "See [[Authentication]]");
+        let rev = history["history"][0]["id"].as_i64().unwrap();
+        let restored = send(
+            "POST",
+            format!("/api/v2/space/{id}/history/{rev}/restore"),
+            json!({}),
+            Some(csrf.clone()),
+        )
+        .await;
+        assert_eq!(restored.0, StatusCode::OK);
+        assert_eq!(restored.1["body_md"], "See [[Authentication]]");
+        let missing = send(
+            "POST",
+            format!("/api/v2/space/{id}/history/99999/restore"),
+            json!({}),
+            Some(csrf.clone()),
+        )
+        .await;
+        assert_eq!(missing.0, StatusCode::BAD_REQUEST);
+
+        // Linked from, and the tree now shows the written page.
+        let detail = get(format!("/api/v2/space/{}", auth["id"])).await.1;
+        assert_eq!(detail["linked_from"], json!([{"id": id, "name": "Login"}]));
+        let tree = get("/api/v2/space".into()).await.1;
+        let row = tree["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|n| n["id"] == login["id"])
+            .unwrap()
+            .clone();
+        assert_eq!(
+            (row["origin"].as_str(), row["has_body"].as_bool()),
+            (Some("written"), Some(true))
+        );
+
+        // New pages: unique names per parent.
+        let one = send(
+            "POST",
+            "/api/v2/space/nodes".into(),
+            json!({"parent_id": forms["id"], "name": ""}),
+            Some(csrf.clone()),
+        )
+        .await;
+        assert_eq!(one.0, StatusCode::OK);
+        assert_eq!(one.1["name"], "Untitled");
+        let two = send(
+            "POST",
+            "/api/v2/space/nodes".into(),
+            json!({"parent_id": forms["id"]}),
+            Some(csrf.clone()),
+        )
+        .await;
+        assert_eq!(two.1["name"], "Untitled 2");
+        let nocsrf = send(
+            "POST",
+            "/api/v2/space/nodes".into(),
+            json!({"parent_id": null}),
+            None,
+        )
+        .await;
+        assert_eq!(nocsrf.0, StatusCode::FORBIDDEN);
+
+        // Move under a deep page; cycles are refused; fold goes back up.
+        let inner = one.1["id"].clone();
+        let cycle = send(
+            "POST",
+            "/api/v2/space/tidy".into(),
+            json!({"action": "move", "node_id": forms["id"], "parent_id": inner}),
+            Some(csrf.clone()),
+        )
+        .await;
+        assert_eq!(cycle.0, StatusCode::CONFLICT);
+        let moved = send(
+            "POST",
+            "/api/v2/space/tidy".into(),
+            json!({"action": "move", "node_id": auth["id"], "parent_id": inner}),
+            Some(csrf.clone()),
+        )
+        .await;
+        assert_eq!(moved.0, StatusCode::OK);
+        let tree = get("/api/v2/space".into()).await.1;
+        let row = tree["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|n| n["id"] == auth["id"])
+            .unwrap()
+            .clone();
+        assert_eq!(
+            (row["parent_id"].clone(), row["origin"].as_str()),
+            (inner.clone(), Some("written"))
+        );
+        let undone = send(
+            "POST",
+            format!("/api/v2/space/tidy/{}/undo", moved.1["tidy_id"]),
+            json!({}),
+            Some(csrf.clone()),
+        )
+        .await;
+        assert_eq!(undone.0, StatusCode::OK);
+        let folded = send(
+            "POST",
+            "/api/v2/space/tidy".into(),
+            json!({"action": "fold", "node_id": inner}),
+            Some(csrf.clone()),
+        )
+        .await;
+        assert_eq!(folded.0, StatusCode::OK);
+        let top = send(
+            "POST",
+            "/api/v2/space/nodes".into(),
+            json!({"parent_id": null, "name": "Notes"}),
+            Some(csrf.clone()),
+        )
+        .await;
+        let nothing = send(
+            "POST",
+            "/api/v2/space/tidy".into(),
+            json!({"action": "fold", "node_id": top.1["id"]}),
+            Some(csrf.clone()),
+        )
+        .await;
+        assert_eq!(nothing.0, StatusCode::CONFLICT);
+
+        // Remove hides a page; it is listed as removed and restores via undo.
+        let removed = send(
+            "POST",
+            "/api/v2/space/tidy".into(),
+            json!({"action": "remove", "node_id": top.1["id"], "ignore": true}),
+            Some(csrf.clone()),
+        )
+        .await;
+        assert_eq!(removed.0, StatusCode::OK);
+        let tree = get("/api/v2/space".into()).await.1;
+        assert!(
+            !tree["nodes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|n| n["id"] == top.1["id"])
+        );
+        let list = get("/api/v2/space/removed".into()).await.1;
+        assert_eq!(list["removed"][0]["node_id"], top.1["id"]);
+        assert_eq!(list["removed"][0]["ignored"], true);
+        let back = send(
+            "POST",
+            format!("/api/v2/space/tidy/{}/undo", list["removed"][0]["tidy_id"]),
+            json!({}),
+            Some(csrf.clone()),
+        )
+        .await;
+        assert_eq!(back.0, StatusCode::OK);
+        let list = get("/api/v2/space/removed".into()).await.1;
+        assert_eq!(list["removed"], json!([]));
+
+        // Suggestions: the agent page twin of a curated page, until dismissed.
+        let curated = send(
+            "POST",
+            "/api/v2/space/nodes".into(),
+            json!({"parent_id": null, "name": "Authentication"}),
+            Some(csrf.clone()),
+        )
+        .await;
+        let sugg = get("/api/v2/space/suggestions".into()).await.1;
+        assert_eq!(
+            sugg["suggestions"],
+            json!([{
+                "kind": "merge", "src_id": auth["id"], "src_name": "Authentication",
+                "dst_id": curated.1["id"], "dst_name": "Authentication",
+            }])
+        );
+        let dismissed = send(
+            "POST",
+            "/api/v2/space/hints/dismiss".into(),
+            json!({"variant_id": auth["id"], "target_id": curated.1["id"]}),
+            Some(csrf.clone()),
+        )
+        .await;
+        assert_eq!(dismissed.0, StatusCode::OK);
+        let sugg = get("/api/v2/space/suggestions".into()).await.1;
+        assert!(sugg["suggestions"].as_array().unwrap().is_empty());
+        let anon = json_response(
+            app.clone(),
+            "GET",
+            "/api/v2/space/suggestions",
+            json!({}),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(anon.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn space_import_needs_auth_csrf_and_a_notes_folder() {
+        let (state, profile, _date) = generation_test_state();
+        let credentials = generate_session_credentials();
+        state
+            .store
+            .create_dashboard_session(
+                &credentials,
+                &["logs:read".into(), "settings:write".into()],
+                Utc::now(),
+                Duration::hours(1),
+                Duration::hours(1),
+            )
+            .unwrap();
+        let cookie = format!("log_inbox_session={}", credentials.session_token);
+        let csrf = credentials.csrf_token.clone();
+        let app = build_router(state.clone());
+        let path = "/api/v2/space/import";
+
+        let anonymous = json_response(app.clone(), "POST", path, json!({}), None, None).await;
+        assert_eq!(anonymous.status(), StatusCode::UNAUTHORIZED);
+        let no_csrf =
+            json_response(app.clone(), "POST", path, json!({}), Some(&cookie), None).await;
+        assert_eq!(no_csrf.status(), StatusCode::FORBIDDEN);
+        let none = json_response(
+            app.clone(),
+            "POST",
+            path,
+            json!({}),
+            Some(&cookie),
+            Some(&csrf),
+        )
+        .await;
+        assert_eq!(none.status(), StatusCode::CONFLICT);
+        let none = response_json(none).await;
+        assert_eq!(none["code"], "vault_not_connected");
+        let tree = response_json(
+            json_response(
+                app.clone(),
+                "GET",
+                "/api/v2/space",
+                json!({}),
+                Some(&cookie),
+                None,
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(tree["import"]["vault_connected"], false);
+
+        // With a mounted vault the import runs and Space shows the notes.
+        let vault =
+            std::env::temp_dir().join(format!("log-inbox-api-vault-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(vault.join("03 Products/Alpha")).unwrap();
+        std::fs::write(
+            vault.join("03 Products/Alpha/Alpha.md"),
+            "# Alpha\n[[Beta]]",
+        )
+        .unwrap();
+        std::fs::write(vault.join("03 Products/Alpha/Beta.md"), "Beta").unwrap();
+        let mut mounted = state.clone();
+        mounted.workspace = InspectedWorkspace::inspect(&vault).unwrap();
+        mounted
+            .store
+            .save_active_workspace_profile(
+                mounted.workspace.root_binding(),
+                "UTC",
+                "Work Log",
+                "{date}.md",
+                None,
+                "markdown",
+                Some((&profile.id, profile.updated_at)),
+            )
+            .unwrap();
+        let app = build_router(mounted);
+        let tree = response_json(
+            json_response(
+                app.clone(),
+                "GET",
+                "/api/v2/space",
+                json!({}),
+                Some(&cookie),
+                None,
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(tree["import"]["vault_connected"], true);
+        assert_eq!(tree["import"]["has_run"], false);
+        let done = json_response(
+            app.clone(),
+            "POST",
+            path,
+            json!({}),
+            Some(&cookie),
+            Some(&csrf),
+        )
+        .await;
+        assert_eq!(done.status(), StatusCode::OK);
+        assert_eq!(response_json(done).await["notes"], 2);
+        let tree = response_json(
+            json_response(
+                app.clone(),
+                "GET",
+                "/api/v2/space",
+                json!({}),
+                Some(&cookie),
+                None,
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(tree["import"]["has_run"], true);
+        let alpha = tree["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|n| n["name"] == "alpha")
+            .unwrap()
+            .clone();
+        let detail = response_json(
+            json_response(
+                app,
+                "GET",
+                &format!("/api/v2/space/{}", alpha["id"]),
+                json!({}),
+                Some(&cookie),
+                None,
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(detail["node"]["body_md"], "# Alpha\n[[Beta]]");
+        assert_eq!(
+            detail["node"]["source_note_path"],
+            "03 Products/Alpha/Alpha.md"
+        );
+        let _ = std::fs::remove_dir_all(vault);
+    }
+
+    #[tokio::test]
     async fn agent_guidance_reports_coverage_and_evidence_corrections_preserve_ingest() {
         let (state, profile, date) = generation_test_state();
         let first = state
@@ -8673,6 +10843,286 @@ mod knowledge_destination_tests {
                 .any(|item| item["field"] == "task_id")
         );
         assert!(guidance["snippet"].as_str().unwrap().contains("task_id"));
+
+        let unauthenticated = json_response(
+            app.clone(),
+            "GET",
+            "/api/v2/settings/agent-connections",
+            json!({}),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(unauthenticated.status(), StatusCode::UNAUTHORIZED);
+        let connections = json_response(
+            app.clone(),
+            "GET",
+            "/api/v2/settings/agent-connections",
+            json!({}),
+            Some(&cookie),
+            None,
+        )
+        .await;
+        assert_eq!(connections.status(), StatusCode::OK);
+        let connections = response_json(connections).await;
+        let report_path = "/api/v2/time-report?from=2026-11-01&to=2026-11-30&weekdays_only=true&exclude_projects=log-inbox";
+        let locked = json_response(app.clone(), "GET", report_path, json!({}), None, None).await;
+        assert_eq!(locked.status(), StatusCode::UNAUTHORIZED);
+        let report = json_response(
+            app.clone(),
+            "GET",
+            report_path,
+            json!({}),
+            Some(&cookie),
+            None,
+        )
+        .await;
+        assert_eq!(report.status(), StatusCode::OK);
+        let report = response_json(report).await;
+        assert_eq!(report["filters"]["exclude_projects"], json!(["log-inbox"]));
+        assert_eq!(report["idle_gap_minutes"], 30);
+        let too_long = json_response(
+            app.clone(),
+            "GET",
+            "/api/v2/time-report?from=2026-10-01&to=2026-11-30",
+            json!({}),
+            Some(&cookie),
+            None,
+        )
+        .await;
+        assert_eq!(too_long.status(), StatusCode::BAD_REQUEST);
+        let unsafe_override = json_response(
+            app.clone(),
+            "PUT",
+            "/api/v2/time-report/override",
+            json!({"date": "2026-11-04", "key": "app\u{1f}", "minutes": 90}),
+            Some(&cookie),
+            None,
+        )
+        .await;
+        assert_eq!(unsafe_override.status(), StatusCode::FORBIDDEN);
+
+        // Quick add: needs CSRF, rejects unclear lines, counts in the report, undoes.
+        let line =
+            json!({"line": "[Sweet Quick › Onboarding › Calls] customer call 1h30 yesterday"});
+        let no_csrf = json_response(
+            app.clone(),
+            "POST",
+            "/api/v2/manual-entries",
+            line.clone(),
+            Some(&cookie),
+            None,
+        )
+        .await;
+        assert_eq!(no_csrf.status(), StatusCode::FORBIDDEN);
+        let unclear = json_response(
+            app.clone(),
+            "POST",
+            "/api/v2/manual-entries",
+            json!({"line": "sprint 5"}),
+            Some(&cookie),
+            Some(&credentials.csrf_token),
+        )
+        .await;
+        assert_eq!(unclear.status(), StatusCode::BAD_REQUEST);
+        let two = json_response(
+            app.clone(),
+            "POST",
+            "/api/v2/manual-entries",
+            json!({"line": "call 45m then 1h"}),
+            Some(&cookie),
+            Some(&credentials.csrf_token),
+        )
+        .await;
+        assert_eq!(two.status(), StatusCode::BAD_REQUEST);
+        let added = json_response(
+            app.clone(),
+            "POST",
+            "/api/v2/manual-entries",
+            line,
+            Some(&cookie),
+            Some(&credentials.csrf_token),
+        )
+        .await;
+        assert_eq!(added.status(), StatusCode::OK);
+        let added = response_json(added).await;
+        let event_id = added["event_id"].as_str().unwrap().to_owned();
+        assert_eq!(added["entry"]["minutes"], 90);
+        let entry_date = added["entry"]["date"].as_str().unwrap().to_owned();
+        let stored = state
+            .store
+            .get_events_by_ids(std::slice::from_ref(&event_id))
+            .unwrap();
+        assert_eq!(stored[0].source, "owner/manual");
+        assert_eq!(stored[0].metadata["product"], "Sweet Quick");
+        assert_eq!(stored[0].metadata["feature"], "Calls");
+        assert_eq!(stored[0].metadata["manual_minutes"], 90);
+        let day_path = format!("/api/v2/time-report?from={entry_date}&to={entry_date}");
+        let day = json_response(
+            app.clone(),
+            "GET",
+            &day_path,
+            json!({}),
+            Some(&cookie),
+            None,
+        )
+        .await;
+        let day = response_json(day).await;
+        let rows = day["days"][0]["rows"].as_array().unwrap();
+        let manual = rows.iter().find(|row| row["manual"] == true).unwrap();
+        assert_eq!(manual["observed_minutes"], 90);
+        assert_eq!(manual["project"], "Sweet Quick");
+        let csv_path = format!("{day_path}&format=csv");
+        let csv = json_response(
+            app.clone(),
+            "GET",
+            &csv_path,
+            json!({}),
+            Some(&cookie),
+            None,
+        )
+        .await;
+        let csv = String::from_utf8(
+            axum::body::to_bytes(csv.into_body(), usize::MAX)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(
+            csv.contains("Sweet Quick") && csv.contains(",1.50,manual,"),
+            "{csv}"
+        );
+        let undo_path = format!("/api/v2/manual-entries/{event_id}");
+        let denied = json_response(
+            app.clone(),
+            "DELETE",
+            &undo_path,
+            json!({}),
+            Some(&cookie),
+            None,
+        )
+        .await;
+        assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+        let undone = json_response(
+            app.clone(),
+            "DELETE",
+            &undo_path,
+            json!({}),
+            Some(&cookie),
+            Some(&credentials.csrf_token),
+        )
+        .await;
+        assert_eq!(undone.status(), StatusCode::OK);
+        let again = json_response(
+            app.clone(),
+            "DELETE",
+            &undo_path,
+            json!({}),
+            Some(&cookie),
+            Some(&credentials.csrf_token),
+        )
+        .await;
+        assert_eq!(again.status(), StatusCode::NOT_FOUND);
+        let day = json_response(
+            app.clone(),
+            "GET",
+            &day_path,
+            json!({}),
+            Some(&cookie),
+            None,
+        )
+        .await;
+        let day = response_json(day).await;
+        assert!(!day.to_string().contains("manual\":true"));
+        // A note without a duration: stored, listed for the day, counts no hours.
+        let note = json_response(
+            app.clone(),
+            "POST",
+            "/api/v2/manual-entries",
+            json!({"line": "[Sweet Quick] pricing idea for sprint 5", "date": "2026-11-04", "note": true}),
+            Some(&cookie),
+            Some(&credentials.csrf_token),
+        )
+        .await;
+        assert_eq!(note.status(), StatusCode::OK);
+        let note = response_json(note).await;
+        assert!(note["entry"]["minutes"].is_null());
+        let note_id = note["event_id"].as_str().unwrap().to_owned();
+        let stored = state
+            .store
+            .get_events_by_ids(std::slice::from_ref(&note_id))
+            .unwrap();
+        assert!(stored[0].metadata.get("manual_minutes").is_none());
+        assert_eq!(stored[0].metadata["manual_date"], "2026-11-04");
+        let report = json_response(
+            app.clone(),
+            "GET",
+            "/api/v2/time-report?from=2026-11-04&to=2026-11-04",
+            json!({}),
+            Some(&cookie),
+            None,
+        )
+        .await;
+        assert!(
+            !response_json(report)
+                .await
+                .to_string()
+                .contains("pricing idea")
+        );
+        let daily = json_response(
+            app.clone(),
+            "GET",
+            "/api/v2/daily/2026-11-04",
+            json!({}),
+            Some(&cookie),
+            None,
+        )
+        .await;
+        assert_eq!(daily.status(), StatusCode::OK);
+        let daily = response_json(daily).await;
+        assert_eq!(daily["owner_notes"][0]["id"], note_id.as_str());
+        assert!(daily["owner_notes"][0]["minutes"].is_null());
+        assert_eq!(
+            daily["owner_notes"][0]["space_path"][0]["name"],
+            "Sweet Quick"
+        );
+        assert!(
+            !daily["automated_evidence"]["events"]
+                .to_string()
+                .contains("owner/manual")
+        );
+        let gone = json_response(
+            app.clone(),
+            "DELETE",
+            &format!("/api/v2/manual-entries/{note_id}"),
+            json!({}),
+            Some(&cookie),
+            Some(&credentials.csrf_token),
+        )
+        .await;
+        assert_eq!(gone.status(), StatusCode::OK);
+        let agent_event = json_response(
+            app.clone(),
+            "DELETE",
+            &format!("/api/v2/manual-entries/{}", first.id),
+            json!({}),
+            Some(&cookie),
+            Some(&credentials.csrf_token),
+        )
+        .await;
+        assert_eq!(agent_event.status(), StatusCode::BAD_REQUEST);
+        let agents = connections["agents"].as_array().unwrap();
+        assert_eq!(
+            agents
+                .iter()
+                .map(|agent| agent["id"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            ["claude_code", "codex", "other"]
+        );
+        let text = connections.to_string();
+        assert!(text.contains("LOG_INBOX_API_KEY") && text.contains("{{INGEST_URL}}"));
+        assert!(!text.contains(&credentials.session_token));
 
         let saved = json_response(
             app.clone(),
@@ -9631,5 +12081,96 @@ mod knowledge_destination_tests {
         assert_eq!(effective.start_utc, stockholm.start_utc);
         assert_eq!(effective.end_utc, stockholm.end_utc);
         assert_eq!(effective.destination_path, frozen.destination_path);
+    }
+}
+
+#[cfg(test)]
+mod hook_tests {
+    use std::{path::PathBuf, process::Command};
+
+    fn on_path(program: &str) -> bool {
+        Command::new(program)
+            .arg("--version")
+            .output()
+            .map(|out| out.status.success())
+            .unwrap_or(false)
+    }
+
+    fn run(dir: &PathBuf, program: &str, args: &[&str]) -> String {
+        let out = Command::new(program)
+            .current_dir(dir)
+            .args(args)
+            .output()
+            .unwrap_or_else(|err| panic!("failed to run {program}: {err}"));
+        assert!(
+            out.status.success(),
+            "{program} {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    }
+
+    #[test]
+    fn hook_reports_main_repo_name_for_a_linked_worktree() {
+        if !on_path("git") || !on_path("python3") {
+            return;
+        }
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let root = std::env::temp_dir().join(format!(
+            "log-inbox-hook-test-{}-{nanos}",
+            std::process::id()
+        ));
+        let main_repo = root.join("mainrepo");
+        std::fs::create_dir_all(&main_repo).expect("create temp repo dir");
+
+        run(&main_repo, "git", &["init", "-q"]);
+        run(
+            &main_repo,
+            "git",
+            &[
+                "-c",
+                "user.email=test@example.invalid",
+                "-c",
+                "user.name=Test",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "init",
+            ],
+        );
+        let worktree = root.join("wt-feature");
+        run(
+            &main_repo,
+            "git",
+            &["worktree", "add", "-q", worktree.to_str().unwrap()],
+        );
+
+        let hook = format!(
+            "{}/assets/claude-code-log-inbox.py",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        let script = r#"
+import importlib.util, sys
+spec = importlib.util.spec_from_file_location("hook", sys.argv[1])
+module = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(module)
+repo, worktree = module.git_identity(sys.argv[2])
+print(repo)
+print(worktree)
+"#;
+        let out = run(
+            &root,
+            "python3",
+            &["-c", script, &hook, worktree.to_str().unwrap()],
+        );
+        let _ = std::fs::remove_dir_all(&root);
+
+        let mut lines = out.lines();
+        assert_eq!(lines.next(), Some("mainrepo"));
+        assert_eq!(lines.next(), Some("wt-feature"));
     }
 }

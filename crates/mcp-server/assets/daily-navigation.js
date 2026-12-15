@@ -1,4 +1,25 @@
-import { $, validDate, isPlainLinkClick } from "./daily-helpers.js";
+import { $, validDate } from "./daily-helpers.js";
+import { setActive, setRailLabel } from "./shell.js";
+
+// Settings sections are addressed as /settings?section=...; older names still work.
+export const SECTIONS = ["agents", "draft", "sync", "overview", "account"];
+const OLD_SECTIONS = {
+  general: "agents",
+  generation: "draft",
+  preparation: "draft",
+  destination: "sync",
+  dashboard: "overview",
+};
+export const canonicalSection = (section) =>
+  SECTIONS.includes(section) ? section : OLD_SECTIONS[section] || "agents";
+const ROUTE_VIEWS = ["knowledge", "settings"];
+const sectionLabels = {
+  agents: "Agents",
+  draft: "Daily draft",
+  sync: "Markdown sync",
+  overview: "Overview",
+  account: "Account",
+};
 // Navigation owns history and dialog lifecycle, not Daily's form structure.
 export function createNavigation({
   state,
@@ -19,15 +40,12 @@ export function createNavigation({
   const dialogOpeners = new WeakMap();
 
   function routeUrl(route) {
-    const url = new URL(location.href);
-    if (route.date) url.searchParams.set("date", route.date);
-    if (["knowledge", "settings", "dashboard"].includes(route.view))
-      url.searchParams.set("view", route.view);
-    else url.searchParams.delete("view");
     if (route.view === "settings")
-      url.searchParams.set("section", route.section || "general");
-    else url.searchParams.delete("section");
-    return `${url.pathname}${url.search}${url.hash}`;
+      return `/settings?section=${canonicalSection(route.section)}${location.hash}`;
+    const params = new URLSearchParams();
+    if (route.date) params.set("date", route.date);
+    if (route.view === "knowledge") params.set("view", "knowledge");
+    return `/?${params}${location.hash}`;
   }
 
   function currentRoute() {
@@ -103,26 +121,24 @@ export function createNavigation({
     );
   }
 
+  function updateSettingsContext() {
+    $("settings-context").textContent =
+      sectionLabels[state.settingsSection] || "Settings";
+  }
+
   function showView(view) {
-    state.view = ["knowledge", "settings", "dashboard"].includes(view)
-      ? view
-      : "daily";
+    state.view = ROUTE_VIEWS.includes(view) ? view : "daily";
     const knowledge = state.view === "knowledge";
-    const dashboard = state.view === "dashboard";
-    $("dashboard-panel").hidden = !dashboard;
-    $("dashboard-open").setAttribute("aria-pressed", String(dashboard));
     const settings = state.view === "settings";
     $("main-shell").hidden = settings;
     $("settings-page").hidden = !settings;
-    $("home-link").href = state.date
-      ? `?date=${encodeURIComponent(state.date)}`
-      : "/";
-    if (state.view === "daily")
-      $("home-link").setAttribute("aria-current", "page");
-    else $("home-link").removeAttribute("aria-current");
-    $("daily-panel").hidden = knowledge || settings || dashboard;
+    $("rail-daily").hidden = settings;
+    $("rail-settings").hidden = !settings;
+    $("daily-panel").hidden = knowledge || settings;
     $("knowledge-panel").hidden = !knowledge;
-    document.title = `Log Inbox · ${settings ? "Settings" : dashboard ? "Dashboard" : knowledge ? "Reference notes" : "Daily"}`;
+    setActive(settings ? "settings" : knowledge ? "space" : "daily");
+    document.title = `Log Inbox · ${settings ? "Settings" : knowledge ? "Reference notes" : "Daily"}`;
+    setRailLabel(settings ? "Settings sections" : "Pick a day");
   }
 
   function closeVisibleDialogs() {
@@ -135,14 +151,15 @@ export function createNavigation({
     route,
     { fromHistory = false, index = navigationIndex } = {},
   ) {
+    if (route.view === "dashboard")
+      route = { ...route, view: "settings", section: "overview" };
     route = {
       date: route.date || state.date,
-      view: ["knowledge", "settings", "dashboard"].includes(route.view)
-        ? route.view
-        : "daily",
+      view: ROUTE_VIEWS.includes(route.view) ? route.view : "daily",
       dialog: route.dialog || null,
       target: route.target || null,
-      section: route.view === "settings" ? route.section || "general" : null,
+      section:
+        route.view === "settings" ? canonicalSection(route.section) : null,
     };
     if (route.date && !validDate(route.date)) return false;
     if (!canLeave(route)) {
@@ -171,8 +188,10 @@ export function createNavigation({
       getSettings().prepare();
       getSettings().showSection(route.section);
       route.section = state.settingsSection;
+      updateSettingsContext();
     }
-    if (route.view === "dashboard") void getDashboard().load();
+    if (route.view === "settings" && state.settingsSection === "overview")
+      void getDashboard().load();
     if (fromHistory) navigationIndex = index;
     else if (JSON.stringify(previous) !== JSON.stringify(route))
       writeHistory(
@@ -211,9 +230,7 @@ export function createNavigation({
             )
           : route.view === "daily"
             ? $("day-title")
-            : route.view === "dashboard"
-              ? $("dashboard-panel").querySelector("h1")
-              : $("knowledge-panel").querySelector("h1");
+            : $("knowledge-panel").querySelector("h1");
       if (
         route.view === "daily" &&
         previous.view !== "daily" &&
@@ -225,12 +242,10 @@ export function createNavigation({
         (!route.target || route.view !== "daily") &&
         (!previous.dialog || changedDay || previous.view !== route.view)
       ) {
-        if (document.activeElement !== $("settings-section-select")) {
-          heading.tabIndex = -1;
-          heading.focus({ preventScroll: true });
-          if (route.view === "settings")
-            scrollTo({ top: 0, behavior: "instant" });
-        }
+        heading.tabIndex = -1;
+        heading.focus({ preventScroll: true });
+        if (route.view === "settings")
+          scrollTo({ top: 0, behavior: "instant" });
       }
     }
     if (state.date === route.date && state.navigationTarget === route.target)
@@ -247,7 +262,7 @@ export function createNavigation({
         }),
       );
     return (
-      (loaded || route.view === "dashboard") &&
+      (loaded || route.view === "settings") &&
       state.date === route.date &&
       state.view === route.view
     );
@@ -258,6 +273,10 @@ export function createNavigation({
   }
 
   async function selectView(view, updateUrl = true, section = null) {
+    if (view === "dashboard") {
+      view = "settings";
+      section = "overview";
+    }
     if (updateUrl)
       return navigateRoute({
         date: state.date,
@@ -270,8 +289,10 @@ export function createNavigation({
       getSettings().prepare();
       getSettings().showSection(section);
       $("settings-title").focus({ preventScroll: true });
+      updateSettingsContext();
     }
-    if (view === "dashboard") void getDashboard().load();
+    if (view === "settings" && state.settingsSection === "overview")
+      void getDashboard().load();
     writeHistory(currentRoute(), false);
     if (
       state.view === "knowledge" &&
@@ -315,11 +336,6 @@ export function createNavigation({
   }
 
   function installNavigation() {
-    $("home-link").addEventListener("click", (event) => {
-      if (!isPlainLinkClick(event) || !$("login-panel").hidden) return;
-      event.preventDefault();
-      selectView("daily");
-    });
     history.replaceState(
       { logInboxIndex: 0, route: currentRoute() },
       "",
@@ -342,7 +358,10 @@ export function createNavigation({
       const url = new URL(location.href);
       const route = event.state?.route || {
         date: url.searchParams.get("date") || state.date,
-        view: url.searchParams.get("view"),
+        view:
+          url.pathname === "/settings"
+            ? "settings"
+            : url.searchParams.get("view"),
         section: url.searchParams.get("section"),
       };
       const previousIndex = navigationIndex;
