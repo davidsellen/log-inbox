@@ -5,10 +5,23 @@
 - **Delivered in [PR #6](https://github.com/davidsellen/log-inbox/pull/6).** Daily is the entry point. The [shared navigation](navigation.md) connects Daily, Space and Time report, with Settings on its own page. Space organizes work by product and feature. Time report supports editable estimates and CSV export. Daily lets the owner select new agent updates, compare a rebuilt summary, or skip updates with Undo.
 - **Navigation polish.** Signed-out Settings identifies the selected section and keeps protected controls hidden. Back and Forward revisit distinct sections while retaining unsaved values. A closed mobile drawer leaves the keyboard tab order and restores access at desktop width.
 - **Validated.** The [personal pilot](#personal-pilot-result--2026-12-03) passed M3 over 23 active days. Review time and factual editing effort were not measured. The pilot did not establish the benefit of reference context.
-- **Next.** Check whether the default local workspace supports review without a personal vault. Then design first-run onboarding and Daily review/export, each subject to owner approval before implementation. Keep existing Markdown destinations and explicit Confirm Apply.
+- **Next.** Keep the default local workspace. Design first-run onboarding and Daily review/export, each subject to owner approval before implementation. Keep existing Markdown destinations and explicit Confirm Apply.
 - **Before an external pilot.** Evaluate model setup, summary quality, speed and review effort on representative days. Separately test approved Space excerpts against a no-context baseline. Agent read access remains gated. The collector stays ingestion-only.
 
 Dated entries below preserve prior decisions, experiments and validation evidence. The December navigation standard supersedes the earlier single-column layout. Space supersedes the proposed Projects and Knowledge administration flows. Historical proposals do not authorize new integrations.
+
+### Workspace decision — 2026-12-15
+
+**Keep the default Compose mount and the existing profile.** A personal Markdown folder can be optional without making the service mount optional. A mount-free backend would require changes across startup, scheduling, recovery and workspace-scoped records. Revisit only if provisioning the default directory proves a blocker. No migration is part of this decision.
+
+With no personal folder configured, a clean Compose rehearsal at `1628267` created `./data/vault` and mounted it at `/workspace`. Only the collector and dashboard ran, on isolated volumes and loopback ports. The rehearsal skipped Ollama and its model pull, which normal Compose startup still waits for. Daily overview returned 409 until a profile was previewed and saved. Synthetic notes, a Space page, a time entry, source-based preparation and Apply preview then worked. The same revision, Space page and report were available after restart. The folder stayed empty. No Apply or AI quality test was performed.
+
+**Constraints for onboarding and review**
+
+- Ask for timezone and confirm local setup without requiring a personal folder. Today a matching active profile is required, and Settings treats that profile as sync enabled. Separate readiness from the owner's Markdown choice. Preserve existing profiles and destinations. Missing or replaced mounts must still require recovery or explicit binding review.
+- On the test host Docker created a root-owned directory with mode 0755. The service could read it but could not write to it. Check destination access before offering Markdown writes. Explain how to select a writable folder without silently changing permissions, rebinding or backfilling past days.
+- Copy already exists. Daily Markdown download and **Mark as reviewed** remain planned. Keep review tied to the exact revision and hash, reject stale approvals and retain the approved revision through edits, late updates and cleanup. Keep Apply journals and file confirmation separate. Time report currently reads the current revision. Prefer the reviewed summary when available while preserving row attribution and manual overrides.
+- Space edits and history live in SQLite. Protect app data with a consistent database backup that includes committed WAL changes, back up Markdown files separately and protect any provider master key. On restore, verify the workspace binding and pending operations before allowing writes.
 
 ## Historical status — 2026-10-28
 
