@@ -179,11 +179,15 @@ async function boot() {
       notice(
         settings.workspaceSettings.active_profile
           ? "The mounted workspace changed. Review Daily settings before continuing."
-          : "Review and save Daily settings before generating your first record.",
+          : "Confirm your local setup in Settings → Agents to open Daily.",
         true,
       );
-      settings.requestSync();
-      await settings.openSettings("sync");
+      if (settings.workspaceSettings.active_profile) {
+        settings.requestSync();
+        await settings.openSettings("sync");
+      } else {
+        await settings.openSettings("agents");
+      }
       return;
     }
     await settings.loadAutomation();

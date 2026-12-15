@@ -197,6 +197,7 @@ pub struct BackupVerification {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct WorkspaceProfile {
+    pub markdown_sync_enabled: bool,
     pub id: String,
     pub status: String,
     pub root_binding: String,

@@ -5,6 +5,7 @@ import {
   isPlainLinkClick,
   preparationRunLabel,
 } from "./daily-helpers.js";
+import { setActive, setRailLabel } from "./shell.js";
 import { canonicalSection } from "./daily-navigation.js";
 // Settings owns destination, automation, and migration forms and requests.
 export function createSettings({
@@ -17,6 +18,13 @@ export function createSettings({
   loadDay,
   hasPendingChanges,
 }) {
+  function savedAddress() {
+    try {
+      return localStorage.getItem("logInbox.agentAddress") || "";
+    } catch {
+      return "";
+    }
+  }
   const state = {
     workspaceSettings: null,
     automation: null,
@@ -26,7 +34,7 @@ export function createSettings({
     agentFieldsDraft: [],
     agentConnections: null,
     connectAgent: "claude_code",
-    connectAddress: localStorage.getItem("logInbox.agentAddress") || "",
+    connectAddress: savedAddress(),
     initialized: false,
     saving: false,
     syncRequested: false,
@@ -66,7 +74,7 @@ export function createSettings({
   // Markdown sync is on only when a destination is already configured.
   function renderSync() {
     const profile = state.workspaceSettings?.active_profile;
-    const on = Boolean(profile);
+    const on = Boolean(profile && profile.markdown_sync_enabled !== false);
     const reveal = on || state.syncRequested;
     $("sync-status").textContent = on ? "On" : "Off";
     $("sync-turn-on").hidden = reveal;
@@ -75,6 +83,574 @@ export function createSettings({
     $("sync-folder").textContent = profile?.daily_root || "";
     $("sync-pattern").textContent = profile?.daily_pattern || "";
   }
+  // Coaching state is browser-local. Examples are DOM-only and never enter an API payload.
+  let guideStep = null;
+  let guideScope = null;
+  let guideResume = "connect";
+  function readGuide() {
+    try {
+      return JSON.parse(localStorage.getItem(guideKey()));
+    } catch {
+      return null;
+    }
+  }
+  function saveGuide() {
+    try {
+      localStorage.setItem(
+        guideKey(),
+        JSON.stringify({ step: guideStep, resume: guideResume }),
+      );
+    } catch {}
+  }
+  let guideError = "";
+  let guideReport = null;
+  let guideReportDate = null;
+  let guideBusy = false;
+  const guideKey = () =>
+    `logInbox.firstRun.${state.workspaceSettings?.active_profile?.id || "new"}`;
+  function setGuide(step) {
+    if (step === "closed" && guideStep !== "closed") guideResume = guideStep;
+    guideStep = step;
+    saveGuide();
+    guideError = "";
+    renderGuide();
+  }
+  function guideButton(label, fn, primary = false) {
+    return action(label, fn, { primary, disabled: guideBusy || !app.csrf });
+  }
+  function renderGuide() {
+    const root = $("first-run-guide");
+    const connection = $("agent-connect");
+    $("agent-connect-home").after(connection);
+    const resume = $("resume-first-run");
+    const profile = state.workspaceSettings?.active_profile;
+    if (!app.authenticated || !state.workspaceSettings) {
+      guideStep = null;
+      guideScope = null;
+      guideReport = null;
+      guideReportDate = null;
+      root.hidden = true;
+      resume.hidden = true;
+      $("onboarding-page").hidden = true;
+      document.body.classList.remove(
+        "onboarding-visible",
+        "onboarding-setup-active",
+      );
+      return;
+    }
+    const scope = `${profile?.id || "new"}|${profile?.root_binding || ""}`;
+    if (guideScope !== scope) {
+      guideStep = null;
+      guideScope = scope;
+      guideReport = null;
+      guideReportDate = null;
+      guideError = "";
+    }
+    const mismatch = profile && !state.workspaceSettings.binding_matches;
+    resume.hidden = !app.authenticated || Boolean(mismatch);
+    if (guideStep === null) {
+      const saved = readGuide();
+      guideResume = saved?.resume || "connect";
+      guideStep =
+        (saved?.step === "real" ? "connect" : saved?.step) ||
+        (!profile || profile.markdown_sync_enabled === false
+          ? !profile
+            ? "setup"
+            : "connect"
+          : "closed");
+    }
+    root.hidden =
+      !app.authenticated || Boolean(mismatch) || guideStep === "closed";
+    const examples =
+      !root.hidden &&
+      app.view === "settings" &&
+      app.settingsSection === "agents" &&
+      ["daily", "space", "draft", "result"].includes(guideStep);
+    const real =
+      !root.hidden &&
+      app.view === "daily" &&
+      guideStep === "real" &&
+      app.date === guideReportDate &&
+      app.data?.automated_evidence?.events?.some(
+        (event) => event.id === guideReport?.id,
+      );
+    const page = $("onboarding-page");
+    page.hidden = !examples;
+    document.body.classList.toggle(
+      "onboarding-setup-active",
+      !root.hidden &&
+        guideStep === "setup" &&
+        app.view === "settings" &&
+        app.settingsSection === "agents",
+    );
+    if (examples) {
+      page.append(root);
+      $("settings-page").hidden = true;
+      $("main-shell").hidden = true;
+      $("rail-settings").hidden = true;
+      $("rail-daily").hidden = guideStep === "space";
+      $("onboarding-space-rail").hidden = guideStep !== "space";
+      setActive(guideStep === "space" ? "space" : "daily");
+      setRailLabel(guideStep === "space" ? "Example pages" : "Pick a day");
+      const heading = el("h1", "", guideStep === "space" ? "Space" : "Daily");
+      const context = el(
+        "p",
+        "subtle",
+        guideStep === "space"
+          ? "Your products, features and the work behind them."
+          : "Your notes, a draft summary and today’s activity.",
+      );
+      page.replaceChildren(heading, context, root);
+    } else {
+      $("settings-page").hidden = app.view !== "settings";
+      $("main-shell").hidden = app.view === "settings";
+      $("rail-settings").hidden = app.view !== "settings";
+      $("rail-daily").hidden = app.view === "settings";
+      $("onboarding-space-rail").hidden = true;
+      setActive(
+        app.view === "settings"
+          ? "settings"
+          : app.view === "knowledge"
+            ? "space"
+            : "daily",
+      );
+      setRailLabel(
+        app.view === "settings" ? "Settings sections" : "Pick a day",
+      );
+      if (real)
+        $("daily-panel").insertBefore(
+          root,
+          $("daily-panel").querySelector(".date-nav"),
+        );
+      else $("onboarding-agent-guide").append(root);
+      root.hidden ||=
+        (guideStep === "real" && !real) ||
+        (!(app.view === "settings" && app.settingsSection === "agents") &&
+          !real);
+    }
+    document.body.classList.toggle("onboarding-visible", !root.hidden);
+    if (!root.hidden && !profile) $("settings-page-notice").hidden = true;
+    if (root.hidden) return;
+    const titles = {
+      real: "This is your agent’s actual report.",
+      setup: "Your day starts here.",
+      connect: guideReport
+        ? "Your first report is here."
+        : "Let your agent bring the activity.",
+      daily: "One day, with the evidence beside it.",
+      space: "Work finds a home in Space.",
+      draft: "Choose how to make your first draft.",
+      result: "Your first draft is ready to review.",
+    };
+    const n =
+      guideStep === "setup"
+        ? 0
+        : guideStep === "connect"
+          ? 1
+          : ["daily", "space"].includes(guideStep)
+            ? 2
+            : 3;
+    const head = el("div", "onboarding-head");
+    const dots = el("span", "onboarding-dots");
+    for (let i = 0; i < 4; i++) dots.append(el("span", i <= n ? "on" : ""));
+    head.append(
+      dots,
+      el(
+        "span",
+        "subtle",
+        `${n + 1} of 4 · ${["Local setup", "Agent reports", "Find your way", "First draft"][n]}`,
+      ),
+      action("Skip guide", () => setGuide("closed")),
+    );
+    root.replaceChildren(head, el("h2", "", titles[guideStep]));
+    if (guideError) {
+      const error = el("p", "notice error", guideError);
+      error.setAttribute("role", "alert");
+      root.append(error);
+    }
+    const actions = el("div", "actions");
+    if (guideStep === "setup") {
+      root.append(
+        el(
+          "p",
+          "onboarding-lead",
+          "Collect the work your agents do, find it in Space, and make a Daily draft you can review.",
+        ),
+      );
+      const form = el("form", "onboarding-setup");
+      const label = el("label", "field", "Timezone");
+      const input = el("input");
+      input.id = "onboarding-timezone";
+      input.required = true;
+      input.value =
+        state.localTimezone ||
+        Intl.DateTimeFormat().resolvedOptions().timeZone ||
+        "UTC";
+      input.addEventListener("input", () => {
+        state.localTimezone = input.value;
+      });
+      label.append(
+        input,
+        el(
+          "span",
+          "subtle",
+          "Suggested from this browser. Check it before saving.",
+        ),
+      );
+      const confirm = el(
+        "button",
+        "primary",
+        guideBusy ? "Saving…" : "Confirm local setup",
+      );
+      confirm.type = "submit";
+      confirm.disabled = guideBusy || !app.csrf;
+      form.append(
+        label,
+        el("h3", "onboarding-choice", "Default local workspace"),
+        el("p", "", "Keep your activity and pages in Log Inbox."),
+        el(
+          "p",
+          "subtle",
+          "A personal Markdown folder is optional. Leave Markdown sync off to start; connect a folder later in Settings.",
+        ),
+        confirm,
+        el(
+          "p",
+          "subtle",
+          "Saves your timezone and local profile. No Markdown files are created. You can skip the guide, but Daily still needs this confirmed setup before it can open.",
+        ),
+      );
+      form.addEventListener("submit", async (event) => {
+        event.preventDefault();
+        if (guideBusy || !app.csrf) return;
+        state.localTimezone = input.value;
+        guideBusy = true;
+        guideError = "";
+        renderGuide();
+        try {
+          const preview = await api("/api/v2/settings/workspace/preview", {
+            method: "POST",
+            body: JSON.stringify({
+              timezone: state.localTimezone,
+              daily_root: "Work Log",
+              daily_pattern:
+                "{year}/{month_name}/Daily log {month_name} {day}.md",
+              template_path: null,
+              link_style: "markdown",
+              markdown_sync_enabled: false,
+            }),
+          });
+          await api("/api/v2/settings/workspace", {
+            method: "PUT",
+            body: JSON.stringify({
+              settings: preview.settings,
+              preview_digest: preview.preview_digest,
+              expected_profile_id: null,
+              expected_updated_at: null,
+            }),
+          });
+          await loadWorkspaceSettings();
+          state.initialized = false;
+          await loadAutomation();
+          await loadAgentGuidance();
+          app.overview = await api("/api/v2/daily/overview");
+          app.date = app.overview.today;
+          $("day").value = app.date;
+          await loadMigration();
+          await loadDay();
+          setGuide("connect");
+          prepare();
+        } catch (error) {
+          guideError = `Couldn’t save local setup. Your choices are still here. ${error.message}`;
+          // A lost save response may have succeeded. Refresh readiness, but never retry a write silently.
+          try {
+            await loadWorkspaceSettings();
+            if (state.workspaceSettings.active_profile) guideStep = "connect";
+          } catch {}
+        } finally {
+          guideBusy = false;
+          renderGuide();
+        }
+      });
+      const choice = form.querySelector(".onboarding-choice");
+      if (choice) choice.append(el("span", "onboarding-badge", "Recommended"));
+      const split = el("div", "onboarding-split");
+      const routine = el("aside", "onboarding-routine");
+      routine.append(
+        el("h3", "", "A small daily routine"),
+        el("p", "", "1. Your agent reports its work."),
+        el("p", "", "2. You add anything it missed."),
+        el("p", "", "3. You review a draft of the day."),
+      );
+      split.append(form, routine);
+      root.append(split);
+    } else if (guideStep === "real") {
+      root.append(
+        el(
+          "p",
+          "onboarding-lead",
+          `The report is saved under ${app.date} in ${profile.timezone}. Check its source below before preparing your first draft.`,
+        ),
+      );
+      actions.append(
+        guideButton(
+          "Continue to draft options",
+          () => {
+            $("generate").focus();
+            $("draft-card").scrollIntoView({
+              block: "start",
+              behavior: "smooth",
+            });
+            setGuide("closed");
+          },
+          true,
+        ),
+      );
+    } else if (guideStep === "connect") {
+      root.append(
+        el(
+          "p",
+          "onboarding-lead",
+          "Connect an agent once using the instructions below, restart it, then run a normal task. Installing the connection alone doesn’t send a report.",
+        ),
+      );
+      root.append(
+        el(
+          "p",
+          "subtle",
+          "Use your existing ingest credential in the agent’s environment. This guide never creates or displays a key. Only reports your agent sends appear here; old chats and repository history aren’t imported.",
+        ),
+      );
+      root.append(connection);
+      const status = el(
+        "p",
+        "notice",
+        guideReport
+          ? `Report received · ${new Date(guideReport.received_at).toLocaleString()} · Source · ${guideReport.source}`
+          : "No reports received yet. You can continue without an agent and add your own Daily notes.",
+      );
+      status.setAttribute("role", "status");
+      root.append(status);
+      if (guideReport) root.append(el("p", "", guideReport.message));
+      actions.append(
+        guideButton(
+          guideReport ? "Check for more reports" : "Check for reports",
+          async () => {
+            guideBusy = true;
+            guideError = "";
+            renderGuide();
+            try {
+              const data = await api("/api/v2/settings/agent-connections");
+              state.agentConnections = data;
+              renderAgentConnections();
+              guideReport =
+                data.latest_report?.id &&
+                data.latest_report?.source &&
+                Number.isFinite(Date.parse(data.latest_report.timestamp))
+                  ? data.latest_report
+                  : null;
+            } catch (error) {
+              guideError = `Couldn’t check for reports. Keep your agent setup and try again when the service is available. ${error.message}`;
+            } finally {
+              guideBusy = false;
+              renderGuide();
+            }
+          },
+          !guideReport,
+        ),
+      );
+      if (guideReport) {
+        const zone = profile?.timezone || "UTC";
+        const parts = new Intl.DateTimeFormat("en-CA", {
+          timeZone: zone,
+          year: "numeric",
+          month: "2-digit",
+          day: "2-digit",
+        }).formatToParts(new Date(guideReport.timestamp));
+        const value = (type) => parts.find((x) => x.type === type).value;
+        const date = `${value("year")}-${value("month")}-${value("day")}`;
+        actions.append(
+          guideButton(
+            "See the day →",
+            async () => {
+              if (hasPendingChanges()) {
+                guideError =
+                  "Save or discard your Daily edits before opening the report. Your draft is unchanged.";
+                renderGuide();
+                return;
+              }
+              if (await selectDay(date)) {
+                if (!hasPendingChanges()) await loadDay();
+                guideReportDate = date;
+                setGuide("real");
+              }
+            },
+            true,
+          ),
+        );
+      }
+      actions.append(
+        guideButton("Explore with an example", () => setGuide("daily")),
+      );
+      root.append(
+        el(
+          "p",
+          "subtle",
+          "No report arriving? Check the address and LOG_INBOX_API_KEY in the agent’s environment, restart the agent, and confirm the task used log_activity with the reporting rules.",
+        ),
+      );
+    } else {
+      const sample = el(
+        "p",
+        "notice onboarding-example",
+        "Example activity · For this tour only. It won’t be added to your history, Space or time report.",
+      );
+      root.append(sample);
+      if (["daily", "space"].includes(guideStep)) {
+        root.append(
+          el(
+            "p",
+            "onboarding-lead",
+            guideStep === "space"
+              ? "Reports that name a product or feature appear together in Space. You can edit pages and tidy the tree without rewriting original reports."
+              : "Add your own notes, see what your agent reported, then make a draft. The original reports stay available to check.",
+          ),
+        );
+        const card = el("section", "card onboarding-sample");
+        card.append(
+          el(
+            "h3",
+            "",
+            guideStep === "space"
+              ? "Space example · Log Inbox / Search"
+              : "Daily example · Today’s activity",
+          ),
+          el("p", "subtle", "10:42 · codex/example-host"),
+          el("h3", "", "Keyboard navigation added"),
+          el(
+            "p",
+            "",
+            "Search results now support arrow keys. Focused tests passed. Browser checks pending.",
+          ),
+        );
+        const cols = el("div", "onboarding-columns");
+        const companion = el("section", "card onboarding-sample");
+        if (guideStep === "daily") {
+          companion.append(
+            el("h3", "", "My notes"),
+            el("p", "subtle", "Your own notes stay as you wrote them."),
+            el("p", "onboarding-note", "Add a note…"),
+            el("h3", "", "Daily draft"),
+            el(
+              "p",
+              "subtle",
+              "Turn your notes and agent reports into a reviewable summary.",
+            ),
+            guideButton("Create example draft", () => setGuide("draft")),
+          );
+          cols.append(companion, card);
+        } else {
+          companion.append(
+            el("h3", "", "Details"),
+            el("p", "subtle", "Product · Log Inbox"),
+            el("p", "subtle", "Feature · Search"),
+            el("p", "subtle", "Source · Agent report"),
+            el(
+              "p",
+              "",
+              "Pages and history live in Log Inbox. A notes folder is optional.",
+            ),
+          );
+          cols.append(card, companion);
+        }
+        root.append(cols);
+        actions.append(
+          guideButton(
+            guideStep === "space"
+              ? "← See the day example"
+              : "Open in Space example →",
+            () => setGuide(guideStep === "space" ? "daily" : "space"),
+          ),
+          guideButton("Try a first draft", () => setGuide("draft"), true),
+        );
+      } else {
+        root.append(
+          el(
+            "p",
+            "onboarding-lead",
+            guideStep === "result"
+              ? "Check the wording against the original report before sharing a draft."
+              : "Start with an Activity list: it uses source reports directly with no model or external request. An AI summary needs a configured model and your review.",
+          ),
+        );
+        const card = el("section", "card onboarding-sample");
+        card.append(
+          el(
+            "h3",
+            "",
+            guideStep === "result"
+              ? "Daily draft example · Activity list"
+              : "Source for this example",
+          ),
+          el("p", "subtle", "Log Inbox · Search · codex/example-host"),
+          el(
+            "p",
+            "",
+            "Search results now support arrow keys. Focused tests passed. Browser checks pending.",
+          ),
+        );
+        if (guideStep === "result")
+          card.append(
+            el(
+              "p",
+              "subtle",
+              "Prepared from 1 example report · No model used · Nothing saved or copied.",
+            ),
+          );
+        if (guideStep === "result")
+          card.append(
+            action("Copy example draft", (event) => {
+              event.currentTarget.textContent = "Example only — nothing copied";
+            }),
+          );
+        root.append(card);
+        root.append(
+          el(
+            "p",
+            "subtle",
+            "Configure a model in Settings → Daily draft. If an AI attempt fails, Daily keeps the previous draft and offers retry or an Activity list. External providers require explicit consent before report text is sent.",
+          ),
+        );
+        actions.append(
+          action("Open Daily draft settings →", () => openSettings("draft")),
+        );
+        if (guideStep === "draft")
+          actions.append(
+            guideButton("Create example draft", () => setGuide("result"), true),
+          );
+        else
+          actions.append(
+            guideButton("Finish guide", () => setGuide("closed"), true),
+          );
+        root.append(
+          el(
+            "p",
+            "subtle",
+            "Without Markdown sync, use Copy draft in Daily. With sync on, only Confirm Apply writes the reviewed change to a file.",
+          ),
+        );
+      }
+      const links = el("p", "subtle");
+      const daily = el("a", "", "Open your real Daily →");
+      daily.href = "/";
+      const space = el("a", "", "Open in Space →");
+      space.href = "/space";
+      links.append(daily, document.createTextNode(" · "), space);
+      root.append(links);
+    }
+    root.append(actions);
+  }
+
   function agentGuidanceDirty() {
     return (
       Boolean(state.agentGuidance) &&
@@ -293,6 +869,8 @@ export function createSettings({
       !state.settingsPreview ||
       (!dirty("destination") &&
         !!state.workspaceSettings?.active_profile &&
+        state.workspaceSettings.active_profile.markdown_sync_enabled !==
+          false &&
         state.workspaceSettings.binding_matches);
   }
   function markSaved(section) {
@@ -343,10 +921,12 @@ export function createSettings({
         link.setAttribute("aria-current", "page");
       else link.removeAttribute("aria-current");
     }
+    renderGuide();
     updateDirtyLabels();
   }
   async function loadWorkspaceSettings() {
     state.workspaceSettings = await api("/api/v2/settings/workspace");
+    if (!state.workspaceSettings.active_profile) state.connectAgent = "codex";
   }
 
   async function loadAutomation() {
@@ -508,8 +1088,9 @@ export function createSettings({
     $("preparation-unavailable").hidden = !!profile;
     refreshAccess();
     pageNotice(
-      !profile ? "Choose and save a Markdown destination to get started." : "",
+      !profile ? "Confirm your local setup in Agents to open Daily." : "",
     );
+    renderGuide();
     state.initialized = true;
     for (const section of Object.keys(forms)) markSaved(section);
   }
@@ -594,6 +1175,7 @@ export function createSettings({
 
   function workspaceDraft() {
     return {
+      markdown_sync_enabled: true,
       timezone: $("setting-timezone").value,
       daily_root: $("setting-daily-root").value,
       daily_pattern: $("setting-daily-pattern").value,
@@ -716,6 +1298,15 @@ export function createSettings({
     }
   }
   function bindEvents() {
+    $("resume-first-run").addEventListener("click", () =>
+      setGuide(
+        state.workspaceSettings?.active_profile
+          ? guideResume === "setup" || guideResume === "real"
+            ? "connect"
+            : guideResume
+          : "setup",
+      ),
+    );
     for (const link of document.querySelectorAll("[data-settings-link]"))
       link.addEventListener("click", (event) => {
         if (!isPlainLinkClick(event)) return;
@@ -749,7 +1340,9 @@ export function createSettings({
     $("agent-connect-check").addEventListener("click", loadAgentConnections);
     $("agent-connect-address").addEventListener("input", (event) => {
       state.connectAddress = event.target.value;
-      localStorage.setItem("logInbox.agentAddress", state.connectAddress);
+      try {
+        localStorage.setItem("logInbox.agentAddress", state.connectAddress);
+      } catch {}
       renderAgentConnections();
     });
     const invalidatePreview = () => {
@@ -773,6 +1366,7 @@ export function createSettings({
   }
   return {
     bindEvents,
+    renderGuide,
     loadWorkspaceSettings,
     loadAgentGuidance,
     recommendAgentField,
@@ -784,7 +1378,10 @@ export function createSettings({
       renderSync();
     },
     get syncOn() {
-      return Boolean(state.workspaceSettings?.active_profile);
+      return Boolean(
+        state.workspaceSettings?.active_profile &&
+        state.workspaceSettings.active_profile.markdown_sync_enabled !== false,
+      );
     },
     prepare,
     showSection,

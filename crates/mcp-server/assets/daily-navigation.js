@@ -145,6 +145,7 @@ export function createNavigation({
     setActive(settings ? "settings" : knowledge ? "space" : "daily");
     document.title = `Log Inbox · ${settings ? "Settings" : knowledge ? "Reference notes" : "Daily"}`;
     setRailLabel(settings ? "Settings sections" : "Pick a day");
+    getSettings().renderGuide();
   }
 
   function closeVisibleDialogs() {

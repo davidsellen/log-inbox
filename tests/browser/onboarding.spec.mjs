@@ -1,0 +1,123 @@
+import { expect, test } from "@playwright/test";
+import { readFile } from "node:fs/promises";
+const origin = "http://daily.log-inbox.test";
+const read = name => readFile(new URL(`../../crates/mcp-server/assets/${name}`, import.meta.url), "utf8");
+const html = await read("daily.html");
+const files = Object.fromEntries(await Promise.all(["daily.js","daily-navigation.js","daily-helpers.js","daily-recap.js","quick-add.js","daily-references.js","daily-kb.js","daily-settings.js","daily-generation.js","daily-history.js","daily-dashboard.js","daily-rail.js","shell.js","shell.css","daily.css"].map(async name => [name,await read(name)])));
+const profile = { id:"fixture", timezone:"Europe/Stockholm", daily_root:"Work Log", daily_pattern:"{date}.md", root_binding:"binding", updated_at:"2026-12-15T10:00:00Z" };
+async function fixture(page, { existing=false, mismatch=false, locked=false, signedOut=false }={}) {
+  let authenticated = !signedOut;
+  const state = { profile:existing?{...profile}:null, failSave:false, failReports:false, report:null, requests:[] };
+  await page.route(`${origin}/**`, async route => {
+    const req=route.request(), p=new URL(req.url()).pathname, method=req.method();
+    const body=req.postData()?req.postDataJSON():null;
+    state.requests.push({p,method,body});
+    const ok=json=>route.fulfill({json});
+    if(p==="/"||p==="/settings") return route.fulfill({contentType:"text/html",body:html});
+    if(p.startsWith("/assets/")) return route.fulfill({contentType:p.endsWith("css")?"text/css":"text/javascript",body:files[p.slice(8)]||""});
+    if(p==="/api/v2/auth/login") { authenticated=true; return ok({csrf_token:"csrf"}); }
+    if(p==="/api/v2/auth/session") return !authenticated?route.fulfill({status:401,json:{error:"Sign in"}}):ok({csrf_token:locked?null:"csrf"});
+    if(p==="/api/v2/settings/workspace"&&method==="GET") return ok({active_profile:state.profile,binding_matches:Boolean(state.profile)&&!mismatch,workspace_path:"/workspace"});
+    if(p.endsWith("/workspace/preview")) return ok({settings:body,preview_digest:"digest",destination_example:"Work Log/day.md"});
+    if(p==="/api/v2/settings/workspace"&&method==="PUT") {
+      if(state.failSave) return route.fulfill({status:503,json:{error:"Service unavailable"}});
+      state.profile={...profile,...body.settings}; return ok({active_profile:state.profile});
+    }
+    if(p==="/api/v2/settings/agent-connections") {
+      if(state.failReports) return route.fulfill({status:503,json:{error:"Unavailable"}});
+      return ok({latest_report:state.report,addresses:[{url:"http://127.0.0.1:8787"}],agents:[{id:"codex",label:"Codex",last_seen:state.report,steps:[{title:"Add Log Inbox to Codex",note:"Use your existing credential.",code:"codex mcp add log-inbox --url {{INGEST_URL}}/mcp --bearer-token-env-var LOG_INBOX_API_KEY"}]}]});
+    }
+    if(p==="/api/v2/settings/agent-guidance") return ok({fields:[],available_fields:[],coverage:[],sample_size:0,producers:[]});
+    if(p==="/api/v2/settings/automation") return ok({saved:false,settings:{enabled:false,generation_time:"00:15",catch_up_days:7,raw_retention_days:30,audit_retention_days:365,recovery_retention_days:30},recent_runs:[]});
+    if(p==="/api/v2/migration/cutover") return ok({cutover_status:"completed",items:[],blockers:[],warnings:[]});
+    if(p==="/api/v2/daily/overview") return ok({today:"2026-12-15",timezone:"Europe/Stockholm",days:[],intake:{today_count:0,sources:[]}});
+    if(/^\/api\/v2\/daily\/\d/.test(p)) return ok({local_date:p.split("/")[4],workspace_id:"fixture",timezone:"Europe/Stockholm",day:{generation_status:"not_started"},automated_evidence:{events:state.report?[state.report]:[],returned_count:state.report?1:0},manual_entries:[],current_revision:null,new_evidence_count:0});
+    if(p==="/api/v2/settings/generation") return ok({connections:[],default:null});
+    if(p.includes("/daily-months/")) return ok({days:[]});
+    if(p==="/api/v2/activity/latest") return ok({latest_received_at:state.report?.received_at||null});
+    return ok({});
+  });
+  return state;
+}
+const guide = page=>page.locator("#first-run-guide");
+async function confirm(page) { await guide(page).getByRole("button",{name:"Confirm local setup"}).click(); await expect(guide(page)).toContainText("Let your agent bring the activity."); }
+test("new install explicitly previews/saves local profile, keeps sync off and resumes skipped guide", async ({page})=>{
+  const state=await fixture(page); await page.goto(origin);
+  await expect(guide(page)).toContainText("Your day starts here.");
+  expect(state.requests.filter(x=>x.method==="PUT")).toHaveLength(0);
+  await guide(page).getByRole("button",{name:"Skip guide"}).click();
+  await expect(guide(page)).toBeHidden(); expect(state.profile).toBeNull();
+  await page.locator("#resume-first-run").click();
+  await page.locator("#onboarding-timezone").fill("UTC"); await confirm(page);
+  const saves=state.requests.filter(x=>x.method==="PUT"); expect(saves).toHaveLength(1);
+  expect(saves[0].body).toMatchObject({settings:{timezone:"UTC",markdown_sync_enabled:false},expected_profile_id:null,preview_digest:"digest"});
+  await guide(page).getByRole("button",{name:"Explore with an example"}).click();
+  await expect(page.locator("#onboarding-page h1")).toHaveText("Daily");
+  await guide(page).getByRole("button",{name:"Open in Space example"}).click();
+  await expect(page.locator("#onboarding-page h1")).toHaveText("Space");
+  await guide(page).getByRole("button",{name:"Skip guide"}).click();
+  await page.locator("#resume-first-run").click();
+  await expect(page.locator("#onboarding-page h1")).toHaveText("Space");
+  await guide(page).getByRole("button",{name:"Try a first draft"}).click();
+  await guide(page).getByRole("button",{name:"Create example draft",exact:true}).click();
+  await expect(guide(page)).toContainText("Nothing saved or copied");
+  expect(state.requests.filter(x=>x.method!=="GET"&&x.p!=="/api/v2/settings/workspace/preview"&&x.p!=="/api/v2/settings/workspace")).toHaveLength(0);
+  await guide(page).getByRole("button",{name:"Finish guide"}).click();
+  await page.goto(`${origin}/settings?section=sync`); await expect(page.locator("#sync-status")).toHaveText("Off");
+});
+test("save and report failures keep choices, retry works and real report opens its event day",async({page})=>{
+ const state=await fixture(page);state.failSave=true;await page.goto(origin);await page.locator("#onboarding-timezone").fill("Europe/Paris");
+ await guide(page).getByRole("button",{name:"Confirm local setup"}).click();await expect(guide(page)).toContainText("Couldn’t save local setup");await expect(page.locator("#onboarding-timezone")).toHaveValue("Europe/Paris");
+ state.failSave=false;await confirm(page);state.failReports=true;
+ await guide(page).getByRole("button",{name:"Check for reports",exact:true}).click();await expect(guide(page)).toContainText("Couldn’t check for reports");
+ state.failReports=false;state.report={id:"real-event",source:"codex/fixture",received_at:"2026-12-15T10:00:00Z",timestamp:"2026-12-13T10:00:00Z",message:"Real fixture report."};
+ await guide(page).getByRole("button",{name:"Check for reports",exact:true}).click();await expect(guide(page)).toContainText("Source · codex/fixture");
+ await guide(page).getByRole("button",{name:"See the day"}).click();await expect(page.locator("#day")).toHaveValue("2026-12-13");await expect(guide(page)).toContainText("actual report");
+});
+for(const kind of ["existing","mismatch","locked","signedOut"])test(`${kind} installation retains existing readiness and permissions`,async({page})=>{
+ const state=await fixture(page,{existing:kind!=="signedOut",mismatch:kind==="mismatch",locked:kind==="locked",signedOut:kind==="signedOut"});await page.goto(origin);
+ await expect(guide(page)).toBeHidden();expect(state.requests.filter(x=>x.method!=="GET")).toHaveLength(0);
+ if(kind==="mismatch")await expect(page.locator("#settings-form")).toBeVisible();
+});
+
+test("local profile explicitly enables Markdown with unchanged destination after preview",async({page})=>{
+ const state=await fixture(page);await page.goto(origin);await confirm(page);
+ await page.goto(`${origin}/settings?section=sync`);await page.locator("#sync-turn-on").click();
+ await page.getByRole("button",{name:"Preview destination",exact:true}).click();
+ await expect(page.locator("#save-settings")).toBeEnabled();await page.locator("#save-settings").click();
+ await expect(page.locator("#sync-status")).toHaveText("On");
+ expect(state.requests.filter(x=>x.method==="PUT").at(-1).body.settings.markdown_sync_enabled).toBe(true);
+});
+test("mobile guide has no horizontal overflow and keeps all page links",async({page})=>{
+ await page.setViewportSize({width:390,height:844});await fixture(page);await page.goto(origin);await expect(guide(page)).toBeVisible();
+ await expect(page.getByRole("navigation",{name:"Pages"}).getByRole("link")).toHaveCount(3);
+ expect(await page.evaluate(()=>document.documentElement.scrollWidth)).toBe(390);
+});
+
+test("local-only Daily keeps model failure fallback and Copy draft without Markdown writes",async({page})=>{
+ const state=await fixture(page,{existing:true});state.profile.markdown_sync_enabled=false;
+ const data={local_date:"2026-12-15",timezone:"Europe/Stockholm",workspace_id:"fixture",day:{generation_status:"failed"},manual_entries:[],automated_evidence:{events:[{id:"report",source:"codex/fixture",timestamp:"2026-12-15T10:00:00Z",message:"Focused tests passed. Browser checks pending."}],returned_count:1},current_revision:null,new_evidence_count:0,generation_attempt:{id:"attempt",state:"failed",stage:"complete",error:"Model unavailable",started_at:"2026-12-15T09:00:00Z"}};
+ await page.route("**/api/v2/daily/2026-12-15",route=>route.fulfill({json:data}));
+ let created=0;
+ await page.route("**/api/v2/daily/2026-12-15/activity-record",route=>{
+  created++;data.current_revision={id:"revision",revision_number:1,origin:"structured_edit",content:{schema_version:2,manual_entry_ids:[],open_questions:[],workstreams:[{id:"task",title:"Search",evidence_event_ids:["report"],activity:[{text:"Focused tests passed. Browser checks pending.",evidence_event_ids:["report"]}]}]}};data.preview_markdown="Activity list · Focused tests passed. Browser checks pending.";
+  return route.fulfill({status:201,json:data.current_revision});
+ });
+ await page.goto(origin);await page.getByRole("button",{name:"Use activity list",exact:true}).click();expect(created).toBe(1);
+ await page.evaluate(()=>Object.defineProperty(navigator,"clipboard",{configurable:true,value:{writeText:async text=>{window.copied=text;}}}));
+ await page.getByRole("button",{name:"Copy draft",exact:true}).click();await expect.poll(()=>page.evaluate(()=>window.copied)).toBe(data.preview_markdown);
+ await expect(page.locator("#review-apply")).toBeHidden();expect(state.requests.filter(x=>x.p.endsWith("/apply")||x.p.includes("generation/models"))).toHaveLength(0);
+});
+
+test("guide remains usable when browser preference storage is unavailable",async({page})=>{
+ await page.addInitScript(()=>{Object.defineProperty(window,"localStorage",{get(){throw new DOMException("Unavailable","SecurityError");}});});
+ await fixture(page);await page.goto(origin);await expect(guide(page)).toContainText("Your day starts here.");await confirm(page);
+ await guide(page).getByRole("button",{name:"Skip guide"}).click();await page.locator("#resume-first-run").click();await expect(guide(page)).toContainText("Let your agent bring the activity.");
+});
+
+test("signing in before Settings does not initialize onboarding for an established profile",async({page})=>{
+ await fixture(page,{existing:true,signedOut:true});await page.goto(origin);
+ await page.getByLabel("Owner secret").fill("fixture owner secret");await page.getByRole("button",{name:"Sign in",exact:true}).click();
+ await page.locator("header").getByRole("link",{name:"Settings",exact:true}).click();
+ await expect(guide(page)).toBeHidden();await expect(page.locator("#agent-connect")).toBeVisible();await expect(page.locator("#settings-agents-title")).toBeVisible();
+});

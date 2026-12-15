@@ -191,6 +191,14 @@ Where you see it: the left of every page.
 Four shortcuts that work on every page unless you are typing or a dialog is open: `n` jumps to the note line (it opens Daily first when you are elsewhere), `/` goes to the page search or filter, `[` and `]` step to the previous or next day (Daily) or week (Time report).
 Where you see it: footer > Keys.
 
+**First-run guide**
+A walkthrough for confirming your timezone, connecting an agent, finding its report in Daily and Space, and preparing a draft. You can skip the guide and resume it later. Example activity stays out of your records.
+Where you see it: Settings > Agents.
+
+**Local setup**
+Confirms the timezone and workspace profile Daily uses to organize your days. You can keep your records in Log Inbox without connecting a personal Markdown folder.
+Where you see it: Settings > Agents on a new installation.
+
 **Markdown sync**
 Optional. Log Inbox keeps everything itself; turn sync on only if you also want your Daily records written to a Markdown folder (for example an Obsidian vault). When it is on, Settings shows the folder and the daily file template.
 Where you see it: Settings > Markdown sync.

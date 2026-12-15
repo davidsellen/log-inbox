@@ -17,6 +17,7 @@ chacha20poly1305 = "0.10.1"
 argon2 = "0.5.3"
 axum = "0.8.4"
 cap-fs-ext = "3.4.4"
+cap-primitives = "3.4.4"
 cap-std = "3.4.4"
 chrono = { version = "0.4.41", features = ["serde"] }
 chrono-tz = "0.10.4"
