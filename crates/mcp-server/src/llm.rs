@@ -5136,6 +5136,12 @@ fn daily_proposal(
     events: &[StoredLogEvent],
     provider: &str,
 ) -> Result<SummaryProposal, String> {
+    // Validate the exact structure that saving will persist, rather than an input
+    // estimate: retained report text also occurs in each source-clause map.
+    log_inbox_core::validate_daily_workstream_content_bound(
+        &daily_revision_content(draft.clone(), Vec::new(), args).workstreams,
+    )
+    .map_err(|_| DAILY_SOURCE_ERROR.to_owned())?;
     if let Some(recap) = &draft.recap {
         parse_daily_recap(
             &serde_json::to_string(recap).map_err(|_| DAILY_SCHEMA_ERROR.to_owned())?,
@@ -6975,6 +6981,52 @@ mod tests {
         .await
         .unwrap_err();
         assert_eq!(error, DAILY_CONTENT_ERROR);
+    }
+
+    #[tokio::test]
+    async fn retained_content_bound_counts_exact_source_maps_without_rejecting_fitting_days() {
+        let events = (0..260)
+            .map(|index| {
+                let mut event =
+                    grouping_event(&format!("retained-{index}"), json!({"task_id":"retained"}));
+                event.message = "x".repeat(1024);
+                event
+            })
+            .collect::<Vec<_>>();
+        let config = LlmConfig::for_test("http://127.0.0.1:9");
+        for mode in [PreparationMode::SourceBased, PreparationMode::Semantic] {
+            let error = generate_daily_preparation_with_progress(
+                Some(&config),
+                source_only_args(&events),
+                events.clone(),
+                mode,
+                |_, _, _| Ok(()),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(
+                daily_model_failure_code(&error),
+                Some("source_evidence_unrepresentable")
+            );
+        }
+        let fitting = events[..200].to_vec();
+        let proposal = generate_daily_preparation_with_progress(
+            None,
+            source_only_args(&fitting),
+            fitting.clone(),
+            PreparationMode::SourceBased,
+            |_, _, _| Ok(()),
+        )
+        .await
+        .unwrap();
+        let content = daily_revision_content(
+            proposal.structured_draft.unwrap(),
+            Vec::new(),
+            &source_only_args(&fitting),
+        );
+        assert_eq!(content.workstreams[0].reported_history.len(), 200);
+        assert!(serde_json::to_vec(&content.workstreams).unwrap().len() <= 512 * 1024);
+        log_inbox_core::validate_daily_workstream_content_bound(&content.workstreams).unwrap();
     }
 
     #[tokio::test]

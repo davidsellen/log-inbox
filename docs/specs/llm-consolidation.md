@@ -262,8 +262,10 @@ live acceptance, probable causality, successful-login or release-policy boundari
 Task completion alone establishes none of those state transitions.
 
 Main fields retain up to four facts with the source-map bounds above. The complete typed
-history is separately bounded at 1,024 cards per workstream and 512 KiB serialized
-workstream content when history exists; legacy activity/summary limits do not change.
+history is separately bounded at 1,024 cards per workstream. When history exists,
+the complete serialized set of workstreams must fit within 512 KiB, including
+the text in its source maps. Both modes check that size before requesting a
+recap or saving the candidate. Legacy activity and summary limits are unchanged.
 Start-only work may be represented only by dated history, with no fabricated outcome.
 This is an explicit supported representation, not fallback after an invalid model
 response. Snapshot completeness, source maps, canonical-link authorization and

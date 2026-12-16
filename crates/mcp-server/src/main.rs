@@ -8583,6 +8583,88 @@ mod knowledge_destination_tests {
     }
 
     #[tokio::test]
+    async fn retained_content_overflow_preserves_draft_before_either_mode_requests_inference() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let requests = Arc::new(AtomicUsize::new(0));
+        let captured = requests.clone();
+        let model = Router::new().route(
+            "/chat/completions",
+            post(move || {
+                captured.fetch_add(1, Ordering::SeqCst);
+                async { StatusCode::INTERNAL_SERVER_ERROR }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (mut state, profile, date) = generation_test_state();
+        state.llm_config = Some(llm::LlmConfig::for_test(&format!(
+            "http://{}",
+            listener.local_addr().unwrap()
+        )));
+        let server = tokio::spawn(async move { axum::serve(listener, model).await.unwrap() });
+        let guard = state
+            .daily_generation_lock
+            .clone()
+            .try_lock_owned()
+            .unwrap();
+        let (mut attempt, _) = generation::begin(&state, date, "manual").unwrap();
+        attempt.preparation_mode = llm::PreparationMode::SourceBased;
+        let previous = generation::run(&state, date, false, None, attempt, guard)
+            .await
+            .unwrap();
+        for index in 0..260 {
+            state
+                .store
+                .insert_event(log_inbox_core::models::LogEventInput {
+                    timestamp: Some(
+                        date.and_hms_opt(12, 0, 0).unwrap().and_utc() + Duration::seconds(index),
+                    ),
+                    source: "codex/test".into(),
+                    level: None,
+                    message: "x".repeat(1024),
+                    metadata: Some(
+                        serde_json::from_value(json!({"repo":"alpha","task_id":"retained"}))
+                            .unwrap(),
+                    ),
+                    fingerprint: None,
+                })
+                .unwrap();
+        }
+        for mode in [
+            llm::PreparationMode::SourceBased,
+            llm::PreparationMode::Semantic,
+        ] {
+            let guard = state
+                .daily_generation_lock
+                .clone()
+                .try_lock_owned()
+                .unwrap();
+            let (mut attempt, _) = generation::begin(&state, date, "manual").unwrap();
+            attempt.preparation_mode = mode;
+            let error = generation::run(&state, date, true, None, attempt, guard)
+                .await
+                .unwrap_err();
+            assert_eq!(error.failure_code, Some("source_evidence_unrepresentable"));
+            assert_eq!(
+                state
+                    .store
+                    .current_proposal_revision(&profile.id, date)
+                    .unwrap()
+                    .unwrap()
+                    .id,
+                previous.id
+            );
+            let attempt = state
+                .store
+                .latest_generation_attempt(&profile.id, date)
+                .unwrap()
+                .unwrap();
+            assert_eq!(attempt["failure_code"], "source_evidence_unrepresentable");
+        }
+        assert_eq!(requests.load(Ordering::SeqCst), 0);
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn source_limit_failure_preserves_previous_draft_and_records_source_recovery() {
         let (state, profile, date) = generation_test_state();
         let guard = state

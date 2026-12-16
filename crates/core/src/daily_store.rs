@@ -3434,6 +3434,14 @@ pub fn validate_daily_evidence_content(
     expected_event_ids: &[String],
     context_payload: Option<&serde_json::Value>,
 ) -> Result<()> {
+    validate_daily_workstream_content_bound(workstreams)?;
+    validate_workstream_evidence(workstreams, expected_event_ids)?;
+    validate_context_links(workstreams, context_payload)
+}
+
+/// Check the exact persisted workstream representation, including duplicated clause maps.
+/// Legacy workstreams without retained history keep their existing acceptance contract.
+pub fn validate_daily_workstream_content_bound(workstreams: &[DailyWorkstream]) -> Result<()> {
     anyhow::ensure!(
         workstreams
             .iter()
@@ -3441,8 +3449,7 @@ pub fn validate_daily_evidence_content(
             || serde_json::to_vec(workstreams)?.len() <= 512 * 1024,
         "daily workstreams exceed the bounded content limit"
     );
-    validate_workstream_evidence(workstreams, expected_event_ids)?;
-    validate_context_links(workstreams, context_payload)
+    Ok(())
 }
 
 fn validate_workstream_evidence(
