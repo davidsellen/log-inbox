@@ -1,9 +1,10 @@
 # Daily Engineering Knowledge Roadmap
 
-## Current delivery — 2026-12-15
+## Current delivery — 2026-12-16
 
 - **Delivered in [PR #6](https://github.com/davidsellen/log-inbox/pull/6).** Daily is the entry point. The [shared navigation](navigation.md) connects Daily, Space and Time report, with Settings on its own page. Space organizes work by product and feature. Time report supports editable estimates and CSV export. Daily lets the owner select new agent updates, compare a rebuilt summary, or skip updates with Undo.
 - **Navigation polish.** Signed-out Settings identifies the selected section and keeps protected controls hidden. Back and Forward revisit distinct sections while retaining unsaved values. A closed mobile drawer leaves the keyboard tab order and restores access at desktop width.
+- **Daily evidence.** Both preparation modes can retain an indivisible report longer than 280 characters with its citation and qualifications. If the evidence exceeds the [safe preparation limits](specs/llm-consolidation.md), Daily explains the source problem and preserves the existing draft. Changing models cannot resolve a source limit. This change has synthetic regression coverage. Live regeneration and model quality still require separate validation.
 - **Validated.** The [personal pilot](#personal-pilot-result--2026-12-03) passed M3 over 23 active days. Review time and factual editing effort were not measured. The pilot did not establish the benefit of reference context.
 - **First-run onboarding.** New owners confirm local setup in Settings → Agents. The guide covers the first agent report, an isolated Daily and Space example, and a first draft with or without a model. Existing installations retain their profile and destination. The local profile leaves Markdown sync off until the owner previews and saves a destination.
 - **Next.** Design Daily review and export for owner approval. Keep Mark as reviewed separate from Apply and preserve the exact revision used by each action.

@@ -3295,3 +3295,12 @@ test("Expired Daily session hides protected Settings and stops reads while signe
   await page.waitForTimeout(100);
   expect(requests.length).toBe(count);
 });
+
+ test("extended exact source projection retains Unicode and exclusion bounds", () => {
+  const text = "界".repeat(429) + " but acceptance remains pending";
+  const fact = {text, evidence_event_ids:["source"], source_clauses:[{text,evidence_event_id:"source"}]};
+  expect(reviewedFactText(fact,new Set())).toBe(text);
+  expect(reviewedFactText(fact,new Set(["source"]))).toBeNull();
+  const oversized = "界".repeat(2049);
+  expect(reviewedFactText({...fact,text:oversized,source_clauses:[{text:oversized,evidence_event_id:"source"}]},new Set())).toBeNull();
+});

@@ -2517,6 +2517,9 @@ function renderAttemptMessage(attempt) {
     } else if (attempt.state === "canceled") {
       message.textContent =
         "Cancelled. Your notes, activity and earlier draft are unchanged.";
+    } else if (attempt.failure_code === "source_evidence_unrepresentable") {
+      message.textContent =
+        "The activity cannot fit safely in a prepared draft. Review the activity or use an activity record. Your notes, activity and earlier draft are unchanged.";
     } else if (attempt.failure_code === "reference_context_invalid") {
       message.textContent =
         "Reference notes need attention. Your notes, activity and earlier draft are unchanged.";
