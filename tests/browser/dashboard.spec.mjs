@@ -1666,6 +1666,8 @@ test("refocused Daily restores in-memory CSRF authority from its session after r
 test("refocused Daily previews and saves first-run destination settings on the page", async ({ page }) => {
   const requests = await mockDaily(page, { workspaceProfile: null });
   await openDaily(page);
+  await page.locator('[data-settings-link="sync"]').click();
+  await page.locator("#sync-turn-on").click();
 
   await expect(page.getByRole("heading", { name: "Settings", exact: true })).toBeVisible();
   await page.getByLabel("Daily folder").fill("Journal");

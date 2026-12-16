@@ -9,6 +9,7 @@
   </head>
   <body data-page="daily" data-rail="Pick a day">
     <div data-shell-content>
+      <section id="onboarding-page" class="shell" hidden></section>
       <main class="shell" id="main-shell">
         <section id="daily-app" hidden>
           <section id="daily-panel" aria-labelledby="day-title">
@@ -435,6 +436,16 @@
               aria-labelledby="settings-agents-title"
             >
               <h2 id="settings-agents-title" tabindex="-1">Agents</h2>
+              <button id="resume-first-run" type="button" hidden>
+                Resume first-run guide
+              </button>
+              <div id="onboarding-agent-guide"></div>
+              <section
+                id="first-run-guide"
+                class="onboarding-guide"
+                aria-label="First-run guide"
+                hidden
+              ></section>
               <section class="settings-section">
                 <h3>Activity connections</h3>
                 <p class="subtle">
@@ -445,6 +456,7 @@
                   <summary>Connected activity sources</summary>
                   <ul id="intake-sources"></ul>
                 </details>
+                <span id="agent-connect-home" hidden></span>
                 <section
                   id="agent-connect"
                   class="agent-connect"
@@ -691,7 +703,7 @@
                 Preparation &amp; retention
               </h2>
               <p id="preparation-unavailable" class="notice" hidden>
-                Save a Markdown destination before configuring preparation and
+                Confirm local setup before configuring preparation and
                 retention.
               </p>
               <form id="automation-box" class="settings-section" hidden>
@@ -937,6 +949,13 @@
       </main>
     </div>
     <div data-shell-rail>
+      <aside id="onboarding-space-rail" hidden>
+        <p class="subtle">FROM AGENTS · EXAMPLE</p>
+        <p>⌄ Log Inbox</p>
+        <p>　Search</p>
+        <a href="/space">Open your real Space →</a>
+      </aside>
+
       <div id="rail-daily">
         <div class="cal" id="cal">
           <div class="mh">

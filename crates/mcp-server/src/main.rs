@@ -229,6 +229,8 @@ struct DailyApplyMaterial {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct WorkspaceSettingsDraft {
+    #[serde(default)]
+    markdown_sync_enabled: Option<bool>,
     timezone: String,
     daily_root: String,
     daily_pattern: String,
@@ -900,12 +902,18 @@ async fn refocus_agent_connections(
         .source_last_seen()
         .map_err(|error| ApiError::internal(error.to_string()))?;
     let public_ingest_url = std::env::var("LOG_INBOX_PUBLIC_INGEST_URL").ok();
-    Ok(Json(agent_setup::agent_connections(
+    let mut connections = agent_setup::agent_connections(
         &fields,
         &last_seen,
         public_ingest_url.as_deref(),
         &known_space_names(&state, &profile.id),
-    )))
+    );
+    connections["latest_report"] = state
+        .store
+        .latest_original_report()
+        .map_err(|error| ApiError::internal(error.to_string()))?
+        .unwrap_or(Value::Null);
+    Ok(Json(connections))
 }
 
 #[derive(Debug, Deserialize)]
@@ -2840,7 +2848,7 @@ async fn refocus_save_workspace_settings(
     };
     let profile = state
         .store
-        .save_active_workspace_profile(
+        .save_active_workspace_profile_with_sync(
             workspace.root_binding(),
             &settings.timezone,
             &settings.daily_root,
@@ -2848,6 +2856,7 @@ async fn refocus_save_workspace_settings(
             settings.template_path.as_deref(),
             &settings.link_style,
             expected,
+            settings.markdown_sync_enabled.unwrap_or(true),
         )
         .map_err(|error| ApiError::conflict(error.to_string()))?;
     Ok(Json(json!({
@@ -2863,7 +2872,28 @@ fn preview_workspace_settings(
     input: WorkspaceSettingsDraft,
 ) -> Result<(WorkspaceSettingsDraft, String, String, InspectedWorkspace), ApiError> {
     let workspace = inspect_refocus_workspace(state)?;
+    let active = state
+        .store
+        .active_workspace_profile()
+        .map_err(|error| ApiError::internal(error.to_string()))?;
+    if input.markdown_sync_enabled == Some(false)
+        && active.as_ref().is_some_and(|p| p.markdown_sync_enabled)
+    {
+        return Err(ApiError::conflict(
+            "existing Markdown destinations cannot be disabled by local setup",
+        ));
+    }
     let settings = WorkspaceSettingsDraft {
+        markdown_sync_enabled: Some(
+            input.markdown_sync_enabled.unwrap_or(
+                state
+                    .store
+                    .active_workspace_profile()
+                    .map_err(|error| ApiError::internal(error.to_string()))?
+                    .map(|p| p.markdown_sync_enabled)
+                    .unwrap_or(true),
+            ),
+        ),
         timezone: input.timezone.trim().to_owned(),
         daily_root: input.daily_root.trim().trim_matches('/').to_owned(),
         daily_pattern: input.daily_pattern.trim().to_owned(),
@@ -2894,6 +2924,24 @@ fn preview_workspace_settings(
             MarkdownPathMode::MayCreate,
         )
         .map_err(|error| ApiError::bad_request(error.to_string()))?;
+    if settings.markdown_sync_enabled == Some(true)
+        && active.as_ref().is_none_or(|p| !p.markdown_sync_enabled)
+    {
+        use cap_fs_ext::DirExt;
+        use cap_primitives::fs::{AccessModes, AccessType};
+        let destination = std::path::Path::new(&destination_example);
+        let mut parent = destination.parent().unwrap_or(std::path::Path::new(""));
+        while !parent.as_os_str().is_empty() && !workspace.directory().is_dir(parent) {
+            parent = parent.parent().unwrap_or(std::path::Path::new(""));
+        }
+        let parent = if parent.as_os_str().is_empty() {
+            std::path::Path::new(".")
+        } else {
+            parent
+        };
+        workspace.directory().access(parent, AccessType::Access(AccessModes { readable: false, writable: true, executable: true }))
+            .map_err(|_| ApiError::bad_request("Markdown destination is not writable by the service. Select a writable mounted folder and preview it again; permissions and existing files have not been changed."))?;
+    }
     if let Some(template_path) = settings.template_path.as_deref() {
         workspace
             .resolve_markdown_path(
@@ -3896,6 +3944,9 @@ async fn refocus_daily_apply(
 ) -> Result<Json<Value>, ApiError> {
     authorize_refocus(&state, &headers, "vault:write", true)?;
     require_cutover_for_daily_mutation(&state)?;
+    if !active_refocus_workspace(&state)?.markdown_sync_enabled {
+        return Err(ApiError::conflict("Markdown sync is off"));
+    }
     let local_date = NaiveDate::parse_from_str(&date, "%Y-%m-%d")
         .map_err(|_| ApiError::bad_request("date must use YYYY-MM-DD"))?;
     let profile = active_refocus_workspace(&state)?;
@@ -4021,6 +4072,9 @@ async fn refocus_retry_daily_apply(
 ) -> Result<Json<Value>, ApiError> {
     authorize_refocus(&state, &headers, "vault:write", true)?;
     require_cutover_for_daily_mutation(&state)?;
+    if !active_refocus_workspace(&state)?.markdown_sync_enabled {
+        return Err(ApiError::conflict("Markdown sync is off"));
+    }
     let local_date = NaiveDate::parse_from_str(&date, "%Y-%m-%d")
         .map_err(|_| ApiError::bad_request("date must use YYYY-MM-DD"))?;
     let (profile, workspace) = active_refocus_context(&state)?;
@@ -4583,6 +4637,11 @@ fn daily_apply_material(
     local_date: NaiveDate,
 ) -> Result<DailyApplyMaterial, ApiError> {
     let (profile, workspace) = active_refocus_context(state)?;
+    if !profile.markdown_sync_enabled {
+        return Err(ApiError::conflict(
+            "Markdown sync is off; explicitly preview and save a destination in Settings first",
+        ));
+    }
     let day = state
         .store
         .daily_day(&profile.id, local_date)
@@ -9373,6 +9432,143 @@ mod knowledge_destination_tests {
     }
 
     #[tokio::test]
+    async fn local_setup_persists_sync_choice_and_requires_explicit_opt_in() {
+        let state = test_state();
+        let credentials = generate_session_credentials();
+        state
+            .store
+            .create_dashboard_session(
+                &credentials,
+                &[
+                    "logs:read".into(),
+                    "settings:write".into(),
+                    "vault:write".into(),
+                ],
+                Utc::now(),
+                Duration::hours(1),
+                Duration::hours(1),
+            )
+            .unwrap();
+        let cookie = format!("log_inbox_session={}", credentials.session_token);
+        let app = build_router(state.clone());
+        let draft = json!({"timezone":"Europe/Stockholm","daily_root":"Work Log","daily_pattern":"{date}.md","template_path":null,"link_style":"markdown","markdown_sync_enabled":false});
+        let preview = response_json(
+            json_response(
+                app.clone(),
+                "POST",
+                "/api/v2/settings/workspace/preview",
+                draft,
+                Some(&cookie),
+                Some(&credentials.csrf_token),
+            )
+            .await,
+        )
+        .await;
+        assert!(
+            state.store.active_workspace_profile().unwrap().is_none(),
+            "preview never saves"
+        );
+        let save = json!({"settings":preview["settings"],"preview_digest":preview["preview_digest"],"expected_profile_id":null,"expected_updated_at":null});
+        let response = json_response(
+            app.clone(),
+            "PUT",
+            "/api/v2/settings/workspace",
+            save.clone(),
+            Some(&cookie),
+            Some(&credentials.csrf_token),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let first = state.store.active_workspace_profile().unwrap().unwrap();
+        assert!(!first.markdown_sync_enabled);
+        assert_eq!(
+            std::fs::read_dir(state.workspace.canonical_root())
+                .unwrap()
+                .count(),
+            0,
+            "local setup creates no Markdown files"
+        );
+        assert_eq!(
+            json_response(
+                app.clone(),
+                "PUT",
+                "/api/v2/settings/workspace",
+                save,
+                Some(&cookie),
+                Some(&credentials.csrf_token)
+            )
+            .await
+            .status(),
+            StatusCode::CONFLICT,
+            "concurrent initial setup cannot overwrite"
+        );
+        assert!(
+            daily_apply_material(&state, NaiveDate::from_ymd_opt(2026, 12, 15).unwrap()).is_err()
+        );
+        let omitted = json!({"timezone":"UTC","daily_root":"Work Log","daily_pattern":"{date}.md","template_path":null,"link_style":"markdown"});
+        let preview = response_json(
+            json_response(
+                app.clone(),
+                "POST",
+                "/api/v2/settings/workspace/preview",
+                omitted,
+                Some(&cookie),
+                Some(&credentials.csrf_token),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(
+            preview["settings"]["markdown_sync_enabled"], false,
+            "legacy omitted flag preserves off"
+        );
+        let saved = json_response(app.clone(),"PUT","/api/v2/settings/workspace",json!({"settings":preview["settings"],"preview_digest":preview["preview_digest"],"expected_profile_id":first.id,"expected_updated_at":first.updated_at}),Some(&cookie),Some(&credentials.csrf_token)).await;
+        assert_eq!(saved.status(), StatusCode::OK);
+        let current = state.store.active_workspace_profile().unwrap().unwrap();
+        assert!(!current.markdown_sync_enabled);
+        let mut opt_in = preview["settings"].clone();
+        opt_in["markdown_sync_enabled"] = json!(true);
+        let preview = response_json(
+            json_response(
+                app.clone(),
+                "POST",
+                "/api/v2/settings/workspace/preview",
+                opt_in,
+                Some(&cookie),
+                Some(&credentials.csrf_token),
+            )
+            .await,
+        )
+        .await;
+        let saved = json_response(app.clone(),"PUT","/api/v2/settings/workspace",json!({"settings":preview["settings"],"preview_digest":preview["preview_digest"],"expected_profile_id":current.id,"expected_updated_at":current.updated_at}),Some(&cookie),Some(&credentials.csrf_token)).await;
+        assert_eq!(saved.status(), StatusCode::OK);
+        assert!(
+            state
+                .store
+                .active_workspace_profile()
+                .unwrap()
+                .unwrap()
+                .markdown_sync_enabled
+        );
+        let mut off = preview["settings"].clone();
+        off["markdown_sync_enabled"] = json!(false);
+        assert_eq!(
+            json_response(
+                app,
+                "POST",
+                "/api/v2/settings/workspace/preview",
+                off,
+                Some(&cookie),
+                Some(&credentials.csrf_token)
+            )
+            .await
+            .status(),
+            StatusCode::CONFLICT,
+            "existing destination cannot be disabled or strand Apply recovery"
+        );
+    }
+
+    #[tokio::test]
     async fn workspace_settings_require_csrf_and_preserve_the_active_profile_id() {
         let state = test_state();
         state
@@ -12184,6 +12380,7 @@ mod knowledge_destination_tests {
         let date = NaiveDate::from_ymd_opt(2026, 3, 29).unwrap();
         let created_at: DateTime<Utc> = "2026-01-01T00:00:00Z".parse().unwrap();
         let profile = log_inbox_core::models::WorkspaceProfile {
+            markdown_sync_enabled: true,
             id: "workspace_test".to_owned(),
             status: "active".to_owned(),
             root_binding: "root".to_owned(),

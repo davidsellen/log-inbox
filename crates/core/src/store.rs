@@ -1474,6 +1474,16 @@ impl Store {
             conn.pragma_update(None, "foreign_keys", "ON")?;
             result?;
         }
+        if current < 39 {
+            let transaction =
+                conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let has_sync: bool = transaction.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('workspace_profiles') WHERE name='markdown_sync_enabled')", [], |row| row.get(0))?;
+            if !has_sync {
+                transaction.execute_batch("ALTER TABLE workspace_profiles ADD COLUMN markdown_sync_enabled INTEGER NOT NULL DEFAULT 1 CHECK(markdown_sync_enabled IN (0,1));")?;
+            }
+            transaction.execute("INSERT OR IGNORE INTO schema_migrations(version,name,applied_at) VALUES(39,'optional Markdown sync',?1)", params![Utc::now().to_rfc3339()])?;
+            transaction.commit()?;
+        }
         ensure_foreign_key_integrity(&conn)?;
         Ok(())
     }
@@ -1755,7 +1765,7 @@ impl Store {
     pub fn active_workspace_profile(&self) -> Result<Option<WorkspaceProfile>> {
         let conn = self.connect()?;
         conn.query_row(
-            "SELECT id, status, root_binding, timezone, daily_root, daily_pattern, template_path, link_style, created_at, updated_at FROM workspace_profiles WHERE status = 'active'",
+            "SELECT id, status, root_binding, timezone, daily_root, daily_pattern, template_path, link_style, created_at, updated_at, markdown_sync_enabled FROM workspace_profiles WHERE status = 'active'",
             [],
             workspace_profile_from_row,
         )
@@ -1774,6 +1784,30 @@ impl Store {
         link_style: &str,
         expected_active: Option<(&str, DateTime<Utc>)>,
     ) -> Result<WorkspaceProfile> {
+        self.save_active_workspace_profile_with_sync(
+            root_binding,
+            timezone,
+            daily_root,
+            daily_pattern,
+            template_path,
+            link_style,
+            expected_active,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn save_active_workspace_profile_with_sync(
+        &self,
+        root_binding: &str,
+        timezone: &str,
+        daily_root: &str,
+        daily_pattern: &str,
+        template_path: Option<&str>,
+        link_style: &str,
+        expected_active: Option<(&str, DateTime<Utc>)>,
+        markdown_sync_enabled: bool,
+    ) -> Result<WorkspaceProfile> {
         validate_workspace_profile(
             root_binding,
             timezone,
@@ -1786,13 +1820,17 @@ impl Store {
         let transaction = conn.transaction()?;
         let active = transaction
             .query_row(
-                "SELECT id, status, root_binding, timezone, daily_root, daily_pattern, template_path, link_style, created_at, updated_at FROM workspace_profiles WHERE status = 'active'",
+                "SELECT id, status, root_binding, timezone, daily_root, daily_pattern, template_path, link_style, created_at, updated_at, markdown_sync_enabled FROM workspace_profiles WHERE status = 'active'",
                 [],
                 workspace_profile_from_row,
             )
             .optional()?;
         let now = Utc::now();
         let id = if let Some(active) = active {
+            anyhow::ensure!(
+                !active.markdown_sync_enabled || markdown_sync_enabled,
+                "existing Markdown destinations cannot be disabled by local setup"
+            );
             let (expected_id, expected_updated_at) = expected_active
                 .context("active workspace update requires its expected ID and update timestamp")?;
             anyhow::ensure!(
@@ -1843,6 +1881,10 @@ impl Store {
             )?;
             id
         };
+        transaction.execute(
+            "UPDATE workspace_profiles SET markdown_sync_enabled = ?1 WHERE id = ?2",
+            params![markdown_sync_enabled, id],
+        )?;
         transaction.commit()?;
         self.workspace_profile(&id)?
             .context("saved active workspace profile is missing")
@@ -1921,7 +1963,7 @@ impl Store {
     fn workspace_profile(&self, id: &str) -> Result<Option<WorkspaceProfile>> {
         let conn = self.connect()?;
         conn.query_row(
-            "SELECT id, status, root_binding, timezone, daily_root, daily_pattern, template_path, link_style, created_at, updated_at FROM workspace_profiles WHERE id = ?1",
+            "SELECT id, status, root_binding, timezone, daily_root, daily_pattern, template_path, link_style, created_at, updated_at, markdown_sync_enabled FROM workspace_profiles WHERE id = ?1",
             params![id],
             workspace_profile_from_row,
         )
@@ -2784,6 +2826,7 @@ fn validate_relative_workspace_path(path: &str, allow_empty: bool) -> Result<()>
 
 fn workspace_profile_from_row(row: &Row<'_>) -> rusqlite::Result<WorkspaceProfile> {
     Ok(WorkspaceProfile {
+        markdown_sync_enabled: row.get(10)?,
         id: row.get(0)?,
         status: row.get(1)?,
         root_binding: row.get(2)?,
@@ -3043,7 +3086,7 @@ mod tests {
     #[test]
     fn applies_versioned_schema_migrations_idempotently() {
         let store = temp_store();
-        assert_eq!(store.schema_version().expect("version reads"), 38);
+        assert_eq!(store.schema_version().expect("version reads"), 39);
         let snapshot_columns: Vec<String> = store
             .connect()
             .unwrap()
@@ -3064,7 +3107,7 @@ mod tests {
         }
 
         store.initialize().expect("reinitialization succeeds");
-        assert_eq!(store.schema_version().expect("version remains"), 38);
+        assert_eq!(store.schema_version().expect("version remains"), 39);
     }
 
     #[test]
@@ -3132,7 +3175,7 @@ mod tests {
         let verification = store
             .create_verified_backup(&backup_path)
             .expect("backup succeeds");
-        assert_eq!(verification.schema_version, 38);
+        assert_eq!(verification.schema_version, 39);
         assert_eq!(verification.event_count, 1);
         assert_eq!(verification.integrity_check, "ok");
         assert!(store.create_verified_backup(&backup_path).is_err());
@@ -3240,6 +3283,54 @@ mod tests {
                 )
                 .is_err()
         );
+    }
+
+    #[test]
+    fn migration_preserves_existing_sync_and_local_profile_choice_survives_reopen() {
+        let store = temp_store();
+        let legacy = store
+            .save_active_workspace_profile(
+                "binding",
+                "UTC",
+                "Work Log",
+                "{date}.md",
+                None,
+                "markdown",
+                None,
+            )
+            .unwrap();
+        let conn = store.connect().unwrap();
+        conn.execute_batch("DELETE FROM schema_migrations WHERE version=39; ALTER TABLE workspace_profiles DROP COLUMN markdown_sync_enabled;").unwrap();
+        drop(conn);
+        let upgraded = Store::open(store.db_path.clone()).unwrap();
+        assert_eq!(
+            upgraded.active_workspace_profile().unwrap().unwrap(),
+            legacy
+        );
+        upgraded.initialize().unwrap();
+        assert!(
+            upgraded
+                .active_workspace_profile()
+                .unwrap()
+                .unwrap()
+                .markdown_sync_enabled
+        );
+        let local = temp_store();
+        let saved = local
+            .save_active_workspace_profile_with_sync(
+                "binding",
+                "UTC",
+                "Work Log",
+                "{date}.md",
+                None,
+                "markdown",
+                None,
+                false,
+            )
+            .unwrap();
+        let reopened = Store::open(local.db_path.clone()).unwrap();
+        assert_eq!(reopened.active_workspace_profile().unwrap().unwrap(), saved);
+        assert!(!saved.markdown_sync_enabled);
     }
 
     #[test]

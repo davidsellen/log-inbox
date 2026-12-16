@@ -12,6 +12,10 @@ Before a cutover, the service creates a new destination with SQLite's online bac
 
 ## Tables
 
+### workspace_profiles
+
+Migration 39 adds `markdown_sync_enabled` to the stable profile. Existing rows default to enabled, preserving their previously configured destinations. First-run local setup saves the profile and disabled flag in one transaction. This flag controls Daily Markdown writes, independently of profile readiness. It leaves frozen day destinations, revisions and Apply journals unchanged.
+
 ### log_events
 
 | Column | Purpose |

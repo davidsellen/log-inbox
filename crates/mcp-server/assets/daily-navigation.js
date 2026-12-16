@@ -30,7 +30,12 @@ export function createNavigation({
   getSettings,
   getDashboard,
 }) {
+  // Capture intent before boot canonicalizes an automatic day into the URL.
+  state.dateExplicit =
+    history.state?.route?.dateExplicit ??
+    validDate(new URL(location.href).searchParams.get("date"));
   let navigationIndex = 0;
+  let setupDefaultDay = null;
 
   let restoringHistory = false;
   let dailyPosition = null;
@@ -51,6 +56,7 @@ export function createNavigation({
   function currentRoute() {
     return {
       date: state.date,
+      dateExplicit: state.dateExplicit,
       view: state.view,
       dialog: document.querySelector("dialog[open]")?.id || null,
       target: state.navigationTarget || null,
@@ -145,6 +151,7 @@ export function createNavigation({
     setActive(settings ? "settings" : knowledge ? "space" : "daily");
     document.title = `Log Inbox · ${settings ? "Settings" : knowledge ? "Reference notes" : "Daily"}`;
     setRailLabel(settings ? "Settings sections" : "Pick a day");
+    getSettings().renderGuide();
   }
 
   function closeVisibleDialogs() {
@@ -159,8 +166,13 @@ export function createNavigation({
   ) {
     if (route.view === "dashboard")
       route = { ...route, view: "settings", section: "overview" };
+    const previousHistoryDate = route.date;
     route = {
-      date: route.date || state.date,
+      date:
+        fromHistory && route.dateExplicit === false && setupDefaultDay
+          ? setupDefaultDay
+          : route.date || state.date,
+      dateExplicit: route.dateExplicit ?? state.dateExplicit,
       view: ROUTE_VIEWS.includes(route.view) ? route.view : "daily",
       dialog: route.dialog || null,
       target: route.target || null,
@@ -173,6 +185,7 @@ export function createNavigation({
       return false;
     }
     const previous = currentRoute();
+    state.dateExplicit = route.dateExplicit;
     const changedDay = route.date !== state.date;
     if (previous.view === "daily" && route.view !== "daily")
       dailyPosition = {
@@ -202,8 +215,10 @@ export function createNavigation({
       state.settingsSection === "overview"
     )
       void getDashboard().load();
-    if (fromHistory) navigationIndex = index;
-    else if (JSON.stringify(previous) !== JSON.stringify(route))
+    if (fromHistory) {
+      navigationIndex = index;
+      if (previousHistoryDate !== route.date) writeHistory(route, false);
+    } else if (JSON.stringify(previous) !== JSON.stringify(route))
       writeHistory(route, true);
     if (route.dialog) {
       const dialog = $(route.dialog);
@@ -278,7 +293,7 @@ export function createNavigation({
   }
 
   async function selectDay(date, target = null) {
-    return navigateRoute({ date, view: "daily", target });
+    return navigateRoute({ date, dateExplicit: true, view: "daily", target });
   }
 
   async function selectView(
@@ -358,6 +373,15 @@ export function createNavigation({
     return true;
   }
 
+  function useDefaultDay(date) {
+    setupDefaultDay = date;
+    if (state.dateExplicit) return;
+    state.date = date;
+    $("day").value = date;
+    // Update the current place without adding a user navigation or losing intent.
+    writeHistory(currentRoute(), false);
+  }
+
   function installNavigation() {
     history.replaceState(
       { logInboxIndex: 0, route: currentRoute() },
@@ -381,6 +405,7 @@ export function createNavigation({
       const url = new URL(location.href);
       const route = event.state?.route || {
         date: url.searchParams.get("date") || state.date,
+        dateExplicit: validDate(url.searchParams.get("date")),
         view:
           url.pathname === "/settings"
             ? "settings"
@@ -416,5 +441,6 @@ export function createNavigation({
     dialogHasChanges,
     navigationBusy,
     installNavigation,
+    useDefaultDay,
   };
 }

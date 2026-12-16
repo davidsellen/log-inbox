@@ -34,21 +34,27 @@ The host or Compose configuration mounts one Markdown workspace at `LOG_INBOX_WO
 
 ### `GET /api/v2/settings/workspace`
 
-Requires `logs:read`. Returns the configured server path, the active stable profile when present, and whether its reviewed binding still matches the mounted directory.
+Requires `logs:read`. Returns the configured server path, the active stable profile when present, and whether its reviewed binding still matches the mounted directory. The profile field `markdown_sync_enabled` records whether Daily can offer Apply. A local profile with sync off still supports Daily, Space and Time report.
 
 ### `POST /api/v2/settings/workspace/preview`
 
 Requires `settings:write` and CSRF. Validates an IANA timezone, relative daily root, supported date-token pattern, optional existing Markdown template, and link style. It rejects traversal, protected editor/Git locations, symlinks, and non-Markdown targets. The response contains the normalized settings, an example resolved destination, and a digest binding the reviewed values to the current mount. It saves nothing.
 
+First-run local setup sends `markdown_sync_enabled: false`. Preview binds this choice to the settings digest. Omitting the field preserves the current setting or uses the historical enabled default for a first profile. Local setup cannot turn off an existing Markdown destination.
+
 ### `PUT /api/v2/settings/workspace`
 
 Requires `settings:write`, CSRF, and the exact preview digest. It activates the first workspace profile or updates the active profile in place using its expected ID and timestamp, preserving the stable workspace ID. Existing days retain their frozen timezone and destination. A replaced mount or stale settings editor returns `409 Conflict` and must be reviewed again.
+
+When sync is off, Daily Apply preview, confirmation and retry return `409 Conflict`. Enabling sync requires an explicit destination preview and save with `markdown_sync_enabled: true`. Saving never applies a draft.
 
 ## Dashboard navigation and history
 
 The dashboard no longer displays a recent-day list or exposes its count setting. The existing dashboard-preference endpoint and overview limit remain supported for API compatibility; no stored preferences are deleted.
 
 `GET /api/v2/settings/dashboard` requires `logs:read` and an active reviewed workspace. Returns `{ "recent_days": 10 }` by default. `PUT` accepts the same shape with 7, 10, 14 or 30, requires `settings:write` and CSRF, and saves only workspace-scoped app preferences. Invalid values return 400; no scheduling, retention or Markdown behaviour changes. Explicit saves use last-write-wins semantics for this display-only setting.
+
+`GET /api/v2/settings/agent-connections` requires `logs:read` and a matching profile. Alongside setup instructions, `latest_report` returns the most recently received non-manual report or null. Use the event timestamp in the workspace timezone to open the corresponding day. Receiving a report does not prove that every configured agent is connected. Setup instructions refer to the ingest credential by variable name.
 
 `GET /api/v2/settings/agent-guidance` requires `logs:read` and returns the workspace's recommended metadata fields, the supported field catalog, a copyable instruction snippet, and bounded coverage grouped by source for up to 500 events from the last 30 days. Coverage is advisory; missing values never block ingestion or Daily generation. `PUT` requires `settings:write` and CSRF and saves a unique subset of supported fields to the active workspace. Log Inbox does not edit agent-local instruction files.
 
