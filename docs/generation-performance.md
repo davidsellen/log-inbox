@@ -2,9 +2,29 @@
 
 Daily exposes the current attempt, elapsed time and the configured total timeout. Server logs record model request time and prompt byte counts without recording prompts, note contents or credentials. A fast HTTP acceptance response is not a completed draft.
 
-Daily deterministically prepares source-scoped fact cards, then makes one composition request per existing evidence group. Each request remains subject to the hard input limit; groups and server-owned evidence identities are preserved. Invalid output fails without a fallback or transport retry. All work shares the existing attempt deadline. Progress counts validated groups, not generated tokens. Historical batching experiments below describe earlier contracts.
+Semantic preparation builds a source ledger, preserves the underlying reports and requests a short recap with citations. A content validation failure can trigger one corrective request within the same deadline. A failed request never silently switches to an activity list. The owner can choose that recovery path separately. Historical batching experiments below describe earlier contracts.
 
 Reference snapshots are validated before inference. A mapped note outside the selected usable collections fails explicitly; Daily offers a one-attempt retry without reference notes rather than reading unselected files. This does not change reference settings.
+
+## Frozen local evaluation
+
+Use an isolated Ollama instance with cloud access disabled, no outbound route and already installed weights. Verify the exact local model name and full digest against the installed inventory. A loopback address alone cannot establish that a server keeps data local. The evaluator accepts only a literal `http://127.0.0.1:<port>/v1` endpoint, checks the local inventory and sends no credentials.
+
+Prepare an owner-approved JSON array of 20–31 distinct saved days outside the checkout. Each item must have a `local_date` in YYYY-MM-DD format, positive `revision_number`, 1–500 complete `events` in snapshot order using the `StoredLogEvent` shape and a `manual_entries` array of selected notes with `id` and `text`. Check source digests and note availability before selection. Keep the fixture read-only and restrict its directory and the output directory to the owner. Never commit private inputs, outputs or model traces.
+
+```sh
+export LOG_INBOX_PASS5_BASE_URL=http://127.0.0.1:11434/v1
+export LOG_INBOX_PASS5_MODEL=granite3.3:2b
+export LOG_INBOX_PASS5_MODEL_DIGEST="$LOCAL_WEIGHT_SHA256"
+export LOG_INBOX_PASS5_INPUT="$PRIVATE_DIR/cases.json"
+export LOG_INBOX_PASS5_OUTPUT="$PRIVATE_DIR/results"
+cargo test -p log-inbox-mcp-server evaluation::evaluate_local_settings_compatibility -- --exact --ignored --nocapture
+cargo test -p log-inbox-mcp-server evaluation::evaluate_local_semantic_days -- --exact --ignored
+```
+
+The first command tests synthetic Settings compatibility. The second runs the production semantic pipeline serially with the max-tokens profile, no reference notes and no application database. Owner notes stay separate from inference. The private output includes a manifest and one result per day. Repeating the same invocation resumes missing days. Use a fresh directory for a new comparison.
+
+Count every day in the denominator, including failed attempts. A successful test process means the evaluation ran. Inspect individual statuses, compare retained event identities with the input and check recap claims against their citations. Use content-free request counts to distinguish a first response from a corrective retry. Measure active review time and factual corrections separately with the owner. Generation duration excludes setup, saving and review.
 
 ## Repeatable local-model measurement
 
@@ -21,7 +41,7 @@ cargo test -p log-inbox-mcp-server benchmark_representative_days -- --ignored --
 
 For each day it compares activity-only and supplied context, with two consecutive passes. Every pass validates the structured output and has the configured total timeout. A failed or timed-out result remains a result, not a fast successful sample. A first pass is **not automatically cold**: note the model's actual load state separately. To measure cold loading, use an isolated provider started without a loaded model; do not unload a model serving active Daily work.
 
-Empty context fixtures skip the duplicate context run. Set `LOG_INBOX_BENCHMARK_VARIANT=baseline` to measure the historical free-prose single-group strategy on the same fixture and model. Omit it for the current source-card/selection pipeline. These are different generation contracts, not a batching-only speed comparison. The benchmark reports a legacy raw-evidence prompt-size diagnostic; it is not the sum of actual v9 request sizes. Progress prints completed/total groups. Keep the model idle from other workloads during comparisons and do not run both variants concurrently.
+Empty context fixtures skip the duplicate context run. Set `LOG_INBOX_BENCHMARK_VARIANT=baseline` to measure the historical free-prose single-group strategy on the same fixture and model. Omit it for the current semantic recap pipeline. These are different generation contracts, not a batching-only speed comparison. The benchmark reports a legacy raw-evidence prompt-size diagnostic; it is not the sum of actual v9 request sizes. Progress prints completed/total groups. Keep the model idle from other workloads during comparisons and do not run both variants concurrently.
 
 Compare output usefulness as well as elapsed time. Context is worthwhile only if it improves factual usefulness or reduces editing. Do not lower evidence coverage or claim a speed improvement from a faster invalid output. Keep the existing timeout until measured representative results justify a change.
 

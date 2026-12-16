@@ -13572,3 +13572,45 @@ mod time_sheet_tests {
         assert_eq!(parse_time_sheet_rows(&long, 1).unwrap()[0].len(), 220);
     }
 }
+
+/// Reapply the production model and focus checks to stored evaluation output.
+/// Source cards are reconstructed offline; no semantic regrouping is needed
+/// because focus depends on original facts and the stored workstream membership.
+#[cfg(test)]
+pub(crate) fn validate_evaluation_semantic_recap(
+    draft: &StructuredDailyDraft,
+    events: &[StoredLogEvent],
+) -> Result<(), String> {
+    let recap = draft.recap.as_ref().ok_or(DAILY_CONTENT_ERROR)?;
+    parse_daily_recap(
+        &serde_json::to_string(recap).map_err(|_| DAILY_SCHEMA_ERROR)?,
+        events,
+    )?;
+    let fact = |fact: &log_inbox_core::models::DailyRecapFact| -> Result<Value, String> {
+        let refs = fact
+            .evidence_event_ids
+            .iter()
+            .map(|id| {
+                events
+                    .iter()
+                    .position(|event| &event.id == id)
+                    .ok_or_else(|| DAILY_CONTENT_ERROR.to_owned())
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(json!({"claim":fact.text,"evidence_refs":refs}))
+    };
+    let topics = recap
+        .topics
+        .iter()
+        .map(|topic| {
+            Ok(json!({"title":topic.title,
+        "done":topic.done.as_ref().map(&fact).transpose()?,
+        "pending":topic.pending.as_ref().map(&fact).transpose()?}))
+        })
+        .collect::<Result<Vec<Value>, String>>()?;
+    let wire = json!({"summary":fact(&recap.summary)?,"topics":topics});
+    let ledger = prepare_source_based_ledger(events)?;
+    let focus = daily_recap_focus(&ledger, events, &draft.workstreams)?;
+    parse_focused_daily_recap(&wire.to_string(), events, &focus)?;
+    Ok(())
+}

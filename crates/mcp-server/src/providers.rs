@@ -724,15 +724,26 @@ fn provider_error(error: &str) -> ApiError {
     } else if error.contains("HTTP 5")
         || error.contains("429")
         || error.contains("connection failed")
+        || error.contains("transfer failed")
     {
         (
-            "Provider is temporarily unavailable; try again",
+            "Provider is unavailable. Check the saved endpoint and that the server is running, then retry.",
             "provider_unavailable",
+        )
+    } else if error.contains("model list") {
+        (
+            "Provider returned an unreadable model list. Check the saved API endpoint or enter a model ID manually.",
+            "provider_response_invalid",
+        )
+    } else if error.contains("HTTP 400") || error.contains("HTTP 422") {
+        (
+            "Provider rejected the structured request. Check the model ID and compatible API support, or test another model.",
+            "provider_incompatible",
         )
     } else {
         (
-            "Model does not support the Daily structured response contract",
-            "provider_incompatible",
+            "The model returned an invalid Daily response. Retry the test or choose another model.",
+            "provider_output_invalid",
         )
     };
     ApiError::unprocessable(message).with_code(code)
@@ -832,6 +843,53 @@ async fn test_model(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn provider_failures_are_actionable_and_do_not_claim_invalid_output_is_unsupported() {
+        for (error, code, action) in [
+            (
+                "Model connection failed",
+                "provider_unavailable",
+                "saved endpoint",
+            ),
+            (
+                "Model response transfer failed",
+                "provider_unavailable",
+                "retry",
+            ),
+            (
+                "LLM provider returned HTTP 400 Bad Request",
+                "provider_incompatible",
+                "another model",
+            ),
+            (
+                "LLM provider returned HTTP 401 Unauthorized",
+                "provider_authentication",
+                "API key",
+            ),
+            (
+                "Model compatibility test timed out",
+                "provider_timeout",
+                "try again",
+            ),
+            (
+                "invalid model list",
+                "provider_response_invalid",
+                "manually",
+            ),
+            (
+                "Daily schema invalid private-response-sentinel",
+                "provider_output_invalid",
+                "Retry",
+            ),
+        ] {
+            let failure = provider_error(error);
+            assert_eq!(failure.failure_code, Some(code));
+            assert!(failure.message.contains(action));
+            assert!(!failure.message.contains("private-response-sentinel"));
+            assert!(!failure.message.contains("Model does not support"));
+        }
+    }
+
     fn fixture() -> (AppState, HeaderMap, String) {
         let root = std::env::temp_dir().join(format!("provider-api-{}", Uuid::new_v4()));
         std::fs::create_dir_all(root.join("workspace")).unwrap();
