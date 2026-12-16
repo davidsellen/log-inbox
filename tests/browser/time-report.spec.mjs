@@ -66,7 +66,7 @@ function days() {
   ];
 }
 
-async function mockTimeReport(page, { session = 200 } = {}) {
+async function mockTimeReport(page, { session = 200, reportDays = days() } = {}) {
   await page.clock.setFixedTime(new Date("2026-11-04T10:00:00"));
   const calls = [];
   const report = {
@@ -75,7 +75,7 @@ async function mockTimeReport(page, { session = 200 } = {}) {
     timezone: "Europe/Stockholm",
     filters: { weekdays_only: true, exclude_projects: [], exclude_sources: [] },
     idle_gap_minutes: 30,
-    days: days(),
+    days: reportDays,
   };
   const files = {
     "/time-report": ["text/html", await asset("time-report.html")],
@@ -259,4 +259,18 @@ test("A signed-out visit points to Daily instead of showing a dead form", async 
   await page.goto(url);
   await expect(page.locator("#li-notices [data-notice='signedout']")).toBeVisible();
   await expect(page.locator("#tr-controls")).toBeHidden();
+});
+
+
+test("Time report names the retained reviewed revision and preserves an owner description override", async ({ page }) => {
+  const reportDays = days();
+  reportDays[0].reviewed_revision_number = 3;
+  reportDays[0].current_revision_number = 4;
+  reportDays[0].rows[0].description_source = "daily_note";
+  reportDays[0].rows[0].override_description = "Owner description remains intact";
+  await mockTimeReport(page, { reportDays });
+  await page.goto(url);
+  const entry = page.locator("#day-2026-11-04 .er").filter({ hasText: "Owner description remains intact" });
+  await expect(entry).toContainText("Reviewed summary · revision 3 · newer draft revision 4 not reviewed · your description override retained");
+  await expect(entry).not.toContainText("Reviewed summary · revision 4");
 });

@@ -1485,6 +1485,23 @@ impl Store {
             transaction.commit()?;
         }
         ensure_foreign_key_integrity(&conn)?;
+        if current < 40 {
+            let transaction =
+                conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            transaction.execute_batch("CREATE TABLE IF NOT EXISTS daily_revision_reviews (
+                revision_id TEXT NOT NULL REFERENCES proposal_revisions(id) ON DELETE RESTRICT,
+                workspace_id TEXT NOT NULL, local_date TEXT NOT NULL,
+                content_hash TEXT NOT NULL, projection_hash TEXT NOT NULL,
+                preview_markdown TEXT NOT NULL, content_json TEXT NOT NULL, reviewed_at TEXT NOT NULL, PRIMARY KEY(revision_id,projection_hash)
+            );
+            CREATE INDEX IF NOT EXISTS idx_daily_revision_reviews_day ON daily_revision_reviews(workspace_id,local_date,reviewed_at);
+            CREATE TABLE IF NOT EXISTS daily_apply_review_material (
+                operation_id TEXT PRIMARY KEY REFERENCES apply_operations(id) ON DELETE CASCADE,
+                projection_hash TEXT NOT NULL, preview_markdown TEXT NOT NULL, content_json TEXT NOT NULL
+            );")?;
+            transaction.execute("INSERT OR IGNORE INTO schema_migrations(version,name,applied_at) VALUES(40,'exact Daily revision review',?1)", params![Utc::now().to_rfc3339()])?;
+            transaction.commit()?;
+        }
         Ok(())
     }
 
@@ -3086,7 +3103,7 @@ mod tests {
     #[test]
     fn applies_versioned_schema_migrations_idempotently() {
         let store = temp_store();
-        assert_eq!(store.schema_version().expect("version reads"), 39);
+        assert_eq!(store.schema_version().expect("version reads"), 40);
         let snapshot_columns: Vec<String> = store
             .connect()
             .unwrap()
@@ -3107,7 +3124,7 @@ mod tests {
         }
 
         store.initialize().expect("reinitialization succeeds");
-        assert_eq!(store.schema_version().expect("version remains"), 39);
+        assert_eq!(store.schema_version().expect("version remains"), 40);
     }
 
     #[test]
@@ -3175,7 +3192,7 @@ mod tests {
         let verification = store
             .create_verified_backup(&backup_path)
             .expect("backup succeeds");
-        assert_eq!(verification.schema_version, 39);
+        assert_eq!(verification.schema_version, 40);
         assert_eq!(verification.event_count, 1);
         assert_eq!(verification.integrity_check, "ok");
         assert!(store.create_verified_backup(&backup_path).is_err());
@@ -3300,7 +3317,7 @@ mod tests {
             )
             .unwrap();
         let conn = store.connect().unwrap();
-        conn.execute_batch("DELETE FROM schema_migrations WHERE version=39; ALTER TABLE workspace_profiles DROP COLUMN markdown_sync_enabled;").unwrap();
+        conn.execute_batch("DELETE FROM schema_migrations WHERE version>=39; ALTER TABLE workspace_profiles DROP COLUMN markdown_sync_enabled;").unwrap();
         drop(conn);
         let upgraded = Store::open(store.db_path.clone()).unwrap();
         assert_eq!(

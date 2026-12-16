@@ -382,6 +382,15 @@ function entryRow(row, label, depth) {
   const text = el("div", "tx");
   if (label) text.append(el("b", "", label), " ");
   text.append(descriptionView(row));
+  const day = state.report?.days?.find((day) => day.date === row.date);
+  if (row.description_source === "daily_note" && day?.reviewed_revision_number)
+    text.append(
+      el(
+        "span",
+        "hint",
+        `Reviewed summary · revision ${day.reviewed_revision_number}${day.current_revision_number > day.reviewed_revision_number ? ` · newer draft revision ${day.current_revision_number} not reviewed` : ""}${row.override_description != null ? " · your description override retained" : ""}`,
+      ),
+    );
   if (spaceOf(row)[0] === OTHER)
     text.append(el("span", "hint", "not placed yet · still counts"));
   if (row.event_ids.length && !row.manual) {
@@ -819,7 +828,9 @@ const workRowsOf = (report) => report.days.flatMap(workRows);
 function render() {
   const report = state.report;
   const rows = workRowsOf(report);
-  setLocked(!state.csrf && rows.length > 0, { onSignedIn: () => location.reload() });
+  setLocked(!state.csrf && rows.length > 0, {
+    onSignedIn: () => location.reload(),
+  });
   $("tr-bar").hidden = false;
   $("tr-export").hidden = false;
   $("tr-custom").hidden = state.mode !== "days";
@@ -1614,7 +1625,8 @@ function readUrl() {
 }
 
 const matchesSpace = (row) =>
-  state.space === "all" || spaceOf(row).some((name) => slug(name) === state.space);
+  state.space === "all" ||
+  spaceOf(row).some((name) => slug(name) === state.space);
 
 function filterReport(report) {
   if (state.space === "all") return report;
@@ -1647,7 +1659,10 @@ function paintRail() {
   }
   weeks.replaceChildren(...items);
   const show = $("tr-show");
-  const options = [["all", "All"], ...state.products.map((name) => [slug(name), name])];
+  const options = [
+    ["all", "All"],
+    ...state.products.map((name) => [slug(name), name]),
+  ];
   show.replaceChildren(
     ...options.map(([key, name]) => {
       const item = el("button", `it${key === state.space ? " sel" : ""}`);
@@ -1771,8 +1786,9 @@ function bindEvents() {
   const step = (count) => void goToWeek(addDays(state.weekStart, 7 * count));
   $("tr-week-prev").addEventListener("click", () => step(-1));
   $("tr-week-next").addEventListener("click", () => step(1));
-  $("tr-this-week").addEventListener("click", () =>
-    void goToWeek(mondayOf(new Date())),
+  $("tr-this-week").addEventListener(
+    "click",
+    () => void goToWeek(mondayOf(new Date())),
   );
   registerKeys({
     step,

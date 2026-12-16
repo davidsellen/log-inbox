@@ -276,6 +276,12 @@ async function loadDay() {
       })),
     ]);
     if (version !== dayLoadVersion || date !== state.date) return false;
+    if (
+      state.rebuildComparison &&
+      (state.rebuildComparison.identity.date !== date ||
+        state.rebuildComparison.identity.id !== data.current_revision?.id)
+    )
+      state.rebuildComparison = null;
     state.data = data;
     state.overview = overview;
     state.contextDetails = contextDetails;
@@ -323,9 +329,41 @@ function renderDaily() {
     : "";
   const dismissed = data.day?.review_status === "dismissed";
   $("status").textContent = data.current_revision
-    ? `${applied ? "Applied to Markdown · " : ""}Revision ${data.current_revision.revision_number}${dismissed ? " · Dismissed" : ""}${freshness}${expiry}`
+    ? `${data.current_revision_reviewed ? "Reviewed · " : "Not reviewed · "}${applied ? "Applied to Markdown · " : ""}Revision ${data.current_revision.revision_number}${dismissed ? " · Dismissed" : ""}${freshness}${expiry}`
     : "";
-  $("dismiss").hidden = !data.current_revision;
+  $("review-badge").hidden = !data.current_revision;
+  $("review-badge").textContent = data.current_revision_reviewed
+    ? "Reviewed"
+    : "Not reviewed";
+  $("applied-badge").hidden = !applied;
+  $("revision-technical").textContent = data.current_revision
+    ? `Revision ${data.current_revision.revision_number} · ${data.current_revision.content_hash || ""}`
+    : "";
+  document.querySelector(".draft-safety").textContent = settings.syncOn
+    ? "Markdown changes only after you confirm Apply for this day."
+    : "Markdown sync is off. Review and export this saved summary here.";
+  const reviewed = data.reviewed_revision;
+  $("previous-review").hidden = !reviewed || data.current_revision_reviewed;
+  if (reviewed) {
+    $("previous-review-label").textContent =
+      `Previously reviewed revision ${reviewed.revision_number} · ${reviewed.reviewed_at}`;
+    $("previous-review-markdown").textContent =
+      data.reviewed_preview_markdown ||
+      reviewed.reviewed_preview_markdown ||
+      "";
+  }
+  $("mark-reviewed").hidden = !data.current_revision;
+  $("mark-reviewed").disabled =
+    !state.csrf ||
+    state.saving ||
+    (data.current_revision_reviewed && !pendingUpdateChoice());
+  $("mark-reviewed").textContent =
+    data.current_revision_reviewed && !pendingUpdateChoice()
+      ? "Reviewed"
+      : "Mark as reviewed";
+  $("download-markdown").hidden = !data.current_revision;
+  $("dismiss").hidden =
+    !data.current_revision || Boolean(data.current_revision_reviewed);
   $("dismiss").textContent = dismissed ? "Reopen" : "Dismiss";
   $("dismiss").disabled = !state.csrf || state.saving;
   $("generate").classList.toggle("primary", !data.current_revision);
@@ -344,13 +382,13 @@ function renderDaily() {
   $("preview").hidden = !data.current_revision;
   $("draft-save").hidden = !data.current_revision;
   $("file-details").hidden = !data.current_revision;
-  $("file-details-label").textContent = "Preview file";
+  $("file-details-label").textContent = "Preview Markdown";
   $("draft-intro").hidden = Boolean(data.current_revision);
   const apply = data.apply_status;
   const pending = apply && apply.state !== "finalized";
   const invalidContext = state.contextDetails?.status === "invalid";
   $("write-status").textContent = !settings.syncOn
-    ? "Markdown sync is off. Copy the draft to use it."
+    ? "Markdown sync is off. Review or export this saved summary."
     : applied
       ? "Applied to Markdown"
       : pending
@@ -369,6 +407,9 @@ function renderDaily() {
     $("apply-attention-detail").textContent =
       apply.failure_reason ||
       "Log Inbox will verify the journal, destination, and owned temporary file before doing anything.";
+    if (apply.can_preview_again === true)
+      $("apply-attention-detail").textContent +=
+        " The file conflict was verified. Use Review & save for a fresh preview, inspect the replacement, then Confirm Apply. If the file changes again, Verify and retry before proceeding.";
     $("retry-apply").hidden = !apply.can_retry;
     $("retry-apply").disabled = !state.csrf || state.saving;
   }
@@ -382,7 +423,7 @@ function renderDaily() {
   const showUpdates =
     Boolean(data.current_revision) &&
     !dismissed &&
-    !pending &&
+    (!pending || apply.can_preview_again === true) &&
     (newCount > 0 || notesChanged) &&
     !activeAttempt();
   $("updates-notice").hidden = !showUpdates;
@@ -396,7 +437,10 @@ function renderDaily() {
     $("updates-review").disabled = !state.csrf || state.saving;
   }
   $("review-apply").disabled =
-    !state.csrf || state.saving || pending || invalidContext;
+    !state.csrf ||
+    state.saving ||
+    (pending && apply.can_preview_again !== true) ||
+    invalidContext;
 }
 
 function renderAttentionDays() {
@@ -1413,6 +1457,7 @@ async function applyAllEvidence() {
   } finally {
     state.saving = false;
     refreshEvidenceToolbar();
+    renderDaily();
   }
 }
 
@@ -1923,6 +1968,7 @@ async function confirmUpdates() {
       date: state.date,
       previousRevisionId: state.data.current_revision?.id,
       priorAttemptId: state.data.generation_attempt?.id || null,
+      previousMarkdown: state.data.preview_markdown || "",
     };
     $("updates-status").textContent = "Updating the summary…";
     // generate() owns state.saving from here; updateFlow keeps buttons busy.
@@ -1980,28 +2026,70 @@ function continueUpdateFlow() {
   }
   state.updateFlow = null;
   closeDialog($("updates-dialog"), true);
-  if ($("review-apply").hidden) {
-    notice("Summary updated. Copy the draft to use it.");
-    return;
-  }
-  reviewApply({ afterUpdate: true });
+  state.rebuildComparison = {
+    identity: savedIdentity(),
+    before: flow.previousMarkdown,
+    after: state.data.preview_markdown || "",
+  };
+  showRebuildComparison();
 }
 
 async function reviewApply(options = {}) {
   if (state.saving) return;
+  const operation = state.data?.apply_status;
+  if (
+    operation &&
+    operation.state !== "finalized" &&
+    operation.can_preview_again !== true
+  ) {
+    notice("Apply must be verified before a fresh preview is available.", true);
+    return;
+  }
+  if (state.rebuildComparison) {
+    showRebuildComparison();
+    return;
+  }
   if (!options.afterUpdate && pendingUpdateChoice()) {
     openUpdates();
     return;
   }
-  if (!$("save-candidate").hidden) {
-    notice("Save your candidate edits before reviewing Apply.", true);
+  if (
+    state.editingDraft ||
+    !$("save-candidate").hidden ||
+    contextDraftChanged()
+  ) {
+    notice("Save or cancel your pending edits before reviewing Apply.", true);
     return;
   }
   state.saving = true;
   $("review-apply").disabled = true;
   try {
+    const startingDate = state.date;
     await saveEvidenceChanges();
-    state.applyPreview = await api(`/api/v2/daily/${state.date}/apply-preview`);
+    if (state.date !== startingDate) return;
+    const identity = savedIdentity();
+    const preview = await api(`/api/v2/daily/${identity.date}/apply-preview`);
+    if (!sameIdentity(identity) || hasPendingChanges()) return;
+    const fresh = await api(`/api/v2/daily/${identity.date}`);
+    if (!sameIdentity(identity) || hasPendingChanges()) return;
+    if (
+      preview.revision_id !== identity.id ||
+      (preview.review_projection_hash &&
+        preview.review_projection_hash !== identity.projection) ||
+      (identity.hash && preview.revision_content_hash !== identity.hash) ||
+      fresh.current_revision?.id !== identity.id ||
+      fresh.review_projection_hash !== identity.projection
+    ) {
+      await loadDay();
+      notice(
+        "The saved summary or evidence changed. Inspect it again before Apply.",
+        true,
+      );
+      return;
+    }
+    state.applyPreview = { ...preview, date: identity.date };
+    $("apply-review-consequence").textContent =
+      `Confirm Apply writes only this day’s managed block and marks revision ${state.data.current_revision.revision_number} reviewed. It becomes preferred on the time report; hours, attribution and manual description overrides are preserved.`;
     $("apply-target").textContent =
       `Destination: ${state.applyPreview.destination_path}${state.applyPreview.will_create_note ? " · new note" : ""}`;
     const { previous_block, next_block, block_id } = state.applyPreview;
@@ -2019,7 +2107,14 @@ async function reviewApply(options = {}) {
     notice(error.message, true);
   } finally {
     state.saving = false;
-    $("review-apply").disabled = !state.csrf;
+    const operation = state.data?.apply_status;
+    $("review-apply").disabled =
+      !state.csrf ||
+      Boolean(
+        operation &&
+        operation.state !== "finalized" &&
+        operation.can_preview_again !== true,
+      );
   }
 }
 
@@ -2028,11 +2123,12 @@ async function confirmApply() {
   const preview = state.applyPreview;
   $("confirm-apply").disabled = true;
   try {
-    const result = await api(`/api/v2/daily/${state.date}/apply`, {
+    const result = await api(`/api/v2/daily/${preview.date}/apply`, {
       method: "POST",
       body: JSON.stringify({
         expected_revision_id: preview.revision_id,
         expected_revision_content_hash: preview.revision_content_hash,
+        expected_review_projection_hash: preview.review_projection_hash,
         destination_path: preview.destination_path,
         expected_old_block_hash: preview.expected_old_block_hash,
         intended_new_block_hash: preview.intended_new_block_hash,
@@ -2041,12 +2137,21 @@ async function confirmApply() {
         expected_updated_content_hash: preview.updated_content_hash,
       }),
     });
+    if (state.date !== preview.date) return;
     closeDialog($("apply-dialog"));
     await loadDay();
     notice(
       `${result.idempotent ? "Already applied" : "Applied"} to ${result.destination_path}.`,
     );
   } catch (error) {
+    if (
+      error.status === 409 &&
+      state.date === preview.date &&
+      !hasPendingChanges()
+    ) {
+      closeDialog($("apply-dialog"));
+      await loadDay();
+    }
     notice(error.message, true);
   } finally {
     $("confirm-apply").disabled = false;
@@ -2328,7 +2433,7 @@ function renderGeneration() {
   $("signal-precheck-record").disabled = !state.csrf || state.saving;
   $("signal-precheck-continue").disabled = !state.csrf || state.saving;
   const applied = state.data?.day?.review_status === "applied";
-  if (applied) {
+  if (applied || (state.data?.current_revision_reviewed && !activeAttempt())) {
     $("generation-status").hidden = true;
     $("reference-recovery").hidden = true;
     document.querySelector("#draft-card .draft-start").hidden = false;
@@ -2513,7 +2618,7 @@ function renderAttemptMessage(attempt) {
       timer.setAttribute("aria-hidden", "true");
       message.append(timer);
     } else if (attempt.state === "succeeded") {
-      message.textContent = "Draft ready to review. Nothing has been written.";
+      message.textContent = "Saved summary ready to review.";
     } else if (attempt.state === "canceled") {
       message.textContent =
         "Cancelled. Your notes, activity and earlier draft are unchanged.";
@@ -2570,6 +2675,25 @@ function renderIntake(intake) {
 }
 
 function render() {
+  // Evidence choices can change the projection without creating a revision.
+  // Keep the original comparison baseline, but require acceptance of the fresh
+  // server preview and identity before any completion action.
+  if (
+    state.rebuildComparison &&
+    (state.rebuildComparison.identity.date !== state.date ||
+      state.rebuildComparison.identity.id !== state.data?.current_revision?.id)
+  )
+    state.rebuildComparison = null;
+  if (
+    state.rebuildComparison &&
+    !sameIdentity(state.rebuildComparison.identity)
+  ) {
+    state.rebuildComparison = {
+      ...state.rebuildComparison,
+      identity: savedIdentity(),
+      after: state.data.preview_markdown || "",
+    };
+  }
   renderDaily();
   renderGeneration();
   continueUpdateFlow();
@@ -2790,7 +2914,140 @@ function toggleDraftEditor() {
   $("copy-draft").disabled = Boolean(state.editingDraft);
 }
 
+function showRebuildComparison() {
+  const comparison = state.rebuildComparison;
+  if (!comparison || !sameIdentity(comparison.identity)) return;
+  $("rebuild-before").textContent = comparison.before;
+  $("rebuild-after").textContent = comparison.after;
+  const skipped = state.data.active_late_evidence_deferrals || [];
+  $("rebuild-skipped").hidden = !skipped.length;
+  $("rebuild-skipped-list").replaceChildren();
+  for (const item of skipped) {
+    const event = state.data.automated_evidence?.events?.find(
+      (event) => event.id === item.event_id,
+    );
+    const row = el("div", "updates-row");
+    const undo = el("button", "", "Undo skip");
+    undo.type = "button";
+    undo.addEventListener("click", async () => {
+      if (!sameIdentity(comparison.identity)) return;
+      undo.disabled = true;
+      await toggleLateEvidence(item.event_id, true);
+      state.rebuildComparison = null;
+      closeDialog($("rebuild-dialog"));
+    });
+    row.append(
+      el("span", "", event?.message || "Skipped activity update"),
+      undo,
+    );
+    $("rebuild-skipped-list").append(row);
+  }
+
+  openDialog($("rebuild-dialog"));
+}
+
+function savedIdentity() {
+  return {
+    date: state.date,
+    id: state.data?.current_revision?.id,
+    hash: state.data?.current_revision?.content_hash,
+    projection: state.data?.review_projection_hash,
+  };
+}
+function sameIdentity(identity) {
+  const current = savedIdentity();
+  return (
+    !state.loadingDay &&
+    identity.date === current.date &&
+    identity.id === current.id &&
+    identity.hash === current.hash &&
+    identity.projection === current.projection
+  );
+}
+function exportReady() {
+  if (state.rebuildComparison) {
+    showRebuildComparison();
+    return false;
+  }
+  if (
+    state.loadingDay ||
+    state.dayLoadError ||
+    state.saving ||
+    !state.data?.current_revision ||
+    state.data.local_date !== state.date ||
+    hasPendingChanges()
+  ) {
+    notice(
+      "Save or cancel pending edits and wait for this day to load before reviewing or exporting.",
+      true,
+    );
+    return false;
+  }
+  return true;
+}
+async function markReviewed() {
+  if (!exportReady()) return;
+  if (pendingUpdateChoice()) {
+    openUpdates();
+    return;
+  }
+  const identity = savedIdentity();
+  state.saving = true;
+  $("mark-reviewed").disabled = true;
+  try {
+    await api(`/api/v2/daily/${identity.date}/review`, {
+      method: "POST",
+      body: JSON.stringify({
+        expected_revision_id: identity.id,
+        expected_revision_content_hash: identity.hash,
+        expected_review_projection_hash: identity.projection,
+      }),
+    });
+    if (!sameIdentity(identity) || hasPendingChanges()) return;
+    await loadDay();
+    notice(
+      "Saved summary marked as reviewed. Nothing was written to Markdown.",
+    );
+  } catch (error) {
+    if (identity.date !== state.date) return;
+    if (error.status === 409) {
+      if (hasPendingChanges()) {
+        notice(
+          "The saved summary or evidence changed. Your pending edits are retained; save or cancel them before refreshing and reviewing again.",
+          true,
+        );
+        return;
+      }
+      await loadDay();
+      notice(
+        "The saved summary or evidence changed. Inspect the refreshed summary before marking it reviewed again.",
+        true,
+      );
+    } else notice(error.message, true);
+  } finally {
+    state.saving = false;
+    if (identity.date === state.date) {
+      if (!hasPendingChanges()) render();
+      else $("mark-reviewed").disabled = false;
+    }
+  }
+}
+function downloadMarkdown() {
+  if (!exportReady()) return;
+  const url = URL.createObjectURL(
+    new Blob([state.data.preview_markdown || ""], {
+      type: "text/markdown;charset=utf-8",
+    }),
+  );
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = `daily-${state.date}.md`;
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
 async function copyDraft() {
+  if (!exportReady()) return;
   if (hasPendingChanges()) {
     notice(
       "Save or cancel your pending choices before copying the draft.",
@@ -2800,10 +3057,10 @@ async function copyDraft() {
   }
   try {
     await navigator.clipboard.writeText(state.data.preview_markdown || "");
-    notice("Draft copied. Nothing has been written to your note.");
+    notice("Summary copied. Review and Markdown file state are unchanged.");
   } catch {
     notice(
-      "Copy unavailable. Open Preview file and select the text to copy.",
+      "Copy unavailable. Open Preview Markdown and select the text to copy.",
       true,
     );
   }
@@ -2831,6 +3088,26 @@ async function cancelGeneration() {
 }
 
 function bindDailyEvents() {
+  $("rebuild-later").addEventListener("click", () =>
+    closeDialog($("rebuild-dialog")),
+  );
+  $("rebuild-accept").addEventListener("click", () => {
+    if (!sameIdentity(state.rebuildComparison?.identity || {})) {
+      closeDialog($("rebuild-dialog"));
+      state.rebuildComparison = null;
+      notice(
+        "The saved summary changed. Inspect it again before reviewing.",
+        true,
+      );
+      return;
+    }
+    state.rebuildComparison = null;
+    closeDialog($("rebuild-dialog"));
+    notice(
+      "Updated summary accepted. You can now mark it reviewed or export it.",
+    );
+    if (settings.syncOn) reviewApply({ afterUpdate: true });
+  });
   $("previous-day").addEventListener("click", () => shiftDay(-1));
   $("next-day").addEventListener("click", () => shiftDay(1));
   $("today").addEventListener("click", () =>
@@ -2880,6 +3157,8 @@ function bindDailyEvents() {
   });
   $("edit-draft").addEventListener("click", toggleDraftEditor);
   $("copy-draft").addEventListener("click", copyDraft);
+  $("mark-reviewed").addEventListener("click", markReviewed);
+  $("download-markdown").addEventListener("click", downloadMarkdown);
   $("cancel-generation").addEventListener("click", cancelGeneration);
   $("generation-repair-settings").addEventListener("click", () =>
     settings.openSettings("draft"),

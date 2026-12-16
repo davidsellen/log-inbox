@@ -1732,3 +1732,35 @@ kbd {
 .onboarding-guide #agent-connect .agent-connect-status {
   display: none;
 }
+
+.review-badges {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  margin-block: 0.75rem;
+}
+.export-explanation {
+  flex-basis: 100%;
+  margin: 0.5rem 0;
+}
+#apply-review-consequence {
+  padding: 1rem;
+  border-inline-start: 3px solid var(--accent, #406b52);
+  background: var(--surface, #f3f1e8);
+}
+#previous-review pre,
+#rebuild-dialog pre,
+#revision-technical {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+@media (max-width: 600px) {
+  .draft-save .actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.5rem;
+  }
+  .draft-save .actions button {
+    flex: 1 1 9rem;
+  }
+}

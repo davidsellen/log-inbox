@@ -128,8 +128,28 @@ curl -fsS --max-time 10 -X PUT "$daily_url/api/v2/daily/$local_date/evidence/$ev
   -H "$daily_headers" -H "$origin_header" -H "X-CSRF-Token: $csrf" -H 'Content-Type: application/json' \
   -b "$cookie_jar" --data-binary "$decision" >/dev/null
 
+# Review the exact projection after evidence choices, without touching the file.
+before_review=$(sha256sum "$target")
+selected=$(curl -fsS --max-time 10 "$daily_url/api/v2/daily/$local_date" -H "$daily_headers" -b "$cookie_jar")
+review=$(printf '%s' "$selected" | jq -e '{expected_revision_id:.current_revision.id,expected_revision_content_hash:.current_revision.content_hash,expected_review_projection_hash:.review_projection_hash} | select(all(.[]; type == "string" and length > 0))')
+for attempt_number in 1 2; do
+  curl -fsS --max-time 10 "$daily_url/api/v2/daily/$local_date/review" \
+    -H "$daily_headers" -H "$origin_header" -H "X-CSRF-Token: $csrf" -H 'Content-Type: application/json' \
+    -b "$cookie_jar" --data-binary "$review" >/dev/null
+done
+reviewed=$(curl -fsS --max-time 10 "$daily_url/api/v2/daily/$local_date" -H "$daily_headers" -b "$cookie_jar")
+printf '%s' "$reviewed" | jq -e --arg revision "$revision_id" '.reviewed_revision.revision_id == $revision and .reviewed_preview_markdown == .preview_markdown and .current_revision_reviewed and .day.review_status != "applied"' >/dev/null
+test "$before_review" = "$(sha256sum "$target")"
+printf 'Daily review and repeat confirmation preserved the existing note\n'
+
 apply_preview=$(curl -fsS --max-time 10 "$daily_url/api/v2/daily/$local_date/apply-preview" -H "$daily_headers" -b "$cookie_jar")
-apply=$(printf '%s' "$apply_preview" | jq '{expected_revision_id:.revision_id,expected_revision_content_hash:.revision_content_hash,destination_path:.destination_path,expected_old_block_hash:.expected_old_block_hash,intended_new_block_hash:.intended_new_block_hash,expected_target_exists:.expected_target_exists,expected_original_content_hash:.expected_original_content_hash,expected_updated_content_hash:.updated_content_hash}')
+apply=$(printf '%s' "$apply_preview" | jq '{expected_revision_id:.revision_id,expected_revision_content_hash:.revision_content_hash,expected_review_projection_hash:.review_projection_hash,destination_path:.destination_path,expected_old_block_hash:.expected_old_block_hash,intended_new_block_hash:.intended_new_block_hash,expected_target_exists:.expected_target_exists,expected_original_content_hash:.expected_original_content_hash,expected_updated_content_hash:.updated_content_hash}')
+printf '%s' "$apply" | jq -e '.expected_review_projection_hash | length == 64' >/dev/null
+stale_apply=$(printf '%s' "$apply" | jq '.expected_review_projection_hash = ("0" * 64)')
+test "$(curl -sS --max-time 10 -o /dev/null -w '%{http_code}' "$daily_url/api/v2/daily/$local_date/apply" \
+  -H "$daily_headers" -H "$origin_header" -H "X-CSRF-Token: $csrf" -H 'Content-Type: application/json' \
+  -b "$cookie_jar" --data-binary "$stale_apply")" = 409
+test "$before_review" = "$(sha256sum "$target")"
 curl -fsS --max-time 10 "$daily_url/api/v2/daily/$local_date/apply" \
   -H "$daily_headers" -H "$origin_header" -H "X-CSRF-Token: $csrf" -H 'Content-Type: application/json' \
   -b "$cookie_jar" --data-binary "$apply" | jq -e '.operation.state == "finalized"' >/dev/null
@@ -163,11 +183,19 @@ curl -fsS --max-time 10 -X PUT "$daily_url/api/v2/daily/$local_date/candidate" \
 recap_day=$(curl -fsS --max-time 10 "$daily_url/api/v2/daily/$local_date" -H "$daily_headers" -b "$cookie_jar")
 test "$(printf '%s' "$recap_day" | jq -c '.current_revision.content.workstreams')" = "$(printf '%s' "$day" | jq -c '.current_revision.content.workstreams')"
 printf '%s' "$recap_day" | jq -e '.current_revision.origin == "structured_edit" and (.preview_markdown | contains("**Done:**")) and (.preview_markdown | contains("**Pending:**")) and (.preview_markdown | contains("**Outcome:**") | not)' >/dev/null
+printf '%s' "$recap_day" | jq -e --arg revision "$revision_id" '.reviewed_revision.revision_id == $revision and .current_revision.id != $revision and (.current_revision_reviewed | not)' >/dev/null
+stale_status=$(curl -sS --max-time 10 -o "$smoke_root/stale-review.json" -w '%{http_code}' "$daily_url/api/v2/daily/$local_date/review" \
+  -H "$daily_headers" -H "$origin_header" -H "X-CSRF-Token: $csrf" -H 'Content-Type: application/json' \
+  -b "$cookie_jar" --data-binary "$review")
+test "$stale_status" = 409
 apply_preview=$(curl -fsS --max-time 10 "$daily_url/api/v2/daily/$local_date/apply-preview" -H "$daily_headers" -b "$cookie_jar")
-apply=$(printf '%s' "$apply_preview" | jq '{expected_revision_id:.revision_id,expected_revision_content_hash:.revision_content_hash,destination_path:.destination_path,expected_old_block_hash:.expected_old_block_hash,intended_new_block_hash:.intended_new_block_hash,expected_target_exists:.expected_target_exists,expected_original_content_hash:.expected_original_content_hash,expected_updated_content_hash:.updated_content_hash}')
+apply=$(printf '%s' "$apply_preview" | jq '{expected_revision_id:.revision_id,expected_revision_content_hash:.revision_content_hash,expected_review_projection_hash:.review_projection_hash,destination_path:.destination_path,expected_old_block_hash:.expected_old_block_hash,intended_new_block_hash:.intended_new_block_hash,expected_target_exists:.expected_target_exists,expected_original_content_hash:.expected_original_content_hash,expected_updated_content_hash:.updated_content_hash}')
 curl -fsS --max-time 10 "$daily_url/api/v2/daily/$local_date/apply" \
   -H "$daily_headers" -H "$origin_header" -H "X-CSRF-Token: $csrf" -H 'Content-Type: application/json' \
   -b "$cookie_jar" --data-binary "$apply" | jq -e '.operation.state == "finalized"' >/dev/null
+curl -fsS --max-time 10 "$daily_url/api/v2/daily/$local_date" -H "$daily_headers" -b "$cookie_jar" |
+  jq -e --arg revision "$(printf '%s' "$recap_day" | jq -r '.current_revision.id')" \
+    '.current_revision_reviewed and .reviewed_revision.revision_id == $revision and .reviewed_preview_markdown == .preview_markdown and .day.review_status == "applied"' >/dev/null
 grep -F 'The local Daily workflow is working.' "$target" >/dev/null
 grep -F '**Pending:** External provider acceptance remains unverified.' "$target" >/dev/null
 grep -F 'Owner content before the managed block.' "$target" >/dev/null
@@ -252,7 +280,7 @@ while [ "$attempt" -le 30 ]; do
 done
 test "$(sha256sum "$target" | awk '{print $1}')" = "$applied_hash"
 restarted_day=$(curl -fsS --max-time 10 "$daily_url/api/v2/daily/$local_date" -H "$daily_headers" -b "$cookie_jar")
-printf '%s' "$restarted_day" | jq -e '.apply_status.state == "finalized" and .day.review_status == "applied"' >/dev/null
+printf '%s' "$restarted_day" | jq -e '.apply_status.state == "finalized" and .day.review_status == "applied" and .reviewed_revision.revision_id == .current_revision.id and .reviewed_preview_markdown == .preview_markdown' >/dev/null
 printf '%s' "$restarted_day" | jq -e '.current_revision.content.recap.summary.text == "The local Daily workflow is working. External provider acceptance remains unverified."' >/dev/null
 test "$(printf '%s' "$restarted_day" | jq -c '[.current_revision.content.workstreams[].reported_history]')" = "$reported_history"
 
