@@ -2183,6 +2183,8 @@ fn validate_local_semantic_artifact(
                 mode: "daily-consolidation".into(),
                 task: None,
             };
+            llm::validate_evaluation_semantic_recap(&draft, &case.events)
+                .map_err(|_| anyhow::anyhow!("resumed Semantic recap rejected"))?;
             let generated = llm::daily_revision_content(draft, Vec::new(), &args);
             validate_candidate_for_save(&generated, &case.events, None)
                 .map_err(|_| anyhow::anyhow!("resumed content rejected"))?;
@@ -2328,7 +2330,7 @@ fn local_semantic_resume_rejects_incomplete_or_corrupt_results() -> Result<()> {
         task: None,
     };
     let draft: llm::StructuredDailyDraft = serde_json::from_value(
-        json!({"recap":null,"open_questions":[],"workstreams":[{"id":"synthetic","title":"Synthetic","evidence_event_ids":["synthetic"],"outcome":[{"text":"Synthetic validation completed.","evidence_event_ids":["synthetic"]}],"decision":[],"trade_off":[],"validation":[],"blocker":[],"follow_up":[]}]}),
+        json!({"recap":{"summary":{"text":"Synthetic validation completed.","evidence_event_ids":["synthetic"]},"topics":[{"title":"Synthetic validation","done":{"text":"Synthetic validation completed.","evidence_event_ids":["synthetic"]},"pending":null}]},"open_questions":[],"workstreams":[{"id":"synthetic","title":"Synthetic","evidence_event_ids":["synthetic"],"outcome":[{"text":"Synthetic validation completed.","evidence_event_ids":["synthetic"]}],"decision":[],"trade_off":[],"validation":[],"blocker":[],"follow_up":[]}]}),
     )?;
     let content = llm::daily_revision_content(draft.clone(), vec![], &args);
     let mut success = failed.clone();
@@ -2341,6 +2343,27 @@ fn local_semantic_resume_rejects_incomplete_or_corrupt_results() -> Result<()> {
         "link_context_revision":"","canonical_links":[],"link_candidates":[],"evidence_event_ids":[],"open_questions":[],
         "supersedes_proposal_ids":[],"requires_review":true,"consolidation_job_id":null});
     validate_local_semantic_artifact(&success, &case, "manifest", 5)?;
+    for recap in [
+        Value::Null,
+        json!({"summary":{"text":"Synthetic validation completed.","evidence_event_ids":["unknown"]},"topics":[{"title":"Synthetic validation","done":{"text":"Synthetic validation completed.","evidence_event_ids":["synthetic"]},"pending":null}]}),
+        json!({"summary":{"text":"","evidence_event_ids":["synthetic"]},"topics":[]}),
+    ] {
+        let mut corrupt = success.clone();
+        corrupt["proposal"]["structured_draft"]["recap"] = recap.clone();
+        corrupt["daily_revision_content"]["recap"] = recap;
+        assert!(validate_local_semantic_artifact(&corrupt, &case, "manifest", 5).is_err());
+    }
+    let mut missing = success.clone();
+    missing["proposal"]["structured_draft"]
+        .as_object_mut()
+        .unwrap()
+        .remove("recap");
+    missing["daily_revision_content"]
+        .as_object_mut()
+        .unwrap()
+        .remove("recap");
+    assert!(validate_local_semantic_artifact(&missing, &case, "manifest", 5).is_err());
+
     for (pointer, value) in [
         ("/covered_source_count", json!(2)),
         ("/daily_revision_content/manual_entry_ids", json!(["other"])),
