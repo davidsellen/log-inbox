@@ -8,7 +8,8 @@
 - **Validated.** The [personal pilot](#personal-pilot-result--2026-12-03) passed M3 over 23 active days. Review time and factual editing effort were not measured. The pilot did not establish the benefit of reference context.
 - **First-run onboarding.** New owners confirm local setup in Settings → Agents. The guide covers the first agent report, an isolated Daily and Space example, and a first draft with or without a model. Existing installations retain their profile and destination. The local profile leaves Markdown sync off until the owner previews and saves a destination.
 - **Daily review and export.** [Mark as reviewed](specs/daily-domain.md#summary-review) confirms a saved revision without writing a note. Copy and Markdown download use the same summary preview. A successful Confirm Apply also records review of the exact revision written. Time report prefers the reviewed summary and keeps owner overrides. Connecting Markdown never backfills earlier days.
-- **Next.** Validate model setup, summary accuracy and review time. Obtain owner approval for the frozen evidence and provider scope before any real-data evaluation. Model-free drafts and synthetic checks do not count as successful AI summaries.
+- **Local model evaluation.** [The frozen-day run](#local-model-readiness--2026-12-16) reached 14 valid drafts in 22 attempts. The 90% usability target is out of reach for this configuration. Settings now distinguishes the synthetic compatibility test from real-day performance and gives recovery steps for connection and output errors.
+- **Next.** Investigate rejected recaps and verify claim accuracy and review time with the owner. Preserve coverage and citation checks. External model use requires separate approval.
 - **Before an external pilot.** Evaluate model setup, summary quality, speed and review effort on representative days. Separately test approved Space excerpts against a no-context baseline. Agent read access remains gated. The collector stays ingestion-only.
 
 Dated entries below preserve prior decisions, experiments and validation evidence. The December navigation standard supersedes the earlier single-column layout. Space supersedes the proposed Projects and Knowledge administration flows. Historical proposals do not authorize new integrations.
@@ -301,6 +302,23 @@ Current local delivery: [accepted-work KB capture](#accepted-work-kb-capture--20
 
 ### Current delivery: make Daily understandable
 
+#### Local model readiness — 2026-12-16
+
+**External pilot blocked.** The [local evaluation](generation-performance.md#frozen-local-evaluation) used the semantic pipeline from `76248d8`, CPU inference, Granite 3.3 2B (`07bd1f170855`), a 32,768-token context and a 1,200-second deadline. Installed weights ran on an isolated network with cloud disabled. No external model, personal vault, live revision writes or saved connection changes were involved.
+
+The sample included all 22 eligible saved days, ordered by report count. The 940 reports matched their snapshot digests. Days ranged from 1 to 124 reports, nine covered multiple repositories and three had selected owner notes. Notes were held separately from inference. The run excluded expired snapshots and one day with an unavailable selected note. The sample does not establish performance on lifecycle-only days, skipped updates or every ambiguity and conflict scenario. Synthetic recovery tests remain separate.
+
+| Measure | Observed |
+|---|---|
+| Settings synthetic test | Passed in 29.8 s. The first valid draft then took 13.6 s. Setup to first useful summary remains unmeasured. |
+| Valid drafts | 14/22 (63.6%) on first response. At least 20/22 usable drafts would be needed for 90%. |
+| Failed days | 8/22 (36.4%) returned `model_content_invalid` after a corrective request. None of eight retries recovered the day. All 30 generation requests returned HTTP 200 with a normal stop. No timeouts or reported input truncation. |
+| Per-day generation with retries | Median 81.4 s, nearest-rank p95 306.5 s across all attempts. Successful days alone had a median of 53.0 s and p95 of 115.3 s. |
+| Evidence and recovery | Successful drafts retained all 452 corresponding report IDs. A separate offline activity-list check preserved all 940 messages verbatim and the three selected note IDs across 22 days. This check covered construction and validation only. |
+| Factual review | A second local model, Qwen3 4B Instruct (`0edcdef34593`), screened each claim against its cited reports. Of 107 claims it rated 68 supported, 16 unclear, 18 overstated and 5 contradicted. Nine drafts had possible overstatement or contradiction. These are screening signals. Human factual correction rate, zero invented accomplishments and median active review under three minutes remain unverified. |
+
+The earlier personal pilot measured about three seconds per manual preparation in a different setup. It did not time factual review. The local timings here include model work and omit interaction and persistence. They cannot establish a like-for-like regression. The failed responses were not retained, so the exact violated content rule on each day remains unknown. Review claim support before changing prompts or trying another local model. Keep the activity list available independently of model readiness.
+
 #### Personal pilot result — 2026-12-03
 
 - 23 active days (2026-11-02 to 2026-12-02), 1,013 events, 23 applied daily notes. All 66 Apply operations finalized; no database repair, proposal-folder cleanup, data loss or authorization blocker. The M3 exit gate passes.
@@ -315,7 +333,7 @@ Prioritize reliable generation and direct actions on Daily before expanding Know
 
 Make the current revision readable before editing, offer Copy summary, and preserve exact reviewed Markdown writes. Move optional Reference notes into Settings while retaining existing configuration and Knowledge deep links. Context setup must demonstrate a benefit to the daily draft rather than become another inbox to maintain.
 
-Use bounded intake receipt aggregates and content-free timing diagnostics. The opt-in [generation benchmark](generation-performance.md) separates real-model measurement from deterministic workflow tests. The personal pilot passed M3. Representative real-model comparisons, review effort and factual correction rates still need measurement.
+Use bounded intake receipt aggregates and content-free timing diagnostics. The opt-in [generation benchmark](generation-performance.md) separates real-model measurement from deterministic workflow tests. The personal pilot passed M3. The local comparison above establishes a baseline. Review effort and factual correction rates still need measurement.
 
 The service operates on a workspace available to its Docker host. Signing in from another device does not make that device's local folder available. Synchronization, if needed, remains an explicitly configured external responsibility.
 

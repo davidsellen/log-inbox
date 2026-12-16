@@ -1768,3 +1768,333 @@ fn frozen_replay_checks_fixture_evidence_and_knowledge_without_reading_notes() -
     );
     Ok(())
 }
+
+#[derive(Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+struct LocalSemanticCase {
+    local_date: String,
+    events: Vec<StoredLogEvent>,
+    manual_entries: Vec<LocalOwnerNote>,
+    revision_number: u64,
+}
+
+#[derive(Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+struct LocalOwnerNote {
+    id: String,
+    text: String,
+}
+
+fn validate_local_semantic_cases(cases: &[LocalSemanticCase]) -> Result<()> {
+    ensure!((20..=31).contains(&cases.len()), "expected 20–31 cases");
+    let mut dates = std::collections::BTreeSet::new();
+    for case in cases {
+        let date = chrono::NaiveDate::parse_from_str(&case.local_date, "%Y-%m-%d")?;
+        ensure!(
+            date.to_string() == case.local_date && dates.insert(&case.local_date),
+            "invalid or duplicate date"
+        );
+        ensure!(
+            (1..=500).contains(&case.events.len()),
+            "invalid evidence count"
+        );
+        let ids = case
+            .events
+            .iter()
+            .map(|event| &event.id)
+            .collect::<std::collections::BTreeSet<_>>();
+        ensure!(
+            ids.len() == case.events.len() && ids.iter().all(|id| !id.is_empty()),
+            "duplicate or empty evidence ID"
+        );
+        ensure!(
+            case.revision_number > 0 && case.manual_entries.len() <= 500,
+            "invalid revision or notes"
+        );
+    }
+    Ok(())
+}
+
+fn validate_local_semantic_endpoint(endpoint: &str) -> Result<reqwest::Url> {
+    let url = reqwest::Url::parse(endpoint)?;
+    ensure!(
+        url.scheme() == "http"
+            && url.host_str() == Some("127.0.0.1")
+            && url.port().is_some()
+            && url.path() == "/v1"
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.query().is_none()
+            && url.fragment().is_none()
+            && endpoint == url.as_str(),
+        "literal loopback /v1 endpoint required"
+    );
+    Ok(url)
+}
+
+/// Opt-in local-only production Semantic pipeline. No Store, Knowledge, or
+/// credential configuration is loaded. Owner notes are saved outside inference.
+#[tokio::test]
+#[ignore = "requires frozen 20–31 day input and explicitly pinned local model"]
+async fn evaluate_local_semantic_days() -> Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    let required = |key| std::env::var(key).context("missing Pass 5 configuration");
+    let input_path = required("LOG_INBOX_PASS5_INPUT")?;
+    let output_path = required("LOG_INBOX_PASS5_OUTPUT")?;
+    let endpoint = required("LOG_INBOX_PASS5_BASE_URL")?;
+    let model = required("LOG_INBOX_PASS5_MODEL")?;
+    let model_digest = required("LOG_INBOX_PASS5_MODEL_DIGEST")?;
+    let url = validate_local_semantic_endpoint(&endpoint)?;
+    ensure!(
+        !model.is_empty() && !model.to_ascii_lowercase().contains("cloud") && !model.contains('/'),
+        "explicit local model required"
+    );
+    ensure!(
+        model_digest.len() == 64 && model_digest.bytes().all(|b| b.is_ascii_hexdigit()),
+        "full model SHA256 required"
+    );
+    let config = llm::LlmConfig::connection(
+        endpoint,
+        None,
+        model.clone(),
+        llm::RequestProfile::MaxTokens,
+    );
+    let bytes = read_bounded(Path::new(&input_path))?;
+    let cases: Vec<LocalSemanticCase> =
+        serde_json::from_slice(&bytes).map_err(|_| anyhow::anyhow!("invalid Pass 5 input"))?;
+    validate_local_semantic_cases(&cases).map_err(|_| anyhow::anyhow!("invalid Pass 5 cases"))?;
+    let output = Path::new(&output_path);
+    if !output.exists() {
+        fs::DirBuilder::new().mode(0o700).create(output)?;
+    }
+    ensure!(
+        fs::symlink_metadata(output)?.file_type().is_dir()
+            && fs::metadata(output)?.permissions().mode() & 0o077 == 0,
+        "private output directory required"
+    );
+    let identity = json!({"version":1,"input_sha256":digest(&bytes),"model":model,
+        "model_digest":model_digest,"endpoint":url.as_str(),"request_profile":"max_tokens",
+        "timeout_seconds":config.timeout_seconds(),"pipeline":"production-semantic",
+        "code_sha256":digest(concat!(include_str!("llm.rs"), include_str!("evaluation.rs")).as_bytes())});
+    let manifest = output.join("manifest.json");
+    if manifest.exists() {
+        ensure!(
+            read_json(&manifest)? == identity,
+            "resume manifest mismatch"
+        );
+    } else {
+        write_new_json(&manifest, &identity)?;
+    }
+    let manifest_digest = value_digest(&identity)?;
+    // Query only this same literal loopback origin, without redirects or proxies.
+    let client = config
+        .client()
+        .map_err(|_| anyhow::anyhow!("local client unavailable"))?;
+    for case in cases {
+        let path = output.join(format!("{}.json", case.local_date));
+        if path.exists() {
+            let saved = read_json(&path)?;
+            ensure!(
+                saved["manifest_sha256"] == manifest_digest
+                    && saved["local_date"] == case.local_date
+                    && matches!(
+                        saved["status"].as_str(),
+                        Some("succeeded" | "failed" | "timed_out")
+                    ),
+                "invalid resume artifact"
+            );
+            continue;
+        }
+        let tags: Value = client
+            .get(url.join("/api/tags")?)
+            .send()
+            .await
+            .map_err(|_| anyhow::anyhow!("local model inventory unavailable"))?
+            .error_for_status()
+            .map_err(|_| anyhow::anyhow!("local model inventory rejected"))?
+            .json()
+            .await
+            .map_err(|_| anyhow::anyhow!("invalid local model inventory"))?;
+        let tag = tags["models"]
+            .as_array()
+            .and_then(|items| items.iter().find(|item| item["name"] == model))
+            .context("pinned local model missing")?;
+        ensure!(
+            tag["digest"] == model_digest
+                && tag.get("remote_host").is_none_or(Value::is_null)
+                && tag.get("remote_model").is_none_or(Value::is_null),
+            "model digest or local provenance mismatch"
+        );
+        let args = llm::SuggestMarkdownSummaryArgs {
+            vault_context: without_knowledge(),
+            mode: "daily-consolidation".into(),
+            task: None,
+        };
+        let started = Instant::now();
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(config.timeout_seconds()),
+            llm::generate_daily_preparation_with_progress(
+                Some(&config),
+                args.clone(),
+                case.events.clone(),
+                llm::PreparationMode::Semantic,
+                |_, _, _| Ok(()),
+            ),
+        )
+        .await;
+        let mut artifact = json!({"manifest_sha256":manifest_digest,"local_date":case.local_date,
+            "revision_number":case.revision_number,"manual_entries":case.manual_entries,
+            "source_event_count":case.events.len(),"elapsed_ms":started.elapsed().as_millis(),
+            "retry_count":null,"retry_count_source":"external-loopback-proxy",
+            "status":"failed","error":"semantic_generation_failed","proposal":null,"daily_revision_content":null});
+        match result {
+            Err(_) => {
+                artifact["status"] = json!("timed_out");
+                artifact["error"] = json!("deadline_exceeded");
+            }
+            Ok(Err(error)) => {
+                artifact["error"] = json!(
+                    llm::daily_model_failure_code(&error)
+                        .unwrap_or("generation_or_provider_failure")
+                );
+            }
+            Ok(Ok(proposal)) => {
+                if let Some(draft) = proposal.structured_draft.clone() {
+                    let mut content = llm::daily_revision_content(draft, Vec::new(), &args);
+                    if validate_candidate_for_save(&content, &case.events, None).is_ok() {
+                        let cited = content
+                            .workstreams
+                            .iter()
+                            .flat_map(|work| work.evidence_event_ids.iter())
+                            .collect::<std::collections::BTreeSet<_>>();
+                        artifact["covered_source_count"] = json!(cited.len());
+                        artifact["uncovered_source_count"] =
+                            json!(case.events.len().saturating_sub(cited.len()));
+                        artifact["status"] = json!("succeeded");
+                        artifact["error"] = Value::Null;
+                        artifact["proposal"] = serde_json::to_value(proposal)?;
+                        content.manual_entry_ids = case
+                            .manual_entries
+                            .iter()
+                            .map(|note| note.id.clone())
+                            .collect();
+                        artifact["daily_revision_content"] = serde_json::to_value(content)?;
+                    } else {
+                        artifact["error"] = json!("revision_contract_invalid");
+                    }
+                } else {
+                    artifact["error"] = json!("structured_draft_missing");
+                }
+            }
+        }
+        write_new_json(&path, &artifact)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn local_semantic_endpoint_is_strictly_loopback() {
+    assert!(validate_local_semantic_endpoint("http://127.0.0.1:11434/v1").is_ok());
+    for endpoint in [
+        "http://localhost:11434/v1",
+        "https://127.0.0.1:11434/v1",
+        "http://127.0.0.1:11434/v1/",
+        "http://127.0.0.1:11434/v1?x=y",
+        "http://user@127.0.0.1:11434/v1",
+        "http://192.168.1.1:11434/v1",
+    ] {
+        assert!(validate_local_semantic_endpoint(endpoint).is_err());
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires explicitly pinned local model; no private input"]
+async fn evaluate_local_settings_compatibility() -> Result<()> {
+    let endpoint = std::env::var("LOG_INBOX_PASS5_BASE_URL")?;
+    let url = validate_local_semantic_endpoint(&endpoint)?;
+    let model = std::env::var("LOG_INBOX_PASS5_MODEL")?;
+    let model_digest = std::env::var("LOG_INBOX_PASS5_MODEL_DIGEST")?;
+    ensure!(
+        !model.is_empty() && !model.to_ascii_lowercase().contains("cloud") && !model.contains('/'),
+        "explicit local model required"
+    );
+    ensure!(
+        model_digest.len() == 64 && model_digest.bytes().all(|b| b.is_ascii_hexdigit()),
+        "full model SHA256 required"
+    );
+    for profile in [
+        llm::RequestProfile::MaxTokens,
+        llm::RequestProfile::MaxCompletionTokens,
+    ] {
+        let config = llm::LlmConfig::connection(endpoint.clone(), None, model.clone(), profile);
+        let tags: Value = config
+            .client()
+            .map_err(|_| anyhow::anyhow!("local client unavailable"))?
+            .get(url.join("/api/tags")?)
+            .send()
+            .await
+            .map_err(|_| anyhow::anyhow!("inventory unavailable"))?
+            .error_for_status()
+            .map_err(|_| anyhow::anyhow!("inventory rejected"))?
+            .json()
+            .await
+            .map_err(|_| anyhow::anyhow!("invalid inventory"))?;
+        let tag = tags["models"]
+            .as_array()
+            .and_then(|items| items.iter().find(|item| item["name"] == model))
+            .context("pinned model missing")?;
+        ensure!(
+            tag["digest"] == model_digest
+                && tag.get("remote_host").is_none_or(Value::is_null)
+                && tag.get("remote_model").is_none_or(Value::is_null),
+            "model provenance mismatch"
+        );
+        let started = Instant::now();
+        let outcome = tokio::time::timeout(
+            std::time::Duration::from_secs(config.timeout_seconds()),
+            llm::test_compatibility(&config),
+        )
+        .await;
+        let status = match outcome {
+            Ok(Ok(())) => "succeeded",
+            Ok(Err(_)) => "failed",
+            Err(_) => "timed_out",
+        };
+        println!(
+            "local compatibility profile={profile:?} status={status} elapsed_ms={}",
+            started.elapsed().as_millis()
+        );
+        if status == "succeeded" {
+            return Ok(());
+        }
+    }
+    anyhow::bail!("local compatibility failed for both profiles")
+}
+
+#[test]
+fn local_semantic_cases_are_bounded_and_distinct() -> Result<()> {
+    let event: StoredLogEvent = serde_json::from_value(json!({
+        "id":"synthetic", "received_at":"2026-10-01T12:00:00Z", "timestamp":"2026-10-01T12:00:00Z",
+        "source":"synthetic/test", "level":"info", "message":"Synthetic validation completed.",
+        "metadata":{}, "fingerprint":null, "truncated":false, "reviewed":false
+    }))?;
+    let mut cases = (1..=20)
+        .map(|day| LocalSemanticCase {
+            local_date: format!("2026-10-{day:02}"),
+            events: vec![event.clone()],
+            manual_entries: vec![LocalOwnerNote {
+                id: "owner-note".into(),
+                text: "Synthetic owner text".into(),
+            }],
+            revision_number: 1,
+        })
+        .collect::<Vec<_>>();
+    validate_local_semantic_cases(&cases)?;
+    cases[1].local_date = cases[0].local_date.clone();
+    assert!(validate_local_semantic_cases(&cases).is_err());
+    cases[1].local_date = "2026-10-02".into();
+    cases[0].events.push(event);
+    assert!(validate_local_semantic_cases(&cases).is_err());
+    assert!(validate_local_semantic_cases(&cases[..19]).is_err());
+    Ok(())
+}

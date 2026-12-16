@@ -367,7 +367,7 @@ export function createGenerationModels({ app, api, openSettings }) {
     busy = true;
     feedback(
       path.endsWith("/models/test")
-        ? "Testing the Daily response contract…"
+        ? "Testing the Daily response contract with synthetic activity…"
         : "Saving generation settings…",
     );
     $("settings-draft-title")
@@ -623,7 +623,7 @@ export function createGenerationModels({ app, api, openSettings }) {
           `/connections/${encodeURIComponent(selectedConnection)}/models/test`,
           "POST",
           { model: $("generation-model-id").value.trim() },
-          "Model tested and saved. It is now available in Daily and the default selector.",
+          "Synthetic contract test passed. Model saved. Real summary quality and speed still need evaluation. Choose it in Daily or save it as the default.",
         );
       },
     );
