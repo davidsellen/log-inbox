@@ -246,3 +246,18 @@ for(const choice of ['deep-link','UI'])test(`timezone retry preserves explicit s
  await page.goBack();await page.goForward();await expect(page).toHaveURL(before.url);await expect(page.locator('#day')).toHaveValue('2026-12-15');expect(state.requests.filter(x=>x.method==='PUT')).toHaveLength(1);
  if(choice==='UI'){await page.goBack();await page.goBack();await expect(page).toHaveURL(/date=2026-12-14/);await expect(page.locator('#day')).toHaveValue('2026-12-14');await page.goForward();await page.goForward();await expect(page).toHaveURL(before.url);await expect(page.locator('#day')).toHaveValue('2026-12-15');}
 });
+for(const timing of ['before','during','during final read'])for(const [field,value] of [['setting-daily-root','My unsaved destination'],['setting-timezone','America/Los_Angeles'],['setting-daily-pattern','custom/{date}.md']])test(`setup retry protects ${field} edited ${timing} its reads`,async({page})=>{
+ await page.clock.setFixedTime(new Date('2026-12-15T12:00:00Z'));const state=await fixture(page);let unavailable=true,hold=timing!=='before',release,entered;
+ const waiting=new Promise(resolve=>{entered=resolve;});
+ await page.route(`${origin}/api/v2/settings/automation`,async r=>{if(unavailable)return r.fulfill({status:503,json:{error:'Temporary failure'}});if(hold&&timing==='during'){entered();await new Promise(resolve=>{release=resolve;});}return r.fallback();});
+ await page.route(`${origin}/api/v2/daily/2026-12-15`,async r=>{if(hold&&timing==='during final read'&&!unavailable){entered();await new Promise(resolve=>{release=resolve;});}return r.fallback();});
+ await page.goto(origin);await guide(page).getByRole('button',{name:'Confirm local setup',exact:true}).click();await expect(guide(page).getByRole('alert')).toContainText('Local setup is saved');
+ await page.locator('[data-settings-link="sync"]').click();await page.locator('#sync-turn-on').click();const original=await page.locator(`#${field}`).inputValue();
+ if(timing==='before')await page.locator(`#${field}`).fill(value);
+ await page.locator('[data-settings-link="agents"]').click();unavailable=false;await guide(page).getByRole('button',{name:'Retry loading setup',exact:true}).click();
+ if(timing!=='before'){await waiting;await page.locator('[data-settings-link="sync"]').click();await page.locator(`#${field}`).fill(value);await page.locator('[data-settings-link="agents"]').click();hold=false;release();}
+ await expect(guide(page).getByRole('alert')).toContainText('Save or discard your Settings edits');
+ await page.locator('[data-settings-link="sync"]').click();await expect(page.locator(`#${field}`)).toHaveValue(value);
+ await page.locator(`#${field}`).fill(original);await page.locator('[data-settings-link="agents"]').click();await guide(page).getByRole('button',{name:'Retry loading setup',exact:true}).click();
+ await expect(guide(page).getByRole('alert')).toHaveCount(0);await expect(page.locator('#agent-connect-steps')).toContainText('codex mcp add');expect(state.requests.filter(x=>x.method==='PUT')).toHaveLength(1);
+});

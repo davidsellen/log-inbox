@@ -110,7 +110,21 @@ export function createSettings({
   // A committed profile and a fully loaded page are separate outcomes. Recovery
   // only reads; an uncertain save response must never silently repeat the PUT.
   let setupRecovery = null;
+  function settingsHaveChanges() {
+    return (
+      Object.keys(forms).some(dirty) ||
+      agentGuidanceDirty() ||
+      generationModels.hasChanges()
+    );
+  }
+  function requireCleanSetupSettings() {
+    if (settingsHaveChanges())
+      throw new Error(
+        "Save or discard your Settings edits before retrying setup loading. Your choices are unchanged.",
+      );
+  }
   async function finishLocalSetup() {
+    requireCleanSetupSettings();
     await loadWorkspaceSettings();
     const profile = state.workspaceSettings.active_profile;
     if (!profile) {
@@ -129,7 +143,6 @@ export function createSettings({
       throw new Error(
         "Save or discard your Daily edits before retrying setup loading. Your draft is unchanged.",
       );
-    state.initialized = false;
     await loadAutomation();
     await loadAgentGuidance({ required: true });
     app.overview = await api("/api/v2/daily/overview");
@@ -139,12 +152,15 @@ export function createSettings({
       throw new Error(
         "Save or discard your Daily edits before retrying setup loading. Your draft is unchanged.",
       );
+    requireCleanSetupSettings();
     useDefaultDay(app.overview.today);
     if (!(await loadDay()))
       throw new Error(
         "Daily could not load. Check the service connection and try again.",
       );
+    requireCleanSetupSettings();
     setupRecovery = null;
+    state.initialized = false;
     setGuide("connect");
     prepare();
   }
@@ -800,10 +816,13 @@ export function createSettings({
     if (required) await loadAgentConnections({ required: true });
     else void loadAgentConnections();
     try {
-      state.agentGuidance = await api("/api/v2/settings/agent-guidance");
+      const guidance = await api("/api/v2/settings/agent-guidance");
+      if (required) requireCleanSetupSettings();
+      state.agentGuidance = guidance;
       state.agentFieldsDraft = [...state.agentGuidance.fields];
       renderAgentGuidance();
     } catch (error) {
+      if (required && settingsHaveChanges()) throw error;
       $("agent-guidance-coverage").textContent =
         `Agent metadata guidance is unavailable: ${error.message}`;
       $("save-agent-guidance").disabled = true;
@@ -1485,10 +1504,7 @@ export function createSettings({
     },
     prepare,
     showSection,
-    hasChanges: () =>
-      Object.keys(forms).some(dirty) ||
-      agentGuidanceDirty() ||
-      generationModels.hasChanges(),
+    hasChanges: settingsHaveChanges,
     pageNotice,
     discard: () => {
       generationModels.discard();
