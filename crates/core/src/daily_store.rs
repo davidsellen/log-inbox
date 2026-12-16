@@ -232,7 +232,7 @@ impl Store {
                                   temporary_name
                            FROM apply_operations
                            WHERE workspace_id = ?1 AND local_date = ?2 AND revision_id = ?3
-                           ORDER BY updated_at DESC, created_at DESC, id DESC LIMIT 1"#,
+                           ORDER BY (COALESCE(failure_reason,'') LIKE '%; superseded by explicitly confirmed Apply %') ASC, updated_at DESC, created_at DESC, id DESC LIMIT 1"#,
                         params![workspace_id, local_date.to_string(), revision.id],
                         apply_operation_from_row,
                     )
@@ -2247,6 +2247,15 @@ impl Store {
         input: &PrepareApplyOperation,
         review: Option<(&str, &str)>,
     ) -> Result<ApplyOperation> {
+        self.prepare_apply_operation_with_review_and_conflict_resolution(input, review, false)
+    }
+
+    pub fn prepare_apply_operation_with_review_and_conflict_resolution(
+        &self,
+        input: &PrepareApplyOperation,
+        review: Option<(&str, &str)>,
+        allow_verified_conflict: bool,
+    ) -> Result<ApplyOperation> {
         validate_apply_operation_input(input)?;
         let day = self
             .daily_day(&input.workspace_id, input.local_date)?
@@ -2273,11 +2282,34 @@ impl Store {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         if review.is_some() {
-            let pending:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM apply_operations WHERE workspace_id=?1 AND destination_path=?2 AND id!=?3 AND state IN ('prepared','writing','written','reconciliation_required'))",params![input.workspace_id,input.destination_path,input.id],|r|r.get(0))?;
-            anyhow::ensure!(
-                !pending,
-                "another Apply operation requires verification before a fresh preview can be confirmed"
-            );
+            let pending = {
+                let mut stmt=tx.prepare("SELECT id,state,failure_reason,local_date FROM apply_operations WHERE workspace_id=?1 AND destination_path=?2 AND id!=?3 AND state IN ('prepared','writing','written','reconciliation_required')")?;
+                stmt.query_map(
+                    params![input.workspace_id, input.destination_path, input.id],
+                    |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, Option<String>>(2)?,
+                            r.get::<_, String>(3)?,
+                        ))
+                    },
+                )?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+            };
+            for (id, state, reason, date) in pending {
+                let verified =
+                    format!("verified_conflict:{}", input.expected_original_content_hash);
+                anyhow::ensure!(
+                    allow_verified_conflict
+                        && state == "reconciliation_required"
+                        && reason.as_deref() == Some(verified.as_str())
+                        && input.expected_target_exists
+                        && date == input.local_date.to_string(),
+                    "another Apply operation requires verification before a fresh preview can be confirmed"
+                );
+                tx.execute("UPDATE apply_operations SET state='failed',failure_reason=?1,updated_at=?2 WHERE id=?3 AND state='reconciliation_required'",params![format!("{verified}; superseded by explicitly confirmed Apply {}",input.id),now,id])?;
+            }
         }
         tx.execute(
             r#"INSERT OR IGNORE INTO apply_operations
@@ -2368,7 +2400,7 @@ impl Store {
                           temporary_name
                    FROM apply_operations
                    WHERE workspace_id = ?1 AND local_date = ?2
-                   ORDER BY updated_at DESC, created_at DESC, id DESC
+                   ORDER BY (COALESCE(failure_reason,'') LIKE '%; superseded by explicitly confirmed Apply %') ASC, updated_at DESC, created_at DESC, id DESC
                    LIMIT 1"#,
                 params![workspace_id, local_date.to_string()],
                 apply_operation_from_row,
@@ -5993,6 +6025,78 @@ mod tests {
             assert_eq!(handle.join().unwrap(), 40);
         }
         assert!(store.proposal_revision(&revision.id).unwrap().is_some());
+    }
+
+    #[test]
+    fn verified_conflict_supersession_is_bound_atomic_and_latest_even_at_equal_times() {
+        let (store, input) = apply_operation_fixture();
+        store.prepare_apply_operation(&input).unwrap();
+        let mut next = input.clone();
+        next.id = "apply_aaa_fresh".into();
+        next.temporary_name = input.temporary_name.replace(&input.id, &next.id);
+        next.recovery_payload = Some(b"Synthetic outside edits".to_vec());
+        next.expected_original_content_hash = digest(b"Synthetic outside edits");
+        let reason = format!("verified_conflict:{}", next.expected_original_content_hash);
+        store
+            .transition_apply_operation(
+                &input.id,
+                "prepared",
+                "reconciliation_required",
+                Some(&reason),
+            )
+            .unwrap();
+        let token = store
+            .daily_review_projection_hash(&input.workspace_id, input.local_date)
+            .unwrap();
+        assert!(
+            store
+                .prepare_apply_operation_with_review_and_conflict_resolution(
+                    &next,
+                    Some(("stale", "Synthetic")),
+                    true
+                )
+                .is_err()
+        );
+        assert_eq!(
+            store.apply_operation(&input.id).unwrap().unwrap().state,
+            "reconciliation_required",
+            "failed fresh approval rolls back supersession"
+        );
+        assert!(
+            store
+                .prepare_apply_operation_with_review(&next, Some((&token, "Synthetic")))
+                .is_err(),
+            "legacy wrapper cannot supersede"
+        );
+        store
+            .prepare_apply_operation_with_review_and_conflict_resolution(
+                &next,
+                Some((&token, "Synthetic")),
+                true,
+            )
+            .unwrap();
+        store.connect().unwrap().execute("UPDATE apply_operations SET updated_at='2026-09-09T12:00:00Z',created_at='2026-09-09T12:00:00Z'",[]).unwrap();
+        assert_eq!(
+            store
+                .latest_apply_operation(&input.workspace_id, input.local_date)
+                .unwrap()
+                .unwrap()
+                .id,
+            next.id
+        );
+        assert_eq!(
+            store
+                .daily_overview_facts(&input.workspace_id, "UTC", &[input.local_date])
+                .unwrap()[0]
+                .apply_operation
+                .as_ref()
+                .unwrap()
+                .id,
+            next.id
+        );
+        let old = store.apply_operation(&input.id).unwrap().unwrap();
+        assert_eq!(old.state, "failed");
+        assert_eq!(old.recovery_payload, input.recovery_payload);
     }
 
     #[test]

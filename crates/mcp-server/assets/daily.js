@@ -407,6 +407,9 @@ function renderDaily() {
     $("apply-attention-detail").textContent =
       apply.failure_reason ||
       "Log Inbox will verify the journal, destination, and owned temporary file before doing anything.";
+    if (apply.can_preview_again === true)
+      $("apply-attention-detail").textContent +=
+        " The file conflict was verified. Use Review & save for a fresh preview, inspect the replacement, then Confirm Apply. If the file changes again, Verify and retry before proceeding.";
     $("retry-apply").hidden = !apply.can_retry;
     $("retry-apply").disabled = !state.csrf || state.saving;
   }
@@ -420,7 +423,7 @@ function renderDaily() {
   const showUpdates =
     Boolean(data.current_revision) &&
     !dismissed &&
-    !pending &&
+    (!pending || apply.can_preview_again === true) &&
     (newCount > 0 || notesChanged) &&
     !activeAttempt();
   $("updates-notice").hidden = !showUpdates;
@@ -434,7 +437,10 @@ function renderDaily() {
     $("updates-review").disabled = !state.csrf || state.saving;
   }
   $("review-apply").disabled =
-    !state.csrf || state.saving || pending || invalidContext;
+    !state.csrf ||
+    state.saving ||
+    (pending && apply.can_preview_again !== true) ||
+    invalidContext;
 }
 
 function renderAttentionDays() {
@@ -1451,6 +1457,7 @@ async function applyAllEvidence() {
   } finally {
     state.saving = false;
     refreshEvidenceToolbar();
+    renderDaily();
   }
 }
 
@@ -2029,6 +2036,15 @@ function continueUpdateFlow() {
 
 async function reviewApply(options = {}) {
   if (state.saving) return;
+  const operation = state.data?.apply_status;
+  if (
+    operation &&
+    operation.state !== "finalized" &&
+    operation.can_preview_again !== true
+  ) {
+    notice("Apply must be verified before a fresh preview is available.", true);
+    return;
+  }
   if (state.rebuildComparison) {
     showRebuildComparison();
     return;
@@ -2091,7 +2107,14 @@ async function reviewApply(options = {}) {
     notice(error.message, true);
   } finally {
     state.saving = false;
-    $("review-apply").disabled = !state.csrf;
+    const operation = state.data?.apply_status;
+    $("review-apply").disabled =
+      !state.csrf ||
+      Boolean(
+        operation &&
+        operation.state !== "finalized" &&
+        operation.can_preview_again !== true,
+      );
   }
 }
 
@@ -2121,6 +2144,14 @@ async function confirmApply() {
       `${result.idempotent ? "Already applied" : "Applied"} to ${result.destination_path}.`,
     );
   } catch (error) {
+    if (
+      error.status === 409 &&
+      state.date === preview.date &&
+      !hasPendingChanges()
+    ) {
+      closeDialog($("apply-dialog"));
+      await loadDay();
+    }
     notice(error.message, true);
   } finally {
     $("confirm-apply").disabled = false;
@@ -2644,6 +2675,25 @@ function renderIntake(intake) {
 }
 
 function render() {
+  // Evidence choices can change the projection without creating a revision.
+  // Keep the original comparison baseline, but require acceptance of the fresh
+  // server preview and identity before any completion action.
+  if (
+    state.rebuildComparison &&
+    (state.rebuildComparison.identity.date !== state.date ||
+      state.rebuildComparison.identity.id !== state.data?.current_revision?.id)
+  )
+    state.rebuildComparison = null;
+  if (
+    state.rebuildComparison &&
+    !sameIdentity(state.rebuildComparison.identity)
+  ) {
+    state.rebuildComparison = {
+      ...state.rebuildComparison,
+      identity: savedIdentity(),
+      after: state.data.preview_markdown || "",
+    };
+  }
   renderDaily();
   renderGeneration();
   continueUpdateFlow();

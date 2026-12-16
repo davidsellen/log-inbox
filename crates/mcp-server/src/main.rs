@@ -4013,6 +4013,15 @@ async fn refocus_daily_apply(
         .store
         .apply_operation(&operation_id)
         .map_err(|error| ApiError::internal(error.to_string()))?;
+    if existing_operation.as_ref().is_some_and(|op| {
+        op.failure_reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains("; superseded by explicitly confirmed Apply "))
+    }) {
+        return Err(ApiError::conflict(
+            "this Apply journal was superseded; reload and use the newer confirmed operation",
+        ));
+    }
     if let Some(operation) = existing_operation
         .as_ref()
         .filter(|operation| operation.state == "finalized")
@@ -4059,7 +4068,7 @@ async fn refocus_daily_apply(
             }
             state
                 .store
-                .prepare_apply_operation_with_review(
+                .prepare_apply_operation_with_review_and_conflict_resolution(
                     &PrepareApplyOperation {
                         id: operation_id.clone(),
                         workspace_id: material.profile.id.clone(),
@@ -4088,6 +4097,7 @@ async fn refocus_daily_apply(
                         &material.review_projection_hash,
                         &material.review_preview_markdown,
                     )),
+                    input.expected_review_projection_hash.is_some(),
                 )
                 .map_err(|error| ApiError::conflict(error.to_string()))?
         }
@@ -4104,10 +4114,11 @@ fn public_apply_operation(operation: &ApplyOperation) -> Value {
     json!({
         "id": operation.id,
         "state": operation.state,
-        "failure_reason": operation.failure_reason,
+        "failure_reason": operation.failure_reason.as_deref().map(|reason| if reason.contains("; superseded by explicitly confirmed Apply ") {"Superseded by a newer confirmed Apply."} else if reason.starts_with("verified_conflict:") {"The saved file changed. Review a fresh preview before confirming Apply."} else {reason}),
         "created_at": operation.created_at,
         "updated_at": operation.updated_at,
-        "can_retry": matches!(operation.state.as_str(), "failed" | "reconciliation_required" | "prepared" | "writing" | "written")
+        "can_preview_again": operation.state=="reconciliation_required" && operation.failure_reason.as_deref().is_some_and(|reason|reason.starts_with("verified_conflict:")),
+        "can_retry": !operation.failure_reason.as_deref().is_some_and(|reason|reason.contains("; superseded by explicitly confirmed Apply ")) && matches!(operation.state.as_str(), "failed" | "reconciliation_required" | "prepared" | "writing" | "written")
     })
 }
 
@@ -4163,6 +4174,15 @@ async fn refocus_retry_daily_apply(
         .ok_or_else(|| ApiError::not_found("Apply operation was not found"))?;
     if operation.workspace_id != profile.id || operation.local_date != local_date {
         return Err(ApiError::not_found("Apply operation was not found"));
+    }
+    if operation
+        .failure_reason
+        .as_deref()
+        .is_some_and(|reason| reason.contains("; superseded by explicitly confirmed Apply "))
+    {
+        return Err(ApiError::conflict(
+            "this Apply journal was superseded by a fresh confirmed preview; inspect the newer operation",
+        ));
     }
     if operation.state == "finalized" {
         return Ok(Json(
@@ -4595,7 +4615,15 @@ fn recover_daily_apply(
             &operation.id,
             &operation.state,
             "reconciliation_required",
-            Some("startup recovery found a Daily target that differs from its exact journal identity"),
+            Some(&if current.is_some()
+                && current_hash != expected_original_content_hash
+                && current_hash != intended_updated_content_hash
+            {
+                format!("verified_conflict:{current_hash}")
+            } else {
+                "startup recovery found a Daily target that differs from its exact journal identity"
+                    .to_owned()
+            }),
         )?;
         return Ok(());
     }
@@ -12506,6 +12534,288 @@ mod knowledge_destination_tests {
         .await;
         assert_eq!(rejected_apply.status(), StatusCode::CONFLICT);
         assert_eq!(std::fs::read(&target).unwrap(), externally_edited);
+    }
+
+    #[tokio::test]
+    async fn verified_changed_file_can_be_explicitly_superseded_without_losing_outside_edits() {
+        let state = test_state();
+        state
+            .store
+            .set_owner_secret_hash(&hash_owner_secret("synthetic-owner-secret").unwrap())
+            .unwrap();
+        let profile = state
+            .store
+            .save_active_workspace_profile(
+                state.workspace.root_binding(),
+                "UTC",
+                "Work Log",
+                "{date}.md",
+                None,
+                "markdown",
+                None,
+            )
+            .unwrap();
+        let date = NaiveDate::from_ymd_opt(2026, 9, 9).unwrap();
+        let day = state
+            .store
+            .ensure_daily_day(date, "Work Log/2026-09-09.md", None)
+            .unwrap();
+        state
+            .store
+            .freeze_daily_template(&profile.id, date, None)
+            .unwrap();
+        let note = state
+            .store
+            .create_manual_daily_entry(&profile.id, date, "Synthetic approved note", &[])
+            .unwrap();
+        state
+            .store
+            .create_proposal_revision(
+                &profile.id,
+                date,
+                None,
+                "manual",
+                &json!({"schema_version":1,"manual_entry_ids":[note.id]}),
+            )
+            .unwrap();
+        let material = daily_apply_material(&state, date).unwrap();
+        let old = state
+            .store
+            .prepare_apply_operation(&PrepareApplyOperation {
+                id: "apply_synthetic_interrupted".into(),
+                workspace_id: profile.id.clone(),
+                local_date: date,
+                revision_id: material.revision.id.clone(),
+                revision_content_hash: material.revision.content_hash.clone(),
+                destination_path: day.destination_path.clone(),
+                expected_old_block_hash: material.plan.expected_old_block_hash.clone(),
+                intended_new_block_hash: material.plan.intended_new_block_hash.clone(),
+                expected_target_exists: false,
+                expected_original_content_hash: daily_writer::digest(&material.original_content),
+                intended_updated_content_hash: daily_writer::digest(&material.plan.updated_content),
+                temporary_name: daily_writer::temporary_name(
+                    Path::new(&day.destination_path),
+                    "apply_synthetic_interrupted",
+                )
+                .unwrap(),
+                recovery_payload: Some(material.original_content),
+                recovery_path: None,
+            })
+            .unwrap();
+        state
+            .store
+            .transition_apply_operation(&old.id, "prepared", "writing", None)
+            .unwrap();
+        let target = state.workspace.canonical_root().join(&day.destination_path);
+        std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+        let outside = b"Owner outside edit\r\n";
+        std::fs::write(&target, outside).unwrap();
+        assert!(
+            !public_apply_operation(&old)["can_preview_again"]
+                .as_bool()
+                .unwrap()
+        );
+        let app = build_router(state.clone());
+        let login = json_response(
+            app.clone(),
+            "POST",
+            "/api/v2/auth/login",
+            json!({"owner_secret":"synthetic-owner-secret"}),
+            None,
+            None,
+        )
+        .await;
+        let cookie = login
+            .headers()
+            .get(header::SET_COOKIE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_owned();
+        let csrf = response_json(login).await["csrf_token"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let uri = "/api/v2/daily/2026-09-09";
+        let approval = |p: &Value| json!({"expected_revision_id":p["revision_id"],"expected_revision_content_hash":p["revision_content_hash"],"expected_review_projection_hash":p["review_projection_hash"],"destination_path":p["destination_path"],"expected_old_block_hash":p["expected_old_block_hash"],"intended_new_block_hash":p["intended_new_block_hash"],"expected_target_exists":p["expected_target_exists"],"expected_original_content_hash":p["expected_original_content_hash"],"expected_updated_content_hash":p["updated_content_hash"]});
+        let preview = response_json(
+            json_response(
+                app.clone(),
+                "GET",
+                &format!("{uri}/apply-preview"),
+                json!({}),
+                Some(&cookie),
+                None,
+            )
+            .await,
+        )
+        .await;
+        let blocked = json_response(
+            app.clone(),
+            "POST",
+            &format!("{uri}/apply"),
+            approval(&preview),
+            Some(&cookie),
+            Some(&csrf),
+        )
+        .await;
+        assert_eq!(
+            blocked.status(),
+            StatusCode::CONFLICT,
+            "unverified interruption stays blocked"
+        );
+        let verify_uri = format!("{uri}/apply/{}/retry", old.id);
+        let verified = json_response(
+            app.clone(),
+            "POST",
+            &verify_uri,
+            json!({}),
+            Some(&cookie),
+            Some(&csrf),
+        )
+        .await;
+        assert_eq!(verified.status(), StatusCode::OK);
+        assert_eq!(
+            response_json(verified).await["operation"]["can_preview_again"],
+            true
+        );
+        assert_eq!(
+            std::fs::read(&target).unwrap(),
+            outside,
+            "verification never overwrites a conflict"
+        );
+        let public =
+            public_apply_operation(&state.store.apply_operation(&old.id).unwrap().unwrap());
+        assert!(
+            !public["failure_reason"]
+                .as_str()
+                .unwrap()
+                .contains("verified_conflict:")
+        );
+        // A newly changed file cannot use an earlier conflict verification.
+        let outside = b"Owner outside edit\r\nSecond independent edit\r\n";
+        std::fs::write(&target, outside).unwrap();
+        let fresh = response_json(
+            json_response(
+                app.clone(),
+                "GET",
+                &format!("{uri}/apply-preview"),
+                json!({}),
+                Some(&cookie),
+                None,
+            )
+            .await,
+        )
+        .await;
+        let blocked = json_response(
+            app.clone(),
+            "POST",
+            &format!("{uri}/apply"),
+            approval(&fresh),
+            Some(&cookie),
+            Some(&csrf),
+        )
+        .await;
+        assert_eq!(
+            blocked.status(),
+            StatusCode::CONFLICT,
+            "new file identity requires fresh verification"
+        );
+        let verified = json_response(
+            app.clone(),
+            "POST",
+            &verify_uri,
+            json!({}),
+            Some(&cookie),
+            Some(&csrf),
+        )
+        .await;
+        assert_eq!(verified.status(), StatusCode::OK);
+        let fresh = response_json(
+            json_response(
+                app.clone(),
+                "GET",
+                &format!("{uri}/apply-preview"),
+                json!({}),
+                Some(&cookie),
+                None,
+            )
+            .await,
+        )
+        .await;
+        let mut unbound = approval(&fresh);
+        unbound
+            .as_object_mut()
+            .unwrap()
+            .remove("expected_review_projection_hash");
+        let blocked = json_response(
+            app.clone(),
+            "POST",
+            &format!("{uri}/apply"),
+            unbound,
+            Some(&cookie),
+            Some(&csrf),
+        )
+        .await;
+        assert_eq!(
+            blocked.status(),
+            StatusCode::CONFLICT,
+            "legacy approvals cannot supersede journals"
+        );
+        let confirmed = json_response(
+            app.clone(),
+            "POST",
+            &format!("{uri}/apply"),
+            approval(&fresh),
+            Some(&cookie),
+            Some(&csrf),
+        )
+        .await;
+        let status = confirmed.status();
+        let confirmed = response_json(confirmed).await;
+        assert_eq!(status, StatusCode::OK, "{confirmed}");
+        assert_eq!(confirmed["operation"]["state"], "finalized");
+        let written = std::fs::read(&target).unwrap();
+        assert!(written.starts_with(outside));
+        assert!(
+            String::from_utf8(written.clone())
+                .unwrap()
+                .contains("Synthetic approved note")
+        );
+        let retained = state.store.apply_operation(&old.id).unwrap().unwrap();
+        assert_eq!(retained.state, "failed");
+        assert_eq!(retained.recovery_payload, old.recovery_payload);
+        assert!(
+            retained
+                .failure_reason
+                .unwrap()
+                .contains("superseded by explicitly confirmed Apply")
+        );
+        let retry = json_response(
+            app.clone(),
+            "POST",
+            &verify_uri,
+            json!({}),
+            Some(&cookie),
+            Some(&csrf),
+        )
+        .await;
+        assert_eq!(
+            retry.status(),
+            StatusCode::CONFLICT,
+            "superseded journal cannot be resurrected"
+        );
+        assert_eq!(std::fs::read(target).unwrap(), written);
+        assert!(
+            state
+                .store
+                .reviewed_daily_revision(&profile.id, date)
+                .unwrap()
+                .is_some()
+        );
     }
 
     #[test]

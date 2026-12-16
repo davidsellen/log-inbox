@@ -249,6 +249,13 @@ This detects changes to evidence choices even on the same saved revision.
 Existing clients may omit this field. Replaying a historical Apply does
 not retroactively review a summary.
 
+When `apply_status.can_preview_again` is true, recovery has verified a
+changed destination. Show a fresh preview and require explicit confirmation.
+Only a projection-bound confirmation for that exact file and day can
+supersede the interrupted operation. A further edit requires verification
+again. An unreadable or uncertain destination stays blocked. Superseded
+journals remain in history and cannot be retried.
+
 ## Review evidence
 
 ### `PUT /api/v2/daily/{YYYY-MM-DD}/evidence/{event_id}`

@@ -3507,3 +3507,81 @@ test("Mixed late updates retain individual Undo in rebuilt comparison and Activi
   await expect(page.locator("#updates-notice")).toContainText("1 update arrived");
   await expect(page.locator("#status")).toContainText("Not reviewed");
 });
+
+
+test("A saved evidence omission refreshes rebuilt comparison identity before acceptance", async ({ page }) => {
+  await mockDaily(page);
+  const data = dailyResponse("2026-09-08", { lateEvidence: true });
+  data.review_projection_hash = "a".repeat(64);
+  await page.route("**/api/v2/daily/2026-09-08", route => route.fulfill({ json: data }));
+  await page.route("**/api/v2/daily/2026-09-08/generate", route => {
+    data.current_revision.id = "revision_2";
+    data.current_revision.revision_number = 2;
+    data.new_event_ids = [];
+    data.new_evidence_count = 0;
+    data.candidate_freshness = "current";
+    data.preview_markdown = "Rebuilt summary before omission";
+    return route.fulfill({ json: {} });
+  });
+  await page.route("**/api/v2/daily/2026-09-08/evidence", route => {
+    data.review_projection_hash = "b".repeat(64);
+    data.preview_markdown = "Rebuilt summary with saved omission";
+    data.current_snapshot_evidence[0].disposition = "omit";
+    return route.fulfill({ json: {} });
+  });
+  await page.route("**/api/v2/daily/2026-09-08/apply-preview", route => route.fulfill({ json: {
+    revision_id: "revision_2", review_projection_hash: data.review_projection_hash,
+    destination_path: data.destination_path, block_id: "fixture", previous_block: null, next_block: data.preview_markdown,
+  } }));
+  await openDaily(page);
+  await page.locator("#updates-review").click();
+  await page.getByRole("button", { name: "Update summary with 1", exact: true }).click();
+  await expect(page.locator("#rebuild-dialog")).toBeVisible();
+  await page.getByRole("button", { name: "Inspect later", exact: true }).click();
+  await showActivity(page);
+  await page.getByLabel(/Evidence decision:/).first().selectOption("omit");
+  await page.getByRole("button", { name: "Apply all", exact: true }).click();
+  await expect(page.locator("#notice")).toContainText("Applied 1 evidence decision");
+  await page.locator("#review-apply").click();
+  await expect(page.locator("#rebuild-dialog")).toBeVisible();
+  await expect(page.locator("#rebuild-after")).toHaveText("Rebuilt summary with saved omission");
+  await expect(page.locator("#apply-dialog")).toBeHidden();
+  await page.getByRole("button", { name: "Accept updated summary", exact: true }).click();
+  await expect(page.locator("#apply-dialog")).toBeVisible();
+});
+
+test("Only verified file conflicts allow a fresh Apply preview and confirmation", async ({ page }) => {
+  const requests = await mockDaily(page);
+  const operation = { id: "apply_fixture", state: "reconciliation_required", can_retry: true, can_preview_again: false };
+  const data = dailyResponse("2026-09-08", { applyStatus: operation });
+  await page.route("**/api/v2/daily/2026-09-08", route => route.fulfill({ json: data }));
+  let verifications = 0;
+  await page.route("**/api/v2/daily/2026-09-08/apply/apply_fixture/retry", route => {
+    operation.can_preview_again = ++verifications === 1;
+    return route.fulfill({ json: { operation } });
+  });
+  let confirmed = 0;
+  await page.route("**/api/v2/daily/2026-09-08/apply", route => {
+    confirmed++;
+    operation.can_preview_again = false;
+    return route.fulfill({ status: 409, json: { error: "File changed again; verify before a fresh preview." } });
+  });
+  await openDaily(page);
+  await expect(page.locator("#review-apply")).toBeDisabled();
+  expect(requests.some(r => r.path.endsWith("/apply-preview"))).toBe(false);
+  await page.locator("#retry-apply").click();
+  await expect(page.locator("#review-apply")).toBeEnabled();
+  await expect(page.locator("#apply-attention-detail")).toContainText("file conflict was verified");
+  await page.locator("#review-apply").click();
+  await expect(page.locator("#apply-dialog")).toBeVisible();
+  expect(confirmed).toBe(0);
+  await page.locator("#confirm-apply").click();
+  await expect(page.locator("#notice")).toContainText("File changed again");
+  expect(confirmed).toBe(1);
+  await expect(page.locator("#apply-dialog")).toBeHidden();
+  await expect(page.locator("#review-apply")).toBeDisabled();
+  // The next day read reflects the newly unknown file state.
+  await page.locator("#retry-apply").click();
+  await expect(page.locator("#retry-apply")).toBeVisible();
+  await expect(page.locator("#review-apply")).toBeDisabled();
+});
