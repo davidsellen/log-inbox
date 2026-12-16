@@ -222,3 +222,27 @@ test("setup retry preserves draft edits started while its reads are pending",asy
  expect(dayLoads).toBe(loads);
  expect(state.requests.filter(x=>x.method==="PUT")).toHaveLength(1);
 });
+
+for (const transient of [false,true]) test(`confirmed timezone supplies today for automatic setup date${transient?' after a transient failure':''}`,async({page})=>{
+ await page.clock.setFixedTime(new Date('2026-12-15T00:30:00Z'));await fixture(page);
+ await page.route(`${origin}/api/v2/daily/overview`,r=>r.fulfill({json:{today:'2026-12-14',timezone:'America/Los_Angeles',days:[]}}));
+ let unavailable=transient;await page.route(`${origin}/api/v2/settings/automation`,r=>unavailable?r.fulfill({status:503,json:{error:'Temporary failure'}}):r.fallback());
+ await page.goto(origin);await page.locator('#onboarding-timezone').fill('America/Los_Angeles');await guide(page).getByRole('button',{name:'Confirm local setup',exact:true}).click();
+ if(transient){await expect(guide(page).getByRole('alert')).toContainText('Local setup is saved');await guide(page).getByRole('button',{name:'Skip guide',exact:true}).click();await page.locator('header').getByRole('link',{name:'Daily',exact:true}).click();unavailable=false;await page.locator('#local-setup-recovery').getByRole('button',{name:'Retry loading setup',exact:true}).click();await expect(page.locator('#local-setup-recovery')).toBeHidden();}
+ else {await expect(page.locator('#agent-connect-steps')).toContainText('codex mcp add');await page.locator('header').getByRole('link',{name:'Daily',exact:true}).click();}
+ await expect(page.locator('#day')).toHaveValue('2026-12-14');await expect(page).toHaveURL(/date=2026-12-14/);expect(await page.evaluate(()=>history.state.route.date)).toBe('2026-12-14');
+ if(!transient){await page.goBack();await page.goBack();await expect(page).toHaveURL(/date=2026-12-14/);await expect(page.locator('#day')).toHaveValue('2026-12-14');expect(await page.evaluate(()=>history.state.route.date)).toBe('2026-12-14');}
+});
+for(const choice of ['deep-link','UI'])test(`timezone retry preserves explicit same-as-browser date from ${choice}`,async({page})=>{
+ await page.clock.setFixedTime(new Date('2026-12-15T00:30:00Z'));const state=await fixture(page);let unavailable=true;
+ await page.route(`${origin}/api/v2/daily/overview`,r=>r.fulfill({json:{today:'2026-12-14',timezone:'America/Los_Angeles',days:[]}}));
+ await page.route(`${origin}/api/v2/settings/automation`,r=>unavailable?r.fulfill({status:503,json:{error:'Temporary failure'}}):r.fallback());
+ await page.goto(choice==='deep-link'?`${origin}/?date=2026-12-15`:origin);await page.locator('#onboarding-timezone').fill('America/Los_Angeles');await guide(page).getByRole('button',{name:'Confirm local setup',exact:true}).click();
+ await expect(guide(page).getByRole('alert')).toContainText('Local setup is saved');await guide(page).getByRole('button',{name:'Skip guide',exact:true}).click();await page.locator('header').getByRole('link',{name:'Daily',exact:true}).click();
+ if(choice==='UI'){await page.locator('#previous-day').click();await page.locator('#next-day').click();}
+ const before=await page.evaluate(()=>({url:location.href,length:history.length,state:history.state}));
+ unavailable=false;await page.locator('#local-setup-recovery').getByRole('button',{name:'Retry loading setup',exact:true}).click();await expect(page.locator('#local-setup-recovery')).toBeHidden();
+ await expect(page.locator('#day')).toHaveValue('2026-12-15');expect(await page.evaluate(()=>({url:location.href,length:history.length,state:history.state}))).toEqual(before);
+ await page.goBack();await page.goForward();await expect(page).toHaveURL(before.url);await expect(page.locator('#day')).toHaveValue('2026-12-15');expect(state.requests.filter(x=>x.method==='PUT')).toHaveLength(1);
+ if(choice==='UI'){await page.goBack();await page.goBack();await expect(page).toHaveURL(/date=2026-12-14/);await expect(page.locator('#day')).toHaveValue('2026-12-14');await page.goForward();await page.goForward();await expect(page).toHaveURL(before.url);await expect(page.locator('#day')).toHaveValue('2026-12-15');}
+});

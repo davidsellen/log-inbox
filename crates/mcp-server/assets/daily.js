@@ -2732,6 +2732,7 @@ const {
   closeDialog,
   navigationBusy,
   installNavigation,
+  useDefaultDay,
 } = createNavigation({
   state,
   notice,
@@ -2755,6 +2756,7 @@ const settings = createSettings({
   generate,
   loadDay,
   hasPendingChanges,
+  useDefaultDay,
 });
 const dashboard = createDashboard({
   api,
