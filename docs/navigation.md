@@ -95,4 +95,6 @@ Settings and the Glossary all use it. Words used in the app are in the
     - Loading: "Loading…". Empty states are one sentence and one action.
 17. **Markdown sync is optional.** It is on only when a destination is already
     configured; then Settings shows the folder and the daily file template.
-    Without it Daily hides Apply and Review & save and offers Copy draft.
+    Without it, Daily hides Apply and makes **Mark as reviewed** the main
+    draft action. **Copy summary** and **Download Markdown** work in either
+    mode. With sync on, **Review & save** stays available after review.

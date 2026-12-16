@@ -217,6 +217,38 @@ Manual-only days create a reviewable revision without an LLM. Failures after acc
 
 Requires `draft:generate`, the session cookie, an allowed Host/Origin and CSRF. Cancellation is bound to an exact attempt and date. It stops waiting for the model and prevents the cancelled attempt from publishing a revision; it cannot guarantee a remote provider stops computing. Once final persistence has begun, completion wins instead of falsely reporting cancellation. Cancelled scheduled work stays stopped until explicit retry.
 
+## Review a saved summary
+
+### `POST /api/v2/daily/{YYYY-MM-DD}/review`
+
+Requires an authenticated owner session, `review:write`, the allowed origin
+and CSRF token. Send the values returned by the latest Daily read.
+
+| Request field | Daily response field |
+|---|---|
+| `expected_revision_id` | `current_revision.id` |
+| `expected_revision_content_hash` | `current_revision.content_hash` |
+| `expected_review_projection_hash` | `review_projection_hash` |
+
+The projection hash binds the summary to its evidence choices and notes.
+A stale confirmation returns 409. Fetch the day again and let the owner
+inspect the saved summary before another confirmation. Resolve new activity
+by updating or skipping it. The review endpoint does not require Markdown
+sync, initiate Apply or authorize a file write.
+
+Daily exposes `current_revision_reviewed`, the latest `reviewed_revision`
+and its frozen `reviewed_preview_markdown`. Use the current review flag for
+the displayed revision and Apply history for file state. The day overview
+can show `reviewed` when no action remains. A newer draft does not inherit
+approval. Copy and download use `preview_markdown` without the file's
+ownership comments. Successful Apply records review during finalization.
+
+Apply clients should echo `review_projection_hash` from the Apply preview
+as `expected_review_projection_hash` alongside the revision and file guards.
+This detects changes to evidence choices even on the same saved revision.
+Existing clients may omit this field. Replaying a historical Apply does
+not retroactively review a summary.
+
 ## Review evidence
 
 ### `PUT /api/v2/daily/{YYYY-MM-DD}/evidence/{event_id}`

@@ -250,7 +250,7 @@ async function mockDaily(page, { dailyStatus = 200, origin = "generated", freshn
       return route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ operation_id: "refocus_fixture", status: "completed", backup_file: "backup.sqlite3", imported_items: migrationItems.length, cleaned_files: 0, preserved_items: migrationItems.length, retried_preparation_runs: 5 }) });
     }
     if (url.pathname === "/api/v2/daily/overview" && request.method() === "GET") return route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ today: "2026-09-08", timezone: "Europe/Stockholm", missed_count: 1, days: [{ local_date: "2026-09-08", status: freshness === "update_available" ? "update_available" : "in_review", event_count: 1, manual_entry_count: 1, revision_number: 1, new_evidence_count: freshness === "update_available" ? 1 : 0, manual_entries_changed: false, expired_evidence_count: 0, schedule_state: null, schedule_error: null }, { local_date: "2026-09-07", status: "generation_failed", event_count: 2, manual_entry_count: 0, revision_number: null, new_evidence_count: 0, manual_entries_changed: false, expired_evidence_count: 0, schedule_state: "failed", schedule_error: "model unavailable" }] }) });
-    if (url.pathname.endsWith("/apply-preview") && request.method() === "GET") return route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ workspace_id: "workspace_fixture", local_date: "2026-09-08", destination_path: "Work Log/2026/Sep/Daily log 2026-09-08.md", revision_id: "revision_1", revision_content_hash: "a".repeat(64), block_id: "day_fixture", will_create_note: false, template_used: null, previous_block: "<!-- log-inbox:daily:day_fixture:begin -->\nOld\n<!-- log-inbox:daily:day_fixture:end -->", next_block: "<!-- log-inbox:daily:day_fixture:begin -->\nReviewed Daily\n<!-- log-inbox:daily:day_fixture:end -->", expected_old_block_hash: "b".repeat(64), intended_new_block_hash: "c".repeat(64), expected_target_exists: true, expected_original_content_hash: "e".repeat(64), updated_content_hash: "d".repeat(64) }) });
+    if (url.pathname.endsWith("/apply-preview") && request.method() === "GET") return route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ workspace_id: "workspace_fixture", local_date: "2026-09-08", destination_path: "Work Log/2026/Sep/Daily log 2026-09-08.md", revision_id: currentRevisionId, revision_content_hash: "a".repeat(64), block_id: "day_fixture", will_create_note: false, template_used: null, previous_block: "<!-- log-inbox:daily:day_fixture:begin -->\nOld\n<!-- log-inbox:daily:day_fixture:end -->", next_block: "<!-- log-inbox:daily:day_fixture:begin -->\nReviewed Daily\n<!-- log-inbox:daily:day_fixture:end -->", expected_old_block_hash: "b".repeat(64), intended_new_block_hash: "c".repeat(64), expected_target_exists: true, expected_original_content_hash: "e".repeat(64), updated_content_hash: "d".repeat(64) }) });
     if (url.pathname.endsWith("/retry") && request.method() === "POST") {
       currentApplyStatus = { ...currentApplyStatus, state: "finalized", failure_reason: null, can_retry: false };
       return route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ operation: currentApplyStatus }) });
@@ -574,7 +574,7 @@ test("Applied days allow reapplying through the exact managed-block review", asy
   await expect(page.locator("#apply-after")).toHaveText("Reviewed Daily");
   expect(requests.some(request => request.path.endsWith("/apply-preview") && request.method === "GET")).toBe(true);
   expect(requests.some(request => request.path.endsWith("/apply") && request.method === "POST")).toBe(false);
-  await page.getByRole("button", { name: "Save to note", exact: true }).click();
+  await page.getByRole("button", { name: "Confirm Apply", exact: true }).click();
   await expect.poll(() => requests.find(request => request.path.endsWith("/apply") && request.method === "POST")?.body).toMatchObject({
     expected_revision_id: "revision_1",
     expected_revision_content_hash: "a".repeat(64),
@@ -1193,12 +1193,12 @@ test("Daily explains a legacy failed preparation without an attempt record",asyn
 test("Copy draft uses the reviewed preview and disables copying unsaved edits",async({page})=>{
   const requests=await mockDaily(page);await openDaily(page);
   await page.evaluate(()=>Object.defineProperty(navigator,"clipboard",{configurable:true,value:{writeText:async text=>{window.copiedDraft=text;}}}));
-  await page.getByRole("button",{name:"Copy draft",exact:true}).click();
+  await page.getByRole("button",{name:"Copy summary",exact:true}).click();
   await expect.poll(()=>page.evaluate(()=>window.copiedDraft)).toBe(dailyResponse().preview_markdown);
-  await expect(page.locator("#notice")).toContainText("Nothing has been written");
+  await expect(page.locator("#notice")).toContainText("Review and Markdown file state are unchanged");
   await page.getByRole("button",{name:"Edit draft",exact:true}).click();
   await page.getByLabel("Workstream 1 title").fill("Unsaved title");
-  await expect(page.getByRole("button",{name:"Copy draft",exact:true})).toBeDisabled();
+  await expect(page.getByRole("button",{name:"Copy summary",exact:true})).toBeDisabled();
   expect(requests.filter(request=>request.path.endsWith("/apply")&&request.method==="POST")).toHaveLength(0);
 });
 
@@ -1235,7 +1235,7 @@ test("Readable mapped clauses align with Copy and Apply after evidence exclusion
     await expect(draft).toContainText(beta);await expect(draft).not.toContainText(alpha);
     await expect(draft).not.toContainText("Legacy mixed-source prose");await expect(draft).not.toContainText("Malformed mapped prose");
     await page.evaluate(()=>Object.defineProperty(navigator,"clipboard",{configurable:true,value:{writeText:async text=>{window.copiedDraft=text;}}}));
-    await page.getByRole("button",{name:"Copy draft",exact:true}).click();
+    await page.getByRole("button",{name:"Copy summary",exact:true}).click();
     await expect.poll(()=>page.evaluate(()=>window.copiedDraft)).toContain(beta);
     expect(await page.evaluate(()=>window.copiedDraft)).not.toContain(alpha);
     await page.getByRole("button",{name:"Review & save"}).click();
@@ -1280,7 +1280,7 @@ test("Source reports stay collapsed, historical and read-only through edits",asy
   await expect(reports).toContainText("not current actions");
   await expect(reports).not.toContainText("Excluded report.");
   await page.evaluate(()=>Object.defineProperty(navigator,"clipboard",{configurable:true,value:{writeText:async text=>{window.copiedDraft=text;}}}));
-  await page.getByRole("button",{name:"Copy draft",exact:true}).click();
+  await page.getByRole("button",{name:"Copy summary",exact:true}).click();
   await expect.poll(()=>page.evaluate(()=>window.copiedDraft)).toContain("Built a predictable Daily review.");
   expect(await page.evaluate(()=>window.copiedDraft)).not.toContain("Earlier acceptance was pending.");
   await page.getByRole("button",{name:"Edit draft",exact:true}).click();
@@ -1373,7 +1373,7 @@ test("Daily waits for an accepted background draft before showing it",async({pag
   await expect(page.locator("#readable-draft")).toBeHidden();
   finished=true;
   await expect(page.locator("#readable-draft")).toContainText("Built a predictable Daily review.",{timeout:8000});
-  await expect(page.locator("#generation-message")).toContainText("Draft ready to review");
+  await expect(page.locator("#generation-message")).toContainText("Saved summary ready to review");
   await expect(page.getByRole("button",{name:"Review & save",exact:true})).toBeEnabled();
 });
 
@@ -1514,15 +1514,28 @@ test("Activity record is opt-in, compact, editable and uses the existing save pr
   data.day.generation_status = "failed";
   data.generation_attempt = { id: "failed_attempt", state: "failed", stage: "complete", error: "Model unavailable", started_at: "2026-09-08T09:00:00Z" };
   await page.route("**/api/v2/daily/2026-09-08", route => route.fulfill({json:data}));
+  await page.route("**/api/v2/daily/2026-09-08/apply-preview", route => route.fulfill({ json: {
+    revision_id: data.current_revision.id,
+    revision_content_hash: data.current_revision.content_hash,
+    review_projection_hash: data.review_projection_hash,
+    destination_path: data.destination_path,
+    block_id: "day_fixture", previous_block: null,
+    next_block: `<!-- log-inbox:daily:day_fixture:begin -->\n${data.preview_markdown}\n<!-- log-inbox:daily:day_fixture:end -->`,
+  } }));
+  data.review_projection_hash = "d".repeat(64);
   let created = 0;
   await page.route("**/api/v2/daily/2026-09-08/activity-record", route => {
     created++;
-    data.current_revision={id:"activity_1",revision_number:1,origin:"structured_edit",content:{schema_version:2,manual_entry_ids:["manual_1"],open_questions:[],workstreams:[{id:"task_1",title:"Daily workflow",evidence_event_ids:["evt_1"],activity:[{text:"Validated the Daily workflow.",evidence_event_ids:["evt_1"]}]}]}};
+    data.current_revision={id:"activity_1",content_hash:"b".repeat(64),revision_number:1,origin:"structured_edit",content:{schema_version:2,manual_entry_ids:["manual_1"],open_questions:[],workstreams:[{id:"task_1",title:"Daily workflow",evidence_event_ids:["evt_1"],activity:[{text:"Validated the Daily workflow.",evidence_event_ids:["evt_1"]}]}]}};
     data.preview_markdown="Activity record · not AI-summarized\nValidated the Daily workflow.";
     return route.fulfill({status:201,json:data.current_revision});
   });
   await page.route("**/api/v2/daily/2026-09-08/candidate", route => {
     data.current_revision.content=route.request().postDataJSON().content;
+    data.current_revision.id = "activity_2";
+    data.current_revision.revision_number = 2;
+    data.current_revision.content_hash = "c".repeat(64);
+    data.review_projection_hash = "e".repeat(64);
     return route.fulfill({json:data.current_revision});
   });
   await openDaily(page);
@@ -1623,7 +1636,7 @@ test("refocused Daily reviews the exact managed block before Apply", async ({ pa
   await expect(page.locator("#apply-target")).toContainText("Work Log/2026/Sep");
   await expect(page.locator("#apply-before")).toContainText("Old");
   await expect(page.locator("#apply-after")).toContainText("Reviewed Daily");
-  await page.getByRole("button", { name: "Save to note" }).click();
+  await page.getByRole("button", { name: "Confirm Apply" }).click();
 
   await expect.poll(() => requests.find(request => request.path.endsWith("/apply") && request.method === "POST")?.body).toMatchObject({
     expected_revision_id: "revision_1",
@@ -1818,6 +1831,13 @@ test("Daily new updates: Review & save goes through the choice, rebuilds and ope
   await page.locator("#review-apply").click();
   const dialog = page.locator("#updates-dialog");
   await dialog.getByRole("button", { name: "Update summary with 1" }).click();
+  await expect(page.locator("#rebuild-dialog")).toBeVisible();
+  await expect(page.locator("#apply-dialog")).toBeHidden();
+  await page.getByRole("button", { name: "Inspect later" }).click();
+  await expect(page.locator("#rebuild-dialog")).toBeHidden();
+  await page.locator("#review-apply").click();
+  await expect(page.locator("#rebuild-dialog")).toBeVisible();
+  await page.getByRole("button", { name: "Accept updated summary" }).click();
   await expect(page.locator("#apply-dialog")).toBeVisible();
   await expect(page.locator("#apply-step")).toHaveText("Step 2 of 2");
   await expect(dialog).toBeHidden();
@@ -2675,7 +2695,7 @@ test("Editorial recap is short, editable and keeps supporting reports", async ({
   await support.locator(":scope > summary").click();
   await expect(page.locator("#readable-draft")).toContainText("Check live provider acceptance.");
   await page.evaluate(() => Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText: async text => { window.copiedDraft = text; } } }));
-  await page.getByRole("button", { name: "Copy draft", exact: true }).click();
+  await page.getByRole("button", { name: "Copy summary", exact: true }).click();
   await expect.poll(() => page.evaluate(() => window.copiedDraft)).toBe(data.preview_markdown);
   await page.getByRole("button", { name: "Edit draft", exact: true }).click();
   await expect(page.getByLabel("Workstream 1 title")).toBeDisabled();
@@ -2997,7 +3017,7 @@ test("Daily draft starts calm: one action, options and activity collapsed, signa
   await page.route("**/api/v2/daily/2026-09-08", route => route.fulfill({ json: data }));
   await openDaily(page);
   await expect(page.locator("#generate")).toBeVisible();
-  await expect(page.locator(".draft-safety")).toContainText("Nothing is written to your daily note until you review and confirm.");
+  await expect(page.locator(".draft-safety")).toContainText("Markdown changes only after you confirm Apply for this day.");
   await expect(page.locator("#draft-options")).not.toHaveAttribute("open", "");
   await expect(page.locator("#activity-details")).not.toHaveAttribute("open", "");
   await expect(page.locator("#evidence-count")).toHaveText("1 work update · 2 session signals");
@@ -3303,4 +3323,187 @@ test("Expired Daily session hides protected Settings and stops reads while signe
   expect(reviewedFactText(fact,new Set(["source"]))).toBeNull();
   const oversized = "界".repeat(2049);
   expect(reviewedFactText({...fact,text:oversized,source_clauses:[{text:oversized,evidence_event_id:"source"}]},new Set())).toBeNull();
+});
+
+for (const width of [1440, 390]) {
+  test(`Daily explicit review and exports use the saved server projection at ${width}px`, async ({ page }) => {
+    await page.setViewportSize({ width, height: 844 });
+    const requests = await mockDaily(page);
+    const data = dailyResponse();
+    data.current_revision.content_hash = "content_fixture";
+    data.review_projection_hash = "projection_fixture";
+    data.current_revision_reviewed = false;
+    await page.route("**/api/v2/daily/2026-09-08", route => route.fulfill({ json: data }));
+    let reviewBody;
+    await page.route("**/api/v2/daily/2026-09-08/review", async route => {
+      reviewBody = route.request().postDataJSON();
+      data.current_revision_reviewed = true;
+      await route.fulfill({ json: { reviewed: true } });
+    });
+    await page.addInitScript(() => Object.defineProperty(navigator, "clipboard", { value: { writeText: async text => { window.copiedSummary = text; } } }));
+    await openDaily(page);
+    await page.getByRole("button", { name: "Copy summary", exact: true }).click();
+    await expect.poll(() => page.evaluate(() => window.copiedSummary)).toBe(data.preview_markdown);
+    const downloadPromise = page.waitForEvent("download");
+    await page.getByRole("button", { name: "Download Markdown", exact: true }).click();
+    const download = await downloadPromise;
+    expect(download.suggestedFilename()).toBe("daily-2026-09-08.md");
+    expect(reviewBody).toBeUndefined();
+    const review = page.getByRole("button", { name: "Mark as reviewed", exact: true });
+    await review.focus();
+    await page.keyboard.press("Enter");
+    await expect(page.locator("#mark-reviewed")).toHaveText("Reviewed");
+    expect(reviewBody).toEqual({ expected_revision_id: "revision_1", expected_revision_content_hash: "content_fixture", expected_review_projection_hash: "projection_fixture" });
+    expect(requests.some(r => r.path.endsWith("/apply"))).toBe(false);
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+  });
+}
+
+test("Daily stale review refreshes without approving a newer revision", async ({ page }) => {
+  await mockDaily(page);
+  let data = dailyResponse();
+  data.current_revision.content_hash = "first_hash";
+  data.review_projection_hash = "first_projection";
+  await page.route("**/api/v2/daily/2026-09-08", route => route.fulfill({ json: data }));
+  await page.route("**/api/v2/daily/2026-09-08/review", async route => {
+    data = dailyResponse("2026-09-08", { revisionId: "revision_2" });
+    data.current_revision.revision_number = 2;
+    data.reviewed_revision = { revision_id: "revision_1", revision_number: 1, reviewed_at: "2026-09-08T10:00:00Z" };
+    data.reviewed_preview_markdown = "Previously reviewed summary";
+    await route.fulfill({ status: 409, json: { error: "Projection changed" } });
+  });
+  await openDaily(page);
+  await page.getByRole("button", { name: "Mark as reviewed", exact: true }).click();
+  await expect(page.locator("#notice")).toContainText("Inspect the refreshed summary");
+  await expect(page.locator("#status")).toContainText("Not reviewed");
+  await page.locator("#previous-review summary").click();
+  await expect(page.locator("#previous-review-markdown")).toHaveText("Previously reviewed summary");
+  await expect(page.locator("#mark-reviewed")).toBeEnabled();
+});
+
+for (const staleField of ["revision", "projection"]) {
+  test(`Apply refuses a server-side ${staleField} change before showing confirmation`, async ({ page }) => {
+    await mockDaily(page);
+    const data = dailyResponse();
+    data.current_revision.content_hash = "a".repeat(64);
+    data.review_projection_hash = "b".repeat(64);
+    let changed = false;
+    await page.route("**/api/v2/daily/2026-09-08", route => {
+      const fresh = structuredClone(data);
+      if (changed) {
+        if (staleField === "revision") fresh.current_revision.id = "revision_2";
+        else fresh.review_projection_hash = "c".repeat(64);
+      }
+      return route.fulfill({ json: fresh });
+    });
+    await page.route("**/api/v2/daily/2026-09-08/apply-preview", route => {
+      changed = true;
+      return route.fulfill({ json: { revision_id: "revision_1", revision_content_hash: "a".repeat(64), review_projection_hash: "b".repeat(64) } });
+    });
+    await openDaily(page);
+    await page.locator("#review-apply").click();
+    await expect(page.locator("#notice")).toContainText("Inspect it again before Apply");
+    await expect(page.locator("#apply-dialog")).toBeHidden();
+  });
+}
+
+test("A review in flight holds the selected day until its response completes", async ({ page }) => {
+  await mockDaily(page);
+  const data = dailyResponse();
+  data.current_revision.content_hash = "a".repeat(64);
+  data.review_projection_hash = "b".repeat(64);
+  await page.route("**/api/v2/daily/2026-09-08", route => route.fulfill({ json: data }));
+  let finish;
+  const response = new Promise(resolve => { finish = resolve; });
+  await page.route("**/api/v2/daily/2026-09-08/review", async route => { await response; await route.fulfill({ json: { reviewed: true } }); });
+  await openDaily(page);
+  await page.locator("#mark-reviewed").click();
+  await page.locator("#next-day").click();
+  await expect(page.locator("#day")).toHaveValue("2026-09-08");
+  await expect(page.locator("#notice")).toContainText("Please wait");
+  finish();
+  await expect(page.locator("#notice")).toContainText("marked as reviewed");
+});
+
+
+test("A stale review keeps edits typed while its response was pending and guards reload", async ({ page }) => {
+  await mockDaily(page);
+  let data = dailyResponse();
+  data.current_revision.content_hash = "a".repeat(64);
+  data.review_projection_hash = "b".repeat(64);
+  let reads = 0;
+  await page.route("**/api/v2/daily/2026-09-08", route => { reads++; return route.fulfill({ json: data }); });
+  let finish;
+  const pending = new Promise(resolve => { finish = resolve; });
+  await page.route("**/api/v2/daily/2026-09-08/review", async route => {
+    await pending;
+    await route.fulfill({ status: 409, json: { error: "Projection changed" } });
+  });
+  await openDaily(page);
+  await page.locator("#mark-reviewed").click();
+  await page.getByRole("button", { name: "Edit draft", exact: true }).click();
+  await page.getByLabel("Workstream 1 title").fill("Keep this owner correction");
+  data = dailyResponse("2026-09-08", { revisionId: "revision_2" });
+  const readsBeforeResponse = reads;
+  finish();
+  await expect(page.locator("#notice")).toContainText("Your pending edits are retained");
+  expect(reads).toBe(readsBeforeResponse);
+  await expect(page.getByLabel("Workstream 1 title")).toHaveValue("Keep this owner correction");
+  await expect(page.locator("#status")).toContainText("Revision 1");
+  expect(await page.evaluate(() => {
+    const event = new Event("beforeunload", { cancelable: true });
+    dispatchEvent(event);
+    return event.defaultPrevented;
+  })).toBe(true);
+  await expect(page.locator("#copy-draft")).toBeDisabled();
+  expect(await page.evaluate(() => Object.keys(sessionStorage).filter(key => key.includes("reviewConflict")))).toEqual([]);
+});
+
+test("Mixed late updates retain individual Undo in rebuilt comparison and Activity", async ({ page }) => {
+  await mockDaily(page);
+  let data = dailyResponse("2026-09-08", { lateEvidence: true });
+  data.automated_evidence.events.push({ id: "evt_other", source: "codex/fixture", timestamp: "2026-09-08T11:00:00Z", message: "Optional deployment follow-up." });
+  data.new_event_ids = ["evt_late", "evt_other"];
+  data.new_evidence_count = 2;
+  await page.route("**/api/v2/daily/2026-09-08", route => route.fulfill({ json: data }));
+  await page.route("**/api/v2/daily/2026-09-08/late-evidence", route => {
+    expect(route.request().postDataJSON().event_ids).toEqual(["evt_other"]);
+    data.active_late_evidence_deferrals = [{ event_id: "evt_other", revision_id: "revision_1", available: true }];
+    data.new_event_ids = ["evt_late"];
+    return route.fulfill({ json: {} });
+  });
+  await page.route("**/api/v2/daily/2026-09-08/generate", route => {
+    data.current_revision.id = "revision_2";
+    data.current_revision.revision_number = 2;
+    data.preview_markdown = "Updated summary includes selected late deployment evidence.";
+    data.new_event_ids = [];
+    data.new_evidence_count = 0;
+    data.candidate_freshness = "current";
+    return route.fulfill({ json: {} });
+  });
+  let undone;
+  await page.route("**/api/v2/daily/2026-09-08/late-evidence/evt_other", route => {
+    undone = { method: route.request().method(), body: route.request().postDataJSON() };
+    data.active_late_evidence_deferrals = [];
+    data.new_event_ids = ["evt_other"];
+    data.candidate_freshness = "update_available";
+    return route.fulfill({ json: {} });
+  });
+  await openDaily(page);
+  await page.locator("#updates-review").click();
+  await page.getByRole("checkbox", { name: /Optional deployment follow-up/ }).uncheck();
+  await page.getByRole("button", { name: "Update summary with 1", exact: true }).click();
+  const comparison = page.locator("#rebuild-dialog");
+  await expect(comparison).toBeVisible();
+  await expect(comparison.locator("#rebuild-skipped-list")).toContainText("Optional deployment follow-up");
+  await page.getByRole("button", { name: "Inspect later", exact: true }).click();
+  await showActivity(page);
+  await expect(page.locator("#evidence").getByRole("button", { name: "Undo skip", exact: true })).toBeVisible();
+  await page.locator("#mark-reviewed").click();
+  await expect(comparison).toBeVisible();
+  await comparison.getByRole("button", { name: "Undo skip", exact: true }).click();
+  await expect(comparison).toBeHidden();
+  expect(undone).toEqual({ method: "DELETE", body: { expected_revision_id: "revision_2" } });
+  await expect(page.locator("#updates-notice")).toContainText("1 update arrived");
+  await expect(page.locator("#status")).toContainText("Not reviewed");
 });

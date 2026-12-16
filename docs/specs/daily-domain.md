@@ -116,6 +116,20 @@ A dismissal is an explicit reversible resolution of one exact proposal revision 
 
 A late-evidence deferral is a separate reversible resolution of one event ID and digest against one current revision. It means “leave this event for a future reconciliation,” not Include, Omit, reviewed, or deleted. Active deferrals are excluded from that revision's freshness and Apply checks. They close automatically when a new revision becomes current, and later events never inherit them.
 
+### Summary review
+
+**Mark as reviewed** records the exact saved revision and the summary the
+owner saw. It is independent of evidence decisions, dismissal and file writes.
+A stale confirmation cannot approve a replacement summary. Later activity can
+reopen the update workflow without deleting the review. A new revision needs
+its own confirmation, even when its text resembles the previous one.
+
+A successful Apply also records review of the revision written. Preview,
+export, failed writes and unresolved recovery never grant approval. A reviewed
+revision can still be applied to a configured destination. Time report prefers
+the reviewed summary while preserving attribution, time entries and overrides.
+Changing a destination never writes earlier summaries.
+
 ### Apply operation
 
 An Apply operation records the exact approved proposal revision and hash, destination, expected managed-block revision, intended new block hash, and recovery material before touching Markdown.

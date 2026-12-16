@@ -207,6 +207,8 @@ struct DailyOverviewQuery {
 struct ApplyDailyRequest {
     expected_revision_id: String,
     expected_revision_content_hash: String,
+    #[serde(default)]
+    expected_review_projection_hash: Option<String>,
     destination_path: String,
     expected_old_block_hash: Option<String>,
     intended_new_block_hash: String,
@@ -224,6 +226,8 @@ struct DailyApplyMaterial {
     template_used: Option<String>,
     original_content: Vec<u8>,
     plan: daily_writer::ManagedBlockPlan,
+    review_projection_hash: String,
+    review_preview_markdown: String,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -607,6 +611,7 @@ fn build_router(state: AppState) -> Router {
             "/api/v2/daily/{date}/manual/{entry_id}",
             delete(refocus_delete_manual_entry),
         )
+        .route("/api/v2/daily/{date}/review", post(refocus_review_daily))
         .route(
             "/api/v2/daily/{date}/dismiss",
             post(refocus_dismiss_daily).delete(refocus_reopen_daily),
@@ -3019,6 +3024,14 @@ async fn refocus_daily_day(
     let local_date = NaiveDate::parse_from_str(&date, "%Y-%m-%d")
         .map_err(|_| ApiError::bad_request("date must use YYYY-MM-DD"))?;
     let profile = active_refocus_workspace(&state)?;
+    let review_projection_hash = state
+        .store
+        .daily_review_projection_hash(&profile.id, local_date)
+        .map_err(generation::database_error)?;
+    let reviewed_revision = state
+        .store
+        .reviewed_daily_revision(&profile.id, local_date)
+        .map_err(generation::database_error)?;
     let frozen_day = state
         .store
         .daily_day(&profile.id, local_date)
@@ -3199,6 +3212,10 @@ async fn refocus_daily_day(
         },
         "manual_entries": legacy_manual_entries,
         "owner_notes": owner_notes,
+        "review_projection_hash": review_projection_hash,
+        "current_revision_reviewed": reviewed_revision.as_ref().is_some_and(|r| r["projection_hash"].as_str()==Some(review_projection_hash.as_str()) && current_revision.as_ref().is_some_and(|c|r["revision_id"].as_str()==Some(c.id.as_str()))),
+        "reviewed_preview_markdown": reviewed_revision.as_ref().and_then(|r|r.get("preview_markdown")),
+        "reviewed_revision": reviewed_revision,
         "current_revision": current_revision,
         "revision_preparation_mode": current_revision.as_ref().map(|revision| revision_preparation_mode(&state, &revision.id)).transpose()?,
         "revision_reference_mode": current_context_snapshot.as_ref().and_then(|snapshot| snapshot.payload.get("reference_mode")).and_then(Value::as_str).unwrap_or("configured"),
@@ -3737,6 +3754,25 @@ async fn refocus_daily_overview(
         {
             continue;
         }
+        let reviewed = state
+            .store
+            .reviewed_daily_revision(&profile.id, facts.local_date)
+            .map_err(generation::database_error)?;
+        let projection = if reviewed.is_some() {
+            state
+                .store
+                .daily_review_projection_hash(&profile.id, facts.local_date)
+                .map_err(generation::database_error)?
+        } else {
+            String::new()
+        };
+        let current_reviewed = reviewed.as_ref().is_some_and(|r| {
+            r["projection_hash"].as_str() == Some(projection.as_str())
+                && facts
+                    .revision
+                    .as_ref()
+                    .is_some_and(|c| r["revision_id"].as_str() == Some(c.id.as_str()))
+        });
         let status = daily_overview_status(
             facts.local_date,
             today,
@@ -3748,7 +3784,13 @@ async fn refocus_daily_overview(
             facts.manual_entry_count > 0,
             facts.new_evidence_count > 0 || facts.manual_entries_changed,
         );
+        let status = if current_reviewed && status == "in_review" {
+            "reviewed"
+        } else {
+            status
+        };
         days.push(json!({
+            "current_revision_reviewed": current_reviewed,
             "local_date": facts.local_date,
             "status": status,
             "event_count": facts.event_count,
@@ -3923,6 +3965,7 @@ async fn refocus_daily_apply_preview(
         "destination_path": material.day.destination_path,
         "revision_id": material.revision.id,
         "revision_content_hash": material.revision.content_hash,
+        "review_projection_hash": material.review_projection_hash,
         "block_id": material.day.block_id,
         "will_create_note": !material.target_exists,
         "template_used": material.template_used,
@@ -3950,6 +3993,17 @@ async fn refocus_daily_apply(
     let local_date = NaiveDate::parse_from_str(&date, "%Y-%m-%d")
         .map_err(|_| ApiError::bad_request("date must use YYYY-MM-DD"))?;
     let profile = active_refocus_workspace(&state)?;
+    if let Some(expected) = input.expected_review_projection_hash.as_deref() {
+        let current = state
+            .store
+            .daily_review_projection_hash(&profile.id, local_date)
+            .map_err(generation::database_error)?;
+        if expected != current {
+            return Err(ApiError::conflict(
+                "Daily review projection changed; preview Apply again",
+            ));
+        }
+    }
     let operation_id = apply_operation_id(&profile.id, local_date, &input);
     let _guard = state
         .apply_lock
@@ -3964,6 +4018,17 @@ async fn refocus_daily_apply(
         .filter(|operation| operation.state == "finalized")
     {
         validate_apply_operation_approval(operation, &input)?;
+        if let Some(expected) = input.expected_review_projection_hash.as_deref() {
+            state
+                .store
+                .validate_daily_review_replay(
+                    &profile.id,
+                    local_date,
+                    &input.expected_revision_id,
+                    expected,
+                )
+                .map_err(|error| ApiError::conflict(error.to_string()))?;
+        }
         cleanup_applied_pending_proposals(&state, operation);
         return Ok(Json(json!({
             "operation": public_apply_operation(operation),
@@ -3994,27 +4059,36 @@ async fn refocus_daily_apply(
             }
             state
                 .store
-                .prepare_apply_operation(&PrepareApplyOperation {
-                    id: operation_id.clone(),
-                    workspace_id: material.profile.id.clone(),
-                    local_date,
-                    revision_id: material.revision.id.clone(),
-                    revision_content_hash: material.revision.content_hash.clone(),
-                    destination_path: material.day.destination_path.clone(),
-                    expected_old_block_hash: material.plan.expected_old_block_hash.clone(),
-                    intended_new_block_hash: material.plan.intended_new_block_hash.clone(),
-                    expected_target_exists: material.target_exists,
-                    expected_original_content_hash: daily_writer::digest(
-                        &material.original_content,
-                    ),
-                    intended_updated_content_hash: daily_writer::digest(
-                        &material.plan.updated_content,
-                    ),
-                    temporary_name: daily_writer::temporary_name(&material.target, &operation_id)
+                .prepare_apply_operation_with_review(
+                    &PrepareApplyOperation {
+                        id: operation_id.clone(),
+                        workspace_id: material.profile.id.clone(),
+                        local_date,
+                        revision_id: material.revision.id.clone(),
+                        revision_content_hash: material.revision.content_hash.clone(),
+                        destination_path: material.day.destination_path.clone(),
+                        expected_old_block_hash: material.plan.expected_old_block_hash.clone(),
+                        intended_new_block_hash: material.plan.intended_new_block_hash.clone(),
+                        expected_target_exists: material.target_exists,
+                        expected_original_content_hash: daily_writer::digest(
+                            &material.original_content,
+                        ),
+                        intended_updated_content_hash: daily_writer::digest(
+                            &material.plan.updated_content,
+                        ),
+                        temporary_name: daily_writer::temporary_name(
+                            &material.target,
+                            &operation_id,
+                        )
                         .map_err(|error| ApiError::internal(error.to_string()))?,
-                    recovery_payload: Some(material.original_content.clone()),
-                    recovery_path: None,
-                })
+                        recovery_payload: Some(material.original_content.clone()),
+                        recovery_path: None,
+                    },
+                    Some((
+                        &material.review_projection_hash,
+                        &material.review_preview_markdown,
+                    )),
+                )
                 .map_err(|error| ApiError::conflict(error.to_string()))?
         }
     };
@@ -4131,6 +4205,10 @@ fn apply_operation_id(
         input.expected_original_content_hash,
         input.expected_updated_content_hash
     );
+    let identity = match input.expected_review_projection_hash.as_deref() {
+        Some(projection) => format!("review-projection-v1\0{identity}\0{projection}"),
+        None => identity,
+    };
     format!("apply_{}", daily_writer::digest(identity.as_bytes()))
 }
 
@@ -4160,7 +4238,11 @@ fn validate_apply_material_approval(
     material: &DailyApplyMaterial,
     input: &ApplyDailyRequest,
 ) -> Result<(), ApiError> {
-    if material.revision.id != input.expected_revision_id
+    if input
+        .expected_review_projection_hash
+        .as_deref()
+        .is_some_and(|expected| expected != material.review_projection_hash)
+        || material.revision.id != input.expected_revision_id
         || material.revision.content_hash != input.expected_revision_content_hash
         || material.day.destination_path != input.destination_path
         || material.plan.intended_new_block_hash != input.intended_new_block_hash
@@ -4637,6 +4719,10 @@ fn daily_apply_material(
     local_date: NaiveDate,
 ) -> Result<DailyApplyMaterial, ApiError> {
     let (profile, workspace) = active_refocus_context(state)?;
+    let review_projection_hash = state
+        .store
+        .daily_review_projection_hash(&profile.id, local_date)
+        .map_err(generation::database_error)?;
     if !profile.markdown_sync_enabled {
         return Err(ApiError::conflict(
             "Markdown sync is off; explicitly preview and save a destination in Settings first",
@@ -4733,6 +4819,8 @@ fn daily_apply_material(
         .map_err(|error| ApiError::internal(format!("reading Daily target failed: {error}")))?;
     let target_exists = original.is_some();
     let original_content = original.unwrap_or_default();
+    let markdown =
+        llm::render_daily_revision_preview(&content, &manual_entries, &snapshot_evidence);
     let (initial_content, template_used) = if target_exists {
         (original_content.as_slice(), None)
     } else if day.template_revision.as_deref() == Some("none") {
@@ -4758,7 +4846,7 @@ fn daily_apply_material(
         let plan = daily_writer::plan_managed_block(
             Some(rendered_template.as_bytes()),
             &day.block_id,
-            &llm::render_daily_revision_preview(&content, &manual_entries, &snapshot_evidence),
+            &markdown,
             &format!("Daily log {local_date}"),
         )
         .map_err(ApiError::conflict)?;
@@ -4771,14 +4859,14 @@ fn daily_apply_material(
             template_used: Some(template.template_path),
             original_content,
             plan,
+            review_projection_hash,
+            review_preview_markdown: markdown,
         });
     } else {
         return Err(ApiError::conflict(
             "this legacy Daily record has no frozen template choice; regenerate it before Apply",
         ));
     };
-    let markdown =
-        llm::render_daily_revision_preview(&content, &manual_entries, &snapshot_evidence);
     let plan = daily_writer::plan_managed_block(
         Some(initial_content),
         &day.block_id,
@@ -4795,6 +4883,8 @@ fn daily_apply_material(
         template_used,
         original_content,
         plan,
+        review_projection_hash,
+        review_preview_markdown: markdown,
     })
 }
 
@@ -6273,6 +6363,83 @@ async fn refocus_reopen_deferred_daily_evidence_batch(
         )
         .map_err(|error| ApiError::conflict(error.to_string()))?;
     Ok(Json(json!({ "reopened": reopened })))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReviewDailyRequest {
+    expected_revision_id: String,
+    expected_revision_content_hash: String,
+    expected_review_projection_hash: String,
+}
+
+// Read the projection token before rendering; a concurrent mutation makes the
+// transactional save reject rather than approve different visible content.
+fn daily_review_material(
+    state: &AppState,
+    workspace: &str,
+    date: NaiveDate,
+) -> Result<(String, ProposalRevision, String), ApiError> {
+    let projection = state
+        .store
+        .daily_review_projection_hash(workspace, date)
+        .map_err(generation::database_error)?;
+    let revision = state
+        .store
+        .current_proposal_revision(workspace, date)
+        .map_err(generation::database_error)?
+        .ok_or_else(|| ApiError::conflict("save a Daily summary before reviewing"))?;
+    let content = serde_json::from_value::<DailyRevisionContent>(revision.content.clone())
+        .map_err(|e| ApiError::conflict(e.to_string()))?;
+    let notes = state
+        .store
+        .manual_daily_entries(workspace, date)
+        .map_err(generation::database_error)?;
+    let evidence = match revision.snapshot_id.as_deref() {
+        Some(id) => state
+            .store
+            .snapshot_evidence(id)
+            .map_err(generation::database_error)?,
+        None => Vec::new(),
+    };
+    let markdown = llm::render_daily_revision_preview(&content, &notes, &evidence);
+    Ok((projection, revision, markdown))
+}
+
+async fn refocus_review_daily(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxumPath(date): AxumPath<String>,
+    Json(input): Json<ReviewDailyRequest>,
+) -> Result<Json<Value>, ApiError> {
+    authorize_refocus(&state, &headers, "review:write", true)?;
+    require_cutover_for_daily_mutation(&state)?;
+    let date = NaiveDate::parse_from_str(&date, "%Y-%m-%d")
+        .map_err(|_| ApiError::bad_request("date must use YYYY-MM-DD"))?;
+    let profile = active_refocus_workspace(&state)?;
+    let (projection, revision, markdown) = daily_review_material(&state, &profile.id, date)?;
+    if projection != input.expected_review_projection_hash
+        || revision.id != input.expected_revision_id
+        || revision.content_hash != input.expected_revision_content_hash
+    {
+        return Err(ApiError::conflict(
+            "Daily summary changed; reload before reviewing",
+        ));
+    }
+    state
+        .store
+        .mark_daily_revision_reviewed(
+            &profile.id,
+            date,
+            &revision.id,
+            &revision.content_hash,
+            &projection,
+            &markdown,
+        )
+        .map_err(|e| ApiError::conflict(e.to_string()))?;
+    Ok(Json(
+        json!({"reviewed_revision":state.store.reviewed_daily_revision(&profile.id,date).map_err(generation::database_error)?}),
+    ))
 }
 
 async fn refocus_dismiss_daily(
@@ -8884,6 +9051,18 @@ mod knowledge_destination_tests {
                     .contains(ALPHA)
             );
             assert!(initial["preview_markdown"].as_str().unwrap().contains(BETA));
+            let stale_preview = response_json(
+                json_response(
+                    app.clone(),
+                    "GET",
+                    &format!("{uri}/apply-preview"),
+                    json!({}),
+                    Some(&cookie),
+                    None,
+                )
+                .await,
+            )
+            .await;
             let related = if disposition == "omit" {
                 Value::Null
             } else {
@@ -8897,6 +9076,25 @@ mod knowledge_destination_tests {
                 json_response(app.clone(), "GET", &uri, json!({}), Some(&cookie), None).await,
             )
             .await;
+            assert_eq!(
+                reviewed["current_revision"]["id"],
+                initial["current_revision"]["id"]
+            );
+            let stale_approval = json!({"expected_revision_id":stale_preview["revision_id"],"expected_revision_content_hash":stale_preview["revision_content_hash"],"expected_review_projection_hash":stale_preview["review_projection_hash"],"destination_path":stale_preview["destination_path"],"expected_old_block_hash":stale_preview["expected_old_block_hash"],"intended_new_block_hash":stale_preview["intended_new_block_hash"],"expected_target_exists":stale_preview["expected_target_exists"],"expected_original_content_hash":stale_preview["expected_original_content_hash"],"expected_updated_content_hash":stale_preview["updated_content_hash"]});
+            let rejected = json_response(
+                app.clone(),
+                "POST",
+                &format!("{uri}/apply"),
+                stale_approval,
+                Some(&cookie),
+                Some(csrf),
+            )
+            .await;
+            assert_eq!(
+                rejected.status(),
+                StatusCode::CONFLICT,
+                "same-revision disposition changes require fresh Apply approval"
+            );
             // Copy uses this exact server-returned preview_markdown value.
             let copy_markdown = reviewed["preview_markdown"].as_str().unwrap();
             assert!(
@@ -8922,7 +9120,7 @@ mod knowledge_destination_tests {
             assert!(!preview["next_block"].as_str().unwrap().contains(ALPHA));
             assert!(preview["next_block"].as_str().unwrap().contains(BETA));
             let response = json_response(app, "POST", &format!("{uri}/apply"), json!({
-                "expected_revision_id":preview["revision_id"], "expected_revision_content_hash":preview["revision_content_hash"],
+                "expected_revision_id":preview["revision_id"], "expected_review_projection_hash":preview["review_projection_hash"], "expected_revision_content_hash":preview["revision_content_hash"],
                 "destination_path":preview["destination_path"], "expected_old_block_hash":preview["expected_old_block_hash"],
                 "intended_new_block_hash":preview["intended_new_block_hash"], "expected_target_exists":preview["expected_target_exists"],
                 "expected_original_content_hash":preview["expected_original_content_hash"], "expected_updated_content_hash":preview["updated_content_hash"]
@@ -11954,6 +12152,29 @@ mod knowledge_destination_tests {
         }
     }
 
+    #[test]
+    fn apply_identity_separates_projection_approval_from_legacy_and_other_projections() {
+        let base = json!({"expected_revision_id":"revision_synthetic","expected_revision_content_hash":"a","destination_path":"Synthetic.md","expected_old_block_hash":null,"intended_new_block_hash":"b","expected_target_exists":false,"expected_original_content_hash":"c","expected_updated_content_hash":"d"});
+        let legacy: ApplyDailyRequest = serde_json::from_value(base.clone()).unwrap();
+        let date = NaiveDate::from_ymd_opt(2026, 9, 9).unwrap();
+        let legacy_id = apply_operation_id("synthetic", date, &legacy);
+        let mut a = base.clone();
+        a["expected_review_projection_hash"] = json!("projection-a");
+        let a: ApplyDailyRequest = serde_json::from_value(a).unwrap();
+        let mut b = base;
+        b["expected_review_projection_hash"] = json!("projection-b");
+        let b: ApplyDailyRequest = serde_json::from_value(b).unwrap();
+        assert_ne!(legacy_id, apply_operation_id("synthetic", date, &a));
+        assert_ne!(
+            apply_operation_id("synthetic", date, &a),
+            apply_operation_id("synthetic", date, &b)
+        );
+        assert_eq!(
+            apply_operation_id("synthetic", date, &a),
+            apply_operation_id("synthetic", date, &a)
+        );
+    }
+
     #[tokio::test]
     async fn apply_preview_is_exact_read_only_and_rejects_stale_manual_evidence() {
         let state = test_state();
@@ -12064,6 +12285,7 @@ mod knowledge_destination_tests {
 
         let approval = json!({
             "expected_revision_id": apply_preview["revision_id"],
+            "expected_review_projection_hash": apply_preview["review_projection_hash"],
             "expected_revision_content_hash": apply_preview["revision_content_hash"],
             "destination_path": apply_preview["destination_path"],
             "expected_old_block_hash": apply_preview["expected_old_block_hash"],
@@ -12072,6 +12294,65 @@ mod knowledge_destination_tests {
             "expected_original_content_hash": apply_preview["expected_original_content_hash"],
             "expected_updated_content_hash": apply_preview["updated_content_hash"]
         });
+        let review_request = json!({"expected_revision_id":apply_preview["revision_id"],"expected_revision_content_hash":apply_preview["revision_content_hash"],"expected_review_projection_hash":apply_preview["review_projection_hash"]});
+        let denied = json_response(
+            app.clone(),
+            "POST",
+            "/api/v2/daily/2026-09-09/review",
+            review_request.clone(),
+            None,
+            None,
+        )
+        .await;
+        assert!(!denied.status().is_success());
+        let denied = json_response(
+            app.clone(),
+            "POST",
+            "/api/v2/daily/2026-09-09/review",
+            review_request.clone(),
+            Some(&cookie),
+            None,
+        )
+        .await;
+        assert!(!denied.status().is_success());
+        let marked = json_response(
+            app.clone(),
+            "POST",
+            "/api/v2/daily/2026-09-09/review",
+            review_request,
+            Some(&cookie),
+            Some(&csrf),
+        )
+        .await;
+        assert_eq!(marked.status(), StatusCode::OK);
+        let marked = response_json(marked).await;
+        assert!(
+            !workspace_root.join("Work Log").exists(),
+            "review never writes Markdown"
+        );
+        let denied = json_response(
+            app.clone(),
+            "POST",
+            "/api/v2/daily/2026-09-09/apply",
+            approval.clone(),
+            Some(&cookie),
+            None,
+        )
+        .await;
+        assert!(!denied.status().is_success());
+        let mut stale = approval.clone();
+        stale["expected_review_projection_hash"] = json!("stale-projection");
+        let rejected = json_response(
+            app.clone(),
+            "POST",
+            "/api/v2/daily/2026-09-09/apply",
+            stale,
+            Some(&cookie),
+            Some(&csrf),
+        )
+        .await;
+        assert_eq!(rejected.status(), StatusCode::CONFLICT);
+        assert!(!workspace_root.join("Work Log").exists());
         let applied = json_response(
             app.clone(),
             "POST",
@@ -12087,6 +12368,21 @@ mod knowledge_destination_tests {
         assert!(applied["operation"].get("recovery_payload").is_none());
         assert!(applied["operation"].get("recovery_path").is_none());
         assert!(applied["operation"].get("temporary_name").is_none());
+        let reviewed = json_response(
+            app.clone(),
+            "GET",
+            "/api/v2/daily/2026-09-09",
+            json!({}),
+            Some(&cookie),
+            None,
+        )
+        .await;
+        let reviewed = response_json(reviewed).await;
+        assert_eq!(
+            reviewed["reviewed_revision"]["reviewed_at"],
+            marked["reviewed_revision"]["reviewed_at"],
+            "Apply preserves an already-current review time"
+        );
         let destination = apply_preview["destination_path"].as_str().unwrap();
         let written = std::fs::read_to_string(workspace_root.join(destination)).unwrap();
         assert!(written.contains("Reviewed the safe Apply boundary."));

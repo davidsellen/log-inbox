@@ -749,7 +749,7 @@ export function createSettings({
           el(
             "p",
             "subtle",
-            "Without Markdown sync, use Copy draft in Daily. With sync on, only Confirm Apply writes the reviewed change to a file.",
+            "Without Markdown sync, use Copy summary, Download Markdown or Mark as reviewed in Daily. With sync on, only Confirm Apply writes the reviewed change to a file.",
           ),
         );
       }

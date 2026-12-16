@@ -107,7 +107,7 @@ test("local-only Daily keeps model failure fallback and Copy draft without Markd
  });
  await page.goto(origin);await page.getByRole("button",{name:"Use activity list",exact:true}).click();expect(created).toBe(1);
  await page.evaluate(()=>Object.defineProperty(navigator,"clipboard",{configurable:true,value:{writeText:async text=>{window.copied=text;}}}));
- await page.getByRole("button",{name:"Copy draft",exact:true}).click();await expect.poll(()=>page.evaluate(()=>window.copied)).toBe(data.preview_markdown);
+ await page.getByRole("button",{name:"Copy summary",exact:true}).click();await expect.poll(()=>page.evaluate(()=>window.copied)).toBe(data.preview_markdown);
  await expect(page.locator("#review-apply")).toBeHidden();expect(state.requests.filter(x=>x.p.endsWith("/apply")||x.p.includes("generation/models"))).toHaveLength(0);
 });
 

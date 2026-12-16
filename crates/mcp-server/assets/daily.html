@@ -242,17 +242,40 @@
                     <button id="retry-apply">Verify and retry</button>
                   </section>
 
+                  <div class="review-badges">
+                    <span id="review-badge" class="pill"></span
+                    ><span id="applied-badge" class="pill" hidden
+                      >Applied to Markdown</span
+                    >
+                  </div>
                   <div id="readable-draft"></div>
                   <div id="candidate"></div>
+                  <details id="previous-review" hidden>
+                    <summary id="previous-review-label">
+                      Previously reviewed summary
+                    </summary>
+                    <pre id="previous-review-markdown"></pre>
+                  </details>
                   <details id="file-details" hidden>
                     <summary id="file-details-label">Preview</summary>
+                    <p id="revision-technical" class="subtle"></p>
                     <pre id="preview" hidden></pre>
                   </details>
                   <div id="draft-save" class="draft-save" hidden>
                     <span id="write-status" class="subtle"></span>
+                    <p class="subtle export-explanation">
+                      Copy and download export the saved summary without marking
+                      it reviewed. Apply changes only this day; no backfill.
+                    </p>
                     <div class="actions">
                       <button id="dismiss" hidden>Dismiss</button>
-                      <button id="copy-draft" hidden>Copy draft</button>
+                      <button id="mark-reviewed" hidden>
+                        Mark as reviewed
+                      </button>
+                      <button id="copy-draft" hidden>Copy summary</button>
+                      <button id="download-markdown" hidden>
+                        Download Markdown
+                      </button>
                       <button id="review-apply" class="primary" hidden>
                         Review &amp; save
                       </button>
@@ -1044,10 +1067,34 @@
           <h3>Approved Markdown</h3>
           <pre id="apply-after-raw"></pre>
         </details>
+        <p id="apply-review-consequence"></p>
         <div class="dialog-actions">
           <button type="button" id="cancel-apply">Cancel</button
           ><button type="button" id="confirm-apply" class="primary">
-            Save to note
+            Confirm Apply
+          </button>
+        </div>
+      </div>
+    </dialog>
+    <dialog id="rebuild-dialog" aria-labelledby="rebuild-title">
+      <div class="dialog-body">
+        <h2 id="rebuild-title">Compare updated summary</h2>
+        <p>
+          Inspect the saved revision before accepting it for review. Skipped
+          updates can still be restored from Activity.
+        </p>
+        <h3>Previous summary</h3>
+        <pre id="rebuild-before"></pre>
+        <h3>Updated summary</h3>
+        <pre id="rebuild-after"></pre>
+        <section id="rebuild-skipped" hidden>
+          <h3>Skipped updates</h3>
+          <div id="rebuild-skipped-list"></div>
+        </section>
+        <div class="dialog-actions">
+          <button id="rebuild-later">Inspect later</button
+          ><button id="rebuild-accept" class="primary">
+            Accept updated summary
           </button>
         </div>
       </div>

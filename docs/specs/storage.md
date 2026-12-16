@@ -16,6 +16,21 @@ Before a cutover, the service creates a new destination with SQLite's online bac
 
 Migration 39 adds `markdown_sync_enabled` to the stable profile. Existing rows default to enabled, preserving their previously configured destinations. First-run local setup saves the profile and disabled flag in one transaction. This flag controls Daily Markdown writes, independently of profile readiness. It leaves frozen day destinations, revisions and Apply journals unchanged.
 
+### Daily summary reviews
+
+Migration 40 adds `daily_revision_reviews` for the reviewed revision,
+content hash, evidence and note choices, rendered summary, report content
+and review time. Retention protects reviewed revisions independently of Apply.
+Time report uses the latest approved content for eligible descriptions,
+keeping the normal attribution and override rules.
+
+`daily_apply_review_material` freezes the approved summary with the Apply
+intent. Successful journal finalization records review in the same transaction.
+A pending or failed operation does not confer review. Operations created
+before migration 40 have no review material. Their recovery or idempotent
+replay preserves the original operation without granting a new review. The
+owner can still mark the saved summary reviewed explicitly.
+
 ### log_events
 
 | Column | Purpose |
