@@ -124,7 +124,7 @@ export function reviewedFactText(fact, excluded) {
         new TextEncoder().encode(id).length > 256,
     ) ||
     new Set(ids).size !== ids.length ||
-    [...fact.text].length > 320
+    [...fact.text].length > 2048
   )
     return null;
   const owners = new Set();
@@ -134,7 +134,7 @@ export function reviewedFactText(fact, excluded) {
       Object.keys(clause).length !== 2 ||
       typeof clause.text !== "string" ||
       !clause.text.trim() ||
-      [...clause.text].length > 320 ||
+      [...clause.text].length > 2048 ||
       !ids.includes(clause.evidence_event_id) ||
       owners.has(clause.evidence_event_id)
     )

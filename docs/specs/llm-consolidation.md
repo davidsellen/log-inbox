@@ -32,22 +32,27 @@ The readable Daily projection applies the same clause filtering as server-render
 Copy and Apply. Both modes share deterministic source extraction and the same validated composition catalog. Both modes choose bounded exact source reports in Rust. Semantic mode then writes an editorial recap from the focused reported view, while retaining the complete original ledger in review history. The model sees request-local integer source references instead of repeatedly emitting full event IDs. The model writes each claim before its supporting references; the stored/public fact still uses `text` and `evidence_event_ids`. The prompt reconciles each subject chronologically, replaces earlier blockers only when a later report explicitly resolves them, and treats read-only scope qualifications as qualifications rather than invented pending work. Every material workstream report (bounded to the ten newest) requires citation coverage across the recap; a topic may combine related workstreams. This is a bounded relevance check, not proof of factual entailment or automatic supersession. Strict parsing rejects unknown, duplicate, unoffered or out-of-range references and maps valid references back to the exact original snapshot IDs before normal recap validation and storage. The request shares common source-group identity metadata once and preserves differing per-report identity values and lifecycle context. Original report text is retained, and temporal order remains explicit. The model-only response budget is a paragraph of at most 500 characters, one to five topics (the stored recap limit), status text of at most 240 characters and up to six supporting references per statement. Existing public/manual/historical recap limits remain unchanged. New model output with repeated normalized topic titles, identical Done/Pending text pairs or fact text ending in a comma, colon or semicolon is rejected; this narrow repetition check does not establish factual entailment and does not change historical/manual recap acceptance. Workstream source citations remain derived exclusively from server-owned facts. Existing stored
 revisions and historical string-compatible readers retain their format; no
 migration or automatic rewrite is performed. The generation contract is
-`daily-structured-v28-all-workstream-recap`, invalidating ordinary cache reuse from older
-contracts. Final output retains four facts per field and 320 characters per fact.
-Oversized selected bundles fail rather than being clipped.
-Required visible source clauses may be impossible to fit within these inherited
-limits, even when a less grounded free-text summary previously fit. Such a group
-fails closed; this contract preserves the evidence checks, not a guarantee that
-every formerly representable group remains generatable.
+`daily-structured-v29-complete-source-evidence`, invalidating ordinary cache reuse from older
+contracts. Final output retains up to four facts per field. A fact with a
+verified source map may contain up to 2,048 characters. Combining ordinary
+short choices retains the 320-character limit. Recap limits are unchanged.
+Existing revisions are never rewritten. Older clients with a 320-character
+source-map limit may hide extended facts. Keep the server and dashboard on the
+same version and use a verified pre-upgrade backup if rollback is necessary.
 
-Extraction processes the bounded message and allowed metadata of exactly one
-event, including explicit `metadata.outcome`, original typed decisions, checks,
-blockers and follow-ups. Rust
-retains all eligible cards from complete short source values or complete original
-sentence/semicolon clauses of longer strings. A bare newline cannot split a
-clause. Only outer whitespace is normalized; internal whitespace, including CRLF,
-and negation remain exact source content. Clipped or unrepresentable clauses are excluded; if required material has
-no eligible representation, preparation fails. No model request prunes this ledger.
+Extraction processes the bounded message and allowed metadata of each event,
+including explicit `metadata.outcome`, decisions, checks, blockers and follow-ups.
+Values up to 280 characters stay together. For longer text, every complete
+sentence or semicolon clause must fit that limit to use separate cards.
+Otherwise Rust retains the entire value as one card of up to 1,024 characters,
+including any rendered source path. A bare newline cannot split a clause.
+Only outer whitespace is normalized. Internal whitespace, including CRLF,
+and negations remain part of the quoted evidence.
+
+When a required source value or the combined workload cannot fit safely,
+`source_evidence_unrepresentable` identifies an evidence preparation failure.
+The owner can inspect the activity or choose **Use activity record**.
+Preparation preserves existing drafts and never silently clips a long clause.
 Eligible whole typed containers are retained as one exact JSON value, without also
 emitting their descendants. This nonoverlapping extraction frontier keeps all
 statuses, counts, names and qualifications together. Oversized or otherwise
@@ -87,13 +92,12 @@ self-contained producer guidance.
 A nonempty explicit outcome must yield at least one eligible bounded card at
 `/metadata/outcome` or an eligible descendant; otherwise preparation fails
 visibly rather than falling back to the generic message. Typed containers use
-the existing descendant extraction rules. This requires one eligible card, not
-that every oversized or otherwise ineligible leaf can be represented. Optional
+the existing descendant extraction rules. An oversized factual leaf that cannot be represented safely blocks preparation. Optional
 omission remains supported, and protected metadata reduction retains outcomes
 when large ancillary values are removed.
 
 Selection uses only existing singleton/pair/triple catalog choices, with at most
-four choices per field and 320 characters per choice. Packing is anchored to the
+four choices per field and up to 2,048 characters per mapped choice. Packing is anchored to the
 next queued card and favors diverse report heads; extra low-priority leaves do
 not earn a coverage bonus. Singleton fallback preserves representability.
 Selected reports are rendered chronologically. All original eligible reports
@@ -209,7 +213,7 @@ Material outcome, decision and trade-off topics require non-null choices; repeat
 start-only narration is retained in history rather than invented accomplishments.
 Each field returns an array of at most four server-owned bundle IDs. A bundle
 contains one to three same-field cards, may cover several proposed topics, and is
-pre-rendered to at most 320 characters with precise source ownership. Every eligible
+pre-rendered to at most 2,048 characters with precise source ownership. Every eligible
 singleton remains offered; bounded pair and chronological triple candidates cannot
 crowd singletons out or require an exhaustive cubic search. Thus one coherent topic
 can use all four facts without a per-topic character cap. The union of selected
@@ -257,7 +261,7 @@ omitted or superseded. Partial completion cannot remove provider proof, browser/
 live acceptance, probable causality, successful-login or release-policy boundaries.
 Task completion alone establishes none of those state transitions.
 
-Main fields retain four facts and 320 characters per fact. The complete typed
+Main fields retain up to four facts with the source-map bounds above. The complete typed
 history is separately bounded at 1,024 cards per workstream and 512 KiB serialized
 workstream content when history exists; legacy activity/summary limits do not change.
 Start-only work may be represented only by dated history, with no fabricated outcome.
