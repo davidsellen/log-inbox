@@ -1604,6 +1604,43 @@ impl Store {
                 .map(serde_json::from_str::<Value>)
                 .transpose()?;
             let edited: DailyRevisionContent = serde_json::from_value(content.clone())?;
+            // Elevated source bounds belong to immutable server-rendered facts.
+            // Owners can keep them, or replace them with ordinary unmapped prose.
+            let mapped_facts = |value: &DailyRevisionContent| {
+                value
+                    .workstreams
+                    .iter()
+                    .flat_map(|work| {
+                        [
+                            &work.outcome,
+                            &work.decision,
+                            &work.trade_off,
+                            &work.validation,
+                            &work.blocker,
+                            &work.follow_up,
+                        ]
+                        .into_iter()
+                        .flatten()
+                    })
+                    .cloned()
+                    .collect::<Vec<_>>()
+            };
+            let previous_parsed = previous
+                .as_ref()
+                .map(|value| serde_json::from_value::<DailyRevisionContent>(value.clone()))
+                .transpose()?;
+            let previous_facts = previous_parsed
+                .as_ref()
+                .map(mapped_facts)
+                .unwrap_or_default();
+            anyhow::ensure!(
+                mapped_facts(&edited)
+                    .iter()
+                    .all(|fact| fact.source_clauses.is_empty()
+                        || fact.text.chars().count() <= 320
+                        || previous_facts.contains(fact)),
+                "extended source facts are read-only; retain the exact verified source map"
+            );
             if edited.recap.is_some() {
                 let previous: DailyRevisionContent = previous
                     .as_ref()
@@ -3397,6 +3434,14 @@ pub fn validate_daily_evidence_content(
     expected_event_ids: &[String],
     context_payload: Option<&serde_json::Value>,
 ) -> Result<()> {
+    validate_daily_workstream_content_bound(workstreams)?;
+    validate_workstream_evidence(workstreams, expected_event_ids)?;
+    validate_context_links(workstreams, context_payload)
+}
+
+/// Check the exact persisted workstream representation, including duplicated clause maps.
+/// Legacy workstreams without retained history keep their existing acceptance contract.
+pub fn validate_daily_workstream_content_bound(workstreams: &[DailyWorkstream]) -> Result<()> {
     anyhow::ensure!(
         workstreams
             .iter()
@@ -3404,8 +3449,7 @@ pub fn validate_daily_evidence_content(
             || serde_json::to_vec(workstreams)?.len() <= 512 * 1024,
         "daily workstreams exceed the bounded content limit"
     );
-    validate_workstream_evidence(workstreams, expected_event_ids)?;
-    validate_context_links(workstreams, context_payload)
+    Ok(())
 }
 
 fn validate_workstream_evidence(
@@ -3475,7 +3519,8 @@ fn validate_workstream_evidence(
             anyhow::ensure!(
                 report.fact.evidence_event_ids.len() == 1
                     && report.fact.source_clauses.len() == 1
-                    && report.fact.text.chars().count() <= 320,
+                    && report.fact.text.chars().count()
+                        <= crate::models::MAX_DAILY_SOURCE_FACT_CHARS,
                 "reported history must retain one bounded source-owned clause"
             );
         }
@@ -3876,6 +3921,77 @@ mod tests {
         let amendment: DailyRevisionContent = serde_json::from_value(amendment.content).unwrap();
         assert_eq!(amendment.recap, roundtrip.recap);
         assert_eq!(amendment.workstreams, original.workstreams);
+    }
+
+    #[test]
+    fn extended_source_maps_must_be_retained_exactly_when_editing() {
+        let fixture = context_comparison_fixture();
+        let mut content = fixture.without_context_content.clone();
+        let fact = &mut content.workstreams[0].outcome[0];
+        fact.text = "界".repeat(429);
+        fact.source_clauses = vec![crate::models::DailySourceClause {
+            text: fact.text.clone(),
+            evidence_event_id: fact.evidence_event_ids[0].clone(),
+        }];
+        let generated = fixture
+            .store
+            .create_proposal_revision(
+                &fixture.profile.id,
+                fixture.date,
+                Some(&fixture.snapshot.id),
+                "generated",
+                &serde_json::to_value(&content).unwrap(),
+            )
+            .unwrap();
+        fixture
+            .store
+            .create_proposal_revision(
+                &fixture.profile.id,
+                fixture.date,
+                Some(&fixture.snapshot.id),
+                "structured_edit",
+                &serde_json::to_value(&content).unwrap(),
+            )
+            .unwrap();
+        let fact = &mut content.workstreams[0].outcome[0];
+        fact.text.push('!');
+        fact.source_clauses[0].text.push('!');
+        assert!(
+            fixture
+                .store
+                .create_proposal_revision(
+                    &fixture.profile.id,
+                    fixture.date,
+                    Some(&fixture.snapshot.id),
+                    "structured_edit",
+                    &serde_json::to_value(&content).unwrap()
+                )
+                .unwrap_err()
+                .to_string()
+                .contains("read-only")
+        );
+        let fact = &mut content.workstreams[0].outcome[0];
+        fact.text = "Owner clarification".into();
+        fact.source_clauses.clear();
+        fixture
+            .store
+            .create_proposal_revision(
+                &fixture.profile.id,
+                fixture.date,
+                Some(&fixture.snapshot.id),
+                "structured_edit",
+                &serde_json::to_value(&content).unwrap(),
+            )
+            .unwrap();
+        assert_eq!(
+            fixture
+                .store
+                .proposal_revision(&generated.id)
+                .unwrap()
+                .unwrap()
+                .content["workstreams"][0]["outcome"][0]["text"],
+            "界".repeat(429)
+        );
     }
 
     #[test]

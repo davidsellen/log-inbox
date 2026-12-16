@@ -8583,8 +8583,146 @@ mod knowledge_destination_tests {
     }
 
     #[tokio::test]
+    async fn retained_content_overflow_preserves_draft_before_either_mode_requests_inference() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let requests = Arc::new(AtomicUsize::new(0));
+        let captured = requests.clone();
+        let model = Router::new().route(
+            "/chat/completions",
+            post(move || {
+                captured.fetch_add(1, Ordering::SeqCst);
+                async { StatusCode::INTERNAL_SERVER_ERROR }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (mut state, profile, date) = generation_test_state();
+        state.llm_config = Some(llm::LlmConfig::for_test(&format!(
+            "http://{}",
+            listener.local_addr().unwrap()
+        )));
+        let server = tokio::spawn(async move { axum::serve(listener, model).await.unwrap() });
+        let guard = state
+            .daily_generation_lock
+            .clone()
+            .try_lock_owned()
+            .unwrap();
+        let (mut attempt, _) = generation::begin(&state, date, "manual").unwrap();
+        attempt.preparation_mode = llm::PreparationMode::SourceBased;
+        let previous = generation::run(&state, date, false, None, attempt, guard)
+            .await
+            .unwrap();
+        for index in 0..260 {
+            state
+                .store
+                .insert_event(log_inbox_core::models::LogEventInput {
+                    timestamp: Some(
+                        date.and_hms_opt(12, 0, 0).unwrap().and_utc() + Duration::seconds(index),
+                    ),
+                    source: "codex/test".into(),
+                    level: None,
+                    message: "x".repeat(1024),
+                    metadata: Some(
+                        serde_json::from_value(json!({"repo":"alpha","task_id":"retained"}))
+                            .unwrap(),
+                    ),
+                    fingerprint: None,
+                })
+                .unwrap();
+        }
+        for mode in [
+            llm::PreparationMode::SourceBased,
+            llm::PreparationMode::Semantic,
+        ] {
+            let guard = state
+                .daily_generation_lock
+                .clone()
+                .try_lock_owned()
+                .unwrap();
+            let (mut attempt, _) = generation::begin(&state, date, "manual").unwrap();
+            attempt.preparation_mode = mode;
+            let error = generation::run(&state, date, true, None, attempt, guard)
+                .await
+                .unwrap_err();
+            assert_eq!(error.failure_code, Some("source_evidence_unrepresentable"));
+            assert_eq!(
+                state
+                    .store
+                    .current_proposal_revision(&profile.id, date)
+                    .unwrap()
+                    .unwrap()
+                    .id,
+                previous.id
+            );
+            let attempt = state
+                .store
+                .latest_generation_attempt(&profile.id, date)
+                .unwrap()
+                .unwrap();
+            assert_eq!(attempt["failure_code"], "source_evidence_unrepresentable");
+        }
+        assert_eq!(requests.load(Ordering::SeqCst), 0);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn source_limit_failure_preserves_previous_draft_and_records_source_recovery() {
+        let (state, profile, date) = generation_test_state();
+        let guard = state
+            .daily_generation_lock
+            .clone()
+            .try_lock_owned()
+            .unwrap();
+        let (mut attempt, _) = generation::begin(&state, date, "manual").unwrap();
+        attempt.preparation_mode = llm::PreparationMode::SourceBased;
+        let previous = generation::run(&state, date, false, None, attempt, guard)
+            .await
+            .unwrap();
+        state
+            .store
+            .insert_event(log_inbox_core::models::LogEventInput {
+                timestamp: Some("2026-09-09T12:00:00Z".parse().unwrap()),
+                source: "codex/test".into(),
+                level: None,
+                message: format!(
+                    "Short report. {} but acceptance remains pending",
+                    "界".repeat(1025)
+                ),
+                metadata: None,
+                fingerprint: None,
+            })
+            .unwrap();
+        let guard = state
+            .daily_generation_lock
+            .clone()
+            .try_lock_owned()
+            .unwrap();
+        let (mut attempt, _) = generation::begin(&state, date, "manual").unwrap();
+        attempt.preparation_mode = llm::PreparationMode::SourceBased;
+        let error = generation::run(&state, date, true, None, attempt, guard)
+            .await
+            .unwrap_err();
+        assert_eq!(error.failure_code, Some("source_evidence_unrepresentable"));
+        let attempt = state
+            .store
+            .latest_generation_attempt(&profile.id, date)
+            .unwrap()
+            .unwrap();
+        assert_eq!(attempt["failure_code"], "source_evidence_unrepresentable");
+        assert_eq!(attempt["state"], "failed");
+        assert_eq!(
+            state
+                .store
+                .current_proposal_revision(&profile.id, date)
+                .unwrap()
+                .unwrap()
+                .id,
+            previous.id
+        );
+    }
+
+    #[tokio::test]
     async fn packed_source_clauses_follow_evidence_review_through_apply_and_restart() {
-        const ALPHA: &str = "Alpha validation passed.";
+        const ALPHA: &str = "Alpha validation passed with complete local verification for the explicitly described synthetic investigation scope and with every reported qualification retained because this long source report must survive review and exclusion without being clipped or paraphrased even when it exceeds the previous short fact limit but this report does not establish provider acceptance and the broader live validation gate remains pending.";
         const BETA: &str = "Beta validation passed.";
         for disposition in ["omit", "duplicate_of", "superseded_by"] {
             let (mut state, profile, date) = generation_test_state();
