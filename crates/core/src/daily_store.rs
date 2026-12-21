@@ -1,5 +1,6 @@
 use crate::{
     daily::resolve_day,
+    manual_entry::MANUAL_SOURCE,
     models::{
         ApplyOperation, ContextComparison, ContextComparisonDecision, DailyAutomationSettings,
         DailyDay, DailyDismissal, DailyEvidenceDeferral, DailyOverviewFacts, DailyRevisionContent,
@@ -17,7 +18,99 @@ use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use uuid::Uuid;
 
+/// How many events of one day the Daily view, generation and Apply load.
+/// The overview's "new updates" count reads the same window so both agree.
+pub const DAILY_EVIDENCE_LIMIT: usize = 500;
+
 impl Store {
+    pub fn daily_review_projection_hash(&self, workspace: &str, date: NaiveDate) -> Result<String> {
+        review_projection_on(&self.connect()?, workspace, date)
+    }
+
+    pub fn reviewed_daily_revision(
+        &self,
+        workspace: &str,
+        date: NaiveDate,
+    ) -> Result<Option<Value>> {
+        self.connect()?.query_row(
+            "SELECT v.revision_id, v.content_hash, v.projection_hash, v.preview_markdown, v.reviewed_at, r.revision_number FROM daily_revision_reviews v JOIN proposal_revisions r ON r.id=v.revision_id WHERE v.workspace_id=?1 AND v.local_date=?2 ORDER BY v.reviewed_at DESC, v.rowid DESC LIMIT 1",
+            params![workspace, date.to_string()], |row| Ok(serde_json::json!({
+                "revision_id":row.get::<_,String>(0)?, "content_hash":row.get::<_,String>(1)?,
+                "projection_hash":row.get::<_,String>(2)?, "preview_markdown":row.get::<_,String>(3)?,
+                "reviewed_at":row.get::<_,String>(4)?, "revision_number":row.get::<_,i64>(5)?
+            }))).optional().map_err(Into::into)
+    }
+
+    pub fn mark_daily_revision_reviewed(
+        &self,
+        workspace: &str,
+        date: NaiveDate,
+        revision: &str,
+        content_hash: &str,
+        projection_hash: &str,
+        markdown: &str,
+    ) -> Result<()> {
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let (current, stored_hash, content, snapshot, freshness): (String,String,String,Option<String>,String) = tx.query_row(
+            "SELECT r.id,r.content_hash,r.content_json,r.snapshot_id,d.freshness FROM daily_days d JOIN proposal_revisions r ON r.id=d.current_revision_id WHERE d.workspace_id=?1 AND d.local_date=?2",
+            params![workspace,date.to_string()], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?)))?;
+        anyhow::ensure!(
+            current == revision && stored_hash == content_hash,
+            "current proposal revision changed"
+        );
+        anyhow::ensure!(
+            review_projection_on(&tx, workspace, date)? == projection_hash,
+            "Daily review projection changed; reload before reviewing"
+        );
+        let _ = freshness;
+        let parsed: Value = serde_json::from_str(&content)?;
+        if let Some(ids) = parsed.get("manual_entry_ids").and_then(Value::as_array) {
+            let actual = manual_entries_on(&tx, workspace, date)?
+                .into_iter()
+                .map(|e| Value::String(e.id))
+                .collect::<Vec<_>>();
+            anyhow::ensure!(
+                *ids == actual,
+                "manual notes changed; regenerate before reviewing"
+            );
+        }
+        let new_count: i64 = tx.query_row("SELECT count(*) FROM log_events e JOIN daily_days d ON d.workspace_id=?1 AND d.local_date=?2 WHERE e.timestamp>=d.start_utc AND e.timestamp<d.end_utc AND e.source!=?3 AND NOT EXISTS(SELECT 1 FROM evidence_snapshot_events s WHERE s.snapshot_id=?4 AND s.event_id=e.id) AND NOT EXISTS(SELECT 1 FROM daily_evidence_deferrals f WHERE f.workspace_id=?1 AND f.local_date=?2 AND f.revision_id=?5 AND f.event_id=e.id AND f.reopened_at IS NULL)",params![workspace,date.to_string(),MANUAL_SOURCE,snapshot,revision],|r|r.get(0))?;
+        anyhow::ensure!(new_count == 0, "new Daily evidence is available");
+        let latest: Option<String>=tx.query_row("SELECT projection_hash FROM daily_revision_reviews WHERE workspace_id=?1 AND local_date=?2 ORDER BY reviewed_at DESC,rowid DESC LIMIT 1",params![workspace,date.to_string()],|r|r.get(0)).optional()?;
+        if latest.as_deref() == Some(projection_hash) {
+            tx.commit()?;
+            return Ok(());
+        }
+        tx.execute("INSERT OR IGNORE INTO daily_revision_reviews(revision_id,workspace_id,local_date,content_hash,projection_hash,preview_markdown,content_json,reviewed_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8) ON CONFLICT(revision_id,projection_hash) DO UPDATE SET reviewed_at=excluded.reviewed_at",params![revision,workspace,date.to_string(),content_hash,projection_hash,markdown,review_content_on(&tx,&content,snapshot.as_deref())?,Utc::now().to_rfc3339()])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn validate_daily_review_replay(
+        &self,
+        workspace: &str,
+        date: NaiveDate,
+        revision: &str,
+        projection: &str,
+    ) -> Result<()> {
+        let mut conn = self.connect()?;
+        let tx = conn.transaction()?;
+        anyhow::ensure!(
+            review_projection_on(&tx, workspace, date)? == projection,
+            "Daily review projection changed; preview Apply again"
+        );
+        let latest:Option<(String,String)>=tx.query_row("SELECT revision_id,projection_hash FROM daily_revision_reviews WHERE workspace_id=?1 AND local_date=?2 ORDER BY reviewed_at DESC,rowid DESC LIMIT 1",params![workspace,date.to_string()],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
+        anyhow::ensure!(
+            latest
+                .as_ref()
+                .is_some_and(|(id, hash)| id == revision && hash == projection),
+            "another review is now selected; reload and check review status before confirming again"
+        );
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn daily_overview_facts(
         &self,
         workspace_id: &str,
@@ -46,9 +139,10 @@ impl Store {
                     (day.start_utc, day.end_utc)
                 }
             };
+            // Agent reports only: owner notes are counted as manual entries.
             let event_count = transaction.query_row(
-                "SELECT COUNT(*) FROM log_events WHERE timestamp >= ?1 AND timestamp < ?2",
-                params![resolved.0.to_rfc3339(), resolved.1.to_rfc3339()],
+                "SELECT COUNT(*) FROM log_events WHERE timestamp >= ?1 AND timestamp < ?2 AND source != ?3",
+                params![resolved.0.to_rfc3339(), resolved.1.to_rfc3339(), MANUAL_SOURCE],
                 |row| row.get(0),
             )?;
             let manual_ids = manual_entries_on(&transaction, workspace_id, local_date)?
@@ -79,9 +173,17 @@ impl Store {
             let manual_entries_changed = revision.is_some() && stored_manual_ids != manual_ids;
             let (new_evidence_count, expired_evidence_count) = match revision.as_ref() {
                 Some(revision) => {
+                    // Must match the Daily day view exactly: it loads the first
+                    // DAILY_EVIDENCE_LIMIT events of the window, then removes owner
+                    // notes (tracked as manual entries, never snapshot evidence).
                     let new_count = transaction.query_row(
-                        r#"SELECT COUNT(*) FROM log_events AS event
-                           WHERE event.timestamp >= ?1 AND event.timestamp < ?2
+                        r#"SELECT COUNT(*) FROM (
+                               SELECT id, source FROM log_events
+                               WHERE timestamp >= ?1 AND timestamp < ?2
+                               ORDER BY timestamp ASC, received_at ASC
+                               LIMIT ?7
+                           ) AS event
+                           WHERE event.source != ?8
                              AND NOT EXISTS (
                                  SELECT 1 FROM evidence_snapshot_events AS evidence
                                  WHERE evidence.snapshot_id = ?3 AND evidence.event_id = event.id
@@ -101,6 +203,8 @@ impl Store {
                             workspace_id,
                             local_date.to_string(),
                             revision.id,
+                            DAILY_EVIDENCE_LIMIT as i64,
+                            MANUAL_SOURCE,
                         ],
                         |row| row.get(0),
                     )?;
@@ -128,7 +232,7 @@ impl Store {
                                   temporary_name
                            FROM apply_operations
                            WHERE workspace_id = ?1 AND local_date = ?2 AND revision_id = ?3
-                           ORDER BY updated_at DESC, created_at DESC, id DESC LIMIT 1"#,
+                           ORDER BY (COALESCE(failure_reason,'') LIKE '%; superseded by explicitly confirmed Apply %') ASC, updated_at DESC, created_at DESC, id DESC LIMIT 1"#,
                         params![workspace_id, local_date.to_string(), revision.id],
                         apply_operation_from_row,
                     )
@@ -323,6 +427,8 @@ impl Store {
                  AND NOT EXISTS (
                      SELECT 1 FROM daily_dismissals
                      WHERE daily_dismissals.revision_id = proposal_revisions.id
+                 )
+                 AND NOT EXISTS (SELECT 1 FROM daily_revision_reviews WHERE revision_id = proposal_revisions.id
                  )
                  AND NOT EXISTS (
                      SELECT 1 FROM context_comparisons
@@ -1015,6 +1121,154 @@ impl Store {
             .map_err(Into::into)
     }
 
+    /// Skip several new updates at once: every one is skipped, or none is.
+    /// Each must belong to the day, be outside the current snapshot and not
+    /// be an owner note (notes are part of the summary, never "new activity").
+    pub fn defer_daily_evidence_batch(
+        &self,
+        workspace_id: &str,
+        local_date: NaiveDate,
+        expected_revision_id: &str,
+        event_ids: &[String],
+    ) -> Result<usize> {
+        anyhow::ensure!(!event_ids.is_empty(), "choose at least one update to skip");
+        anyhow::ensure!(
+            event_ids.len() <= DAILY_EVIDENCE_LIMIT,
+            "too many updates in one request"
+        );
+        let day = self
+            .daily_day(workspace_id, local_date)?
+            .context("daily day was not found")?;
+        let revision = self
+            .current_proposal_revision(workspace_id, local_date)?
+            .context("daily candidate was not found")?;
+        anyhow::ensure!(
+            revision.id == expected_revision_id,
+            "current proposal revision changed"
+        );
+        let snapshot_ids: HashSet<String> = match revision.snapshot_id.as_deref() {
+            Some(snapshot_id) => self
+                .evidence_snapshot(snapshot_id)?
+                .context("current evidence snapshot is missing")?
+                .event_ids
+                .into_iter()
+                .collect(),
+            None => HashSet::new(),
+        };
+        let unique: Vec<String> = event_ids
+            .iter()
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .cloned()
+            .collect();
+        let events = self.get_events_by_ids(&unique)?;
+        anyhow::ensure!(
+            events.len() == unique.len(),
+            "late evidence event does not exist"
+        );
+        let mut rows = Vec::with_capacity(events.len());
+        for event in &events {
+            anyhow::ensure!(
+                event.source != MANUAL_SOURCE,
+                "notes are part of the summary and cannot be skipped"
+            );
+            anyhow::ensure!(
+                !snapshot_ids.contains(&event.id),
+                "snapshot evidence must be reviewed instead of deferred"
+            );
+            anyhow::ensure!(
+                event.timestamp >= day.start_utc && event.timestamp < day.end_utc,
+                "late evidence belongs to a different day"
+            );
+            rows.push((event.id.clone(), evidence_event_digest(event)?));
+        }
+        let now = Utc::now().to_rfc3339();
+        let mut conn = self.connect()?;
+        let transaction = conn.transaction()?;
+        let current: Option<String> = transaction
+            .query_row(
+                "SELECT current_revision_id FROM daily_days WHERE workspace_id = ?1 AND local_date = ?2",
+                params![workspace_id, local_date.to_string()],
+                |row| row.get(0),
+            )
+            .optional()?
+            .flatten();
+        anyhow::ensure!(
+            current.as_deref() == Some(expected_revision_id),
+            "current proposal revision changed"
+        );
+        for (event_id, digest) in &rows {
+            transaction.execute(
+                r#"INSERT INTO daily_evidence_deferrals
+                   (workspace_id, local_date, revision_id, event_id, live_event_id,
+                    event_digest, deferred_at, reopened_at)
+                   VALUES (?1, ?2, ?3, ?4, ?4, ?5, ?6, NULL)
+                   ON CONFLICT(revision_id, event_id) DO UPDATE SET
+                     deferred_at = excluded.deferred_at, reopened_at = NULL"#,
+                params![
+                    workspace_id,
+                    local_date.to_string(),
+                    expected_revision_id,
+                    event_id,
+                    digest,
+                    now,
+                ],
+            )?;
+        }
+        transaction.commit()?;
+        Ok(rows.len())
+    }
+
+    /// Undo a batch skip: bring the listed updates back as new, all or none.
+    pub fn reopen_deferred_daily_evidence_batch(
+        &self,
+        workspace_id: &str,
+        local_date: NaiveDate,
+        expected_revision_id: &str,
+        event_ids: &[String],
+    ) -> Result<usize> {
+        anyhow::ensure!(!event_ids.is_empty(), "choose at least one update");
+        let now = Utc::now().to_rfc3339();
+        let mut conn = self.connect()?;
+        let transaction = conn.transaction()?;
+        let current: Option<String> = transaction
+            .query_row(
+                "SELECT current_revision_id FROM daily_days WHERE workspace_id = ?1 AND local_date = ?2",
+                params![workspace_id, local_date.to_string()],
+                |row| row.get(0),
+            )
+            .optional()?
+            .flatten();
+        anyhow::ensure!(
+            current.as_deref() == Some(expected_revision_id),
+            "current proposal revision changed"
+        );
+        let unique: HashSet<&String> = event_ids.iter().collect();
+        let mut changed = 0;
+        for event_id in &unique {
+            changed += transaction.execute(
+                r#"UPDATE daily_evidence_deferrals
+                   SET reopened_at = ?1
+                   WHERE workspace_id = ?2 AND local_date = ?3
+                     AND revision_id = ?4 AND event_id = ?5
+                     AND reopened_at IS NULL"#,
+                params![
+                    now,
+                    workspace_id,
+                    local_date.to_string(),
+                    expected_revision_id,
+                    event_id,
+                ],
+            )?;
+        }
+        anyhow::ensure!(
+            changed == unique.len(),
+            "late evidence deferral is not active"
+        );
+        transaction.commit()?;
+        Ok(changed)
+    }
+
     fn daily_evidence_deferral(
         &self,
         revision_id: &str,
@@ -1440,6 +1694,43 @@ impl Store {
                 .map(serde_json::from_str::<Value>)
                 .transpose()?;
             let edited: DailyRevisionContent = serde_json::from_value(content.clone())?;
+            // Elevated source bounds belong to immutable server-rendered facts.
+            // Owners can keep them, or replace them with ordinary unmapped prose.
+            let mapped_facts = |value: &DailyRevisionContent| {
+                value
+                    .workstreams
+                    .iter()
+                    .flat_map(|work| {
+                        [
+                            &work.outcome,
+                            &work.decision,
+                            &work.trade_off,
+                            &work.validation,
+                            &work.blocker,
+                            &work.follow_up,
+                        ]
+                        .into_iter()
+                        .flatten()
+                    })
+                    .cloned()
+                    .collect::<Vec<_>>()
+            };
+            let previous_parsed = previous
+                .as_ref()
+                .map(|value| serde_json::from_value::<DailyRevisionContent>(value.clone()))
+                .transpose()?;
+            let previous_facts = previous_parsed
+                .as_ref()
+                .map(mapped_facts)
+                .unwrap_or_default();
+            anyhow::ensure!(
+                mapped_facts(&edited)
+                    .iter()
+                    .all(|fact| fact.source_clauses.is_empty()
+                        || fact.text.chars().count() <= 320
+                        || previous_facts.contains(fact)),
+                "extended source facts are read-only; retain the exact verified source map"
+            );
             if edited.recap.is_some() {
                 let previous: DailyRevisionContent = previous
                     .as_ref()
@@ -1486,6 +1777,7 @@ impl Store {
             "UPDATE daily_days SET current_revision_id = ?1, generation_status = 'ready', review_status = 'in_review', freshness = 'current', updated_at = ?2 WHERE workspace_id = ?3 AND local_date = ?4",
             params![id, now, workspace_id, local_date.to_string()],
         )?;
+        carry_skipped_evidence_forward(&transaction, workspace_id, local_date, &id)?;
         transaction.execute(
             r#"UPDATE daily_evidence_deferrals
                SET reopened_at = ?1
@@ -1911,6 +2203,12 @@ impl Store {
             ],
         )?;
         anyhow::ensure!(changed == 1, "current proposal revision changed");
+        carry_skipped_evidence_forward(
+            &transaction,
+            &workspace_id,
+            local_date,
+            &promoted_revision_id,
+        )?;
         transaction.execute(
             r#"UPDATE daily_evidence_deferrals SET reopened_at = ?1
                WHERE workspace_id = ?2 AND local_date = ?3
@@ -1941,6 +2239,23 @@ impl Store {
     }
 
     pub fn prepare_apply_operation(&self, input: &PrepareApplyOperation) -> Result<ApplyOperation> {
+        self.prepare_apply_operation_with_review(input, None)
+    }
+
+    pub fn prepare_apply_operation_with_review(
+        &self,
+        input: &PrepareApplyOperation,
+        review: Option<(&str, &str)>,
+    ) -> Result<ApplyOperation> {
+        self.prepare_apply_operation_with_review_and_conflict_resolution(input, review, false)
+    }
+
+    pub fn prepare_apply_operation_with_review_and_conflict_resolution(
+        &self,
+        input: &PrepareApplyOperation,
+        review: Option<(&str, &str)>,
+        allow_verified_conflict: bool,
+    ) -> Result<ApplyOperation> {
         validate_apply_operation_input(input)?;
         let day = self
             .daily_day(&input.workspace_id, input.local_date)?
@@ -1964,8 +2279,39 @@ impl Store {
         );
 
         let now = Utc::now().to_rfc3339();
-        let conn = self.connect()?;
-        conn.execute(
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        if review.is_some() {
+            let pending = {
+                let mut stmt=tx.prepare("SELECT id,state,failure_reason,local_date FROM apply_operations WHERE workspace_id=?1 AND destination_path=?2 AND id!=?3 AND state IN ('prepared','writing','written','reconciliation_required')")?;
+                stmt.query_map(
+                    params![input.workspace_id, input.destination_path, input.id],
+                    |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, Option<String>>(2)?,
+                            r.get::<_, String>(3)?,
+                        ))
+                    },
+                )?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+            };
+            for (id, state, reason, date) in pending {
+                let verified =
+                    format!("verified_conflict:{}", input.expected_original_content_hash);
+                anyhow::ensure!(
+                    allow_verified_conflict
+                        && state == "reconciliation_required"
+                        && reason.as_deref() == Some(verified.as_str())
+                        && input.expected_target_exists
+                        && date == input.local_date.to_string(),
+                    "another Apply operation requires verification before a fresh preview can be confirmed"
+                );
+                tx.execute("UPDATE apply_operations SET state='failed',failure_reason=?1,updated_at=?2 WHERE id=?3 AND state='reconciliation_required'",params![format!("{verified}; superseded by explicitly confirmed Apply {}",input.id),now,id])?;
+            }
+        }
+        tx.execute(
             r#"INSERT OR IGNORE INTO apply_operations
                 (id, workspace_id, local_date, revision_id, revision_content_hash,
                  destination_path, expected_old_block_hash, intended_new_block_hash,
@@ -1992,6 +2338,24 @@ impl Store {
                 input.temporary_name,
             ],
         )?;
+        if let Some((projection, markdown)) = review {
+            anyhow::ensure!(
+                review_projection_on(&tx, &input.workspace_id, input.local_date)? == projection,
+                "Daily review projection changed before Apply"
+            );
+            let new_count:i64=tx.query_row("SELECT count(*) FROM log_events e JOIN daily_days d ON d.workspace_id=?1 AND d.local_date=?2 WHERE e.timestamp>=d.start_utc AND e.timestamp<d.end_utc AND e.source!=?3 AND NOT EXISTS(SELECT 1 FROM evidence_snapshot_events s WHERE s.snapshot_id=?4 AND s.event_id=e.id) AND NOT EXISTS(SELECT 1 FROM daily_evidence_deferrals f WHERE f.workspace_id=?1 AND f.local_date=?2 AND f.revision_id=?5 AND f.event_id=e.id AND f.reopened_at IS NULL)",params![input.workspace_id,input.local_date.to_string(),MANUAL_SOURCE,revision.snapshot_id,input.revision_id],|r|r.get(0))?;
+            anyhow::ensure!(
+                new_count == 0,
+                "new Daily evidence is available before Apply"
+            );
+            let frozen = review_content_on(
+                &tx,
+                &serde_json::to_string(&revision.content)?,
+                revision.snapshot_id.as_deref(),
+            )?;
+            tx.execute("INSERT OR IGNORE INTO daily_apply_review_material(operation_id,projection_hash,preview_markdown,content_json) VALUES(?1,?2,?3,?4)",params![input.id,projection,markdown,frozen])?;
+        }
+        tx.commit()?;
         let operation = self
             .apply_operation(&input.id)?
             .context("apply operation missing after preparation")?;
@@ -2036,7 +2400,7 @@ impl Store {
                           temporary_name
                    FROM apply_operations
                    WHERE workspace_id = ?1 AND local_date = ?2
-                   ORDER BY updated_at DESC, created_at DESC, id DESC
+                   ORDER BY (COALESCE(failure_reason,'') LIKE '%; superseded by explicitly confirmed Apply %') ASC, updated_at DESC, created_at DESC, id DESC
                    LIMIT 1"#,
                 params![workspace_id, local_date.to_string()],
                 apply_operation_from_row,
@@ -2241,6 +2605,7 @@ impl Store {
         }
 
         let now = Utc::now().to_rfc3339();
+        transaction.execute("INSERT OR IGNORE INTO daily_revision_reviews(revision_id,workspace_id,local_date,content_hash,projection_hash,preview_markdown,content_json,reviewed_at) SELECT ?1,?2,?3,?4,projection_hash,preview_markdown,content_json,?5 FROM daily_apply_review_material WHERE operation_id=?6 ON CONFLICT(revision_id,projection_hash) DO UPDATE SET reviewed_at=excluded.reviewed_at WHERE (SELECT projection_hash FROM daily_revision_reviews WHERE workspace_id=?2 AND local_date=?3 ORDER BY reviewed_at DESC,rowid DESC LIMIT 1)!=excluded.projection_hash",params![operation.revision_id,operation.workspace_id,operation.local_date.to_string(),operation.revision_content_hash,now,operation.id])?;
         let day_changed = transaction.execute(
             "UPDATE daily_days SET review_status = 'applied', freshness = 'current', updated_at = ?1 WHERE workspace_id = ?2 AND local_date = ?3 AND current_revision_id = ?4",
             params![
@@ -2991,6 +3356,120 @@ fn proposal_revision_from_row(row: &Row<'_>) -> rusqlite::Result<ProposalRevisio
     })
 }
 
+// Keep Time report attribution on the original rows, but never reuse a fact
+// whose cited evidence was excluded in the approved projection.
+fn review_content_on(conn: &Connection, content: &str, snapshot: Option<&str>) -> Result<String> {
+    let mut value: Value = serde_json::from_str(content)?;
+    let excluded: HashSet<String>=match snapshot {
+        Some(id)=>conn.prepare("SELECT event_id FROM evidence_snapshot_events WHERE snapshot_id=?1 AND disposition IS NOT NULL AND disposition!='include'")?.query_map(params![id],|r|r.get(0))?.collect::<rusqlite::Result<_>>()?,
+        None=>HashSet::new()
+    };
+    fn visible(value: &mut Value, excluded: &HashSet<String>) -> bool {
+        let Some(ids) = value.get("evidence_event_ids").and_then(Value::as_array) else {
+            return true;
+        };
+        if !ids
+            .iter()
+            .filter_map(Value::as_str)
+            .any(|id| excluded.contains(id))
+        {
+            return true;
+        }
+        let Ok(mut fact) = serde_json::from_value::<crate::models::DailyFact>(value.clone()) else {
+            return false;
+        };
+        if fact.source_clauses.is_empty()
+            || !crate::models::daily_source_clauses_are_valid(
+                &fact.text,
+                &fact.evidence_event_ids,
+                &fact.source_clauses,
+            )
+        {
+            return false;
+        }
+        fact.source_clauses
+            .retain(|c| !excluded.contains(&c.evidence_event_id));
+        if fact.source_clauses.is_empty() {
+            return false;
+        }
+        fact.text = fact
+            .source_clauses
+            .iter()
+            .map(|c| c.text.as_str())
+            .collect::<Vec<_>>()
+            .join("; ");
+        fact.evidence_event_ids.retain(|id| !excluded.contains(id));
+        *value = serde_json::to_value(fact).expect("Daily fact serializes");
+        true
+    }
+    if let Some(streams) = value.get_mut("workstreams").and_then(Value::as_array_mut) {
+        for stream in streams {
+            if let Some(ids) = stream
+                .get_mut("evidence_event_ids")
+                .and_then(Value::as_array_mut)
+            {
+                ids.retain(|id| !id.as_str().is_some_and(|id| excluded.contains(id)));
+            }
+            for field in [
+                "outcome",
+                "decision",
+                "trade_off",
+                "validation",
+                "blocker",
+                "follow_up",
+                "activity",
+            ] {
+                if let Some(facts) = stream.get_mut(field).and_then(Value::as_array_mut) {
+                    facts.retain_mut(|f| visible(f, &excluded));
+                }
+            }
+        }
+    }
+    if let Some(recap) = value.get_mut("recap") {
+        if let Some(summary) = recap.get_mut("summary")
+            && !visible(summary, &excluded)
+        {
+            *summary = Value::Null;
+        }
+        if let Some(topics) = recap.get_mut("topics").and_then(Value::as_array_mut) {
+            for topic in topics {
+                for field in ["done", "pending"] {
+                    if let Some(fact) = topic.get_mut(field)
+                        && !visible(fact, &excluded)
+                    {
+                        *fact = Value::Null;
+                    }
+                }
+            }
+        }
+    }
+    if let Some(map) = value.as_object_mut() {
+        map.insert("_reviewed_projection".into(), Value::Bool(true));
+    }
+    Ok(serde_json::to_string(&value)?)
+}
+
+fn review_projection_on(conn: &Connection, workspace: &str, date: NaiveDate) -> Result<String> {
+    let mut hash = Sha256::new();
+    for query in [
+        "SELECT COALESCE(current_revision_id,'') FROM daily_days WHERE workspace_id=?1 AND local_date=?2",
+        "SELECT id,text,references_json,COALESCE(deleted_at,'') FROM manual_daily_entries WHERE workspace_id=?1 AND local_date=?2 ORDER BY id",
+        "SELECT e.event_id,COALESCE(e.disposition,''),COALESCE(e.related_event_id,'') FROM evidence_snapshot_events e JOIN proposal_revisions r ON r.snapshot_id=e.snapshot_id JOIN daily_days d ON d.current_revision_id=r.id WHERE d.workspace_id=?1 AND d.local_date=?2 ORDER BY e.event_id",
+    ] {
+        let mut statement = conn.prepare(query)?;
+        let columns = statement.column_count();
+        let rows = statement.query_map(params![workspace, date.to_string()], |r| {
+            (0..columns)
+                .map(|i| r.get::<_, String>(i))
+                .collect::<rusqlite::Result<Vec<_>>>()
+        })?;
+        for row in rows {
+            hash.update(serde_json::to_vec(&row?)?);
+        }
+    }
+    Ok(format!("{:x}", hash.finalize()))
+}
+
 fn manual_entries_on(
     conn: &rusqlite::Connection,
     workspace_id: &str,
@@ -3136,6 +3615,35 @@ fn daily_dismissal_from_row(row: &Row<'_>) -> rusqlite::Result<DailyDismissal> {
     })
 }
 
+/// A skipped update stays skipped when the draft is rebuilt: copy the day's
+/// active skips onto the new revision, except for events the new revision's
+/// snapshot now includes. Callers then retire the old revision's rows.
+fn carry_skipped_evidence_forward(
+    transaction: &Connection,
+    workspace_id: &str,
+    local_date: NaiveDate,
+    new_revision_id: &str,
+) -> rusqlite::Result<usize> {
+    transaction.execute(
+        r#"INSERT OR IGNORE INTO daily_evidence_deferrals
+           (workspace_id, local_date, revision_id, event_id, live_event_id,
+            event_digest, deferred_at, reopened_at)
+           SELECT deferral.workspace_id, deferral.local_date, ?3, deferral.event_id,
+                  deferral.live_event_id, deferral.event_digest, deferral.deferred_at, NULL
+           FROM daily_evidence_deferrals AS deferral
+           JOIN proposal_revisions AS revision ON revision.id = ?3
+           WHERE deferral.workspace_id = ?1 AND deferral.local_date = ?2
+             AND deferral.revision_id != ?3 AND deferral.reopened_at IS NULL
+             AND deferral.live_event_id IS NOT NULL
+             AND NOT EXISTS (
+                 SELECT 1 FROM evidence_snapshot_events AS evidence
+                 WHERE evidence.snapshot_id = revision.snapshot_id
+                   AND evidence.event_id = deferral.event_id
+             )"#,
+        params![workspace_id, local_date.to_string(), new_revision_id],
+    )
+}
+
 fn daily_evidence_deferral_from_row(row: &Row<'_>) -> rusqlite::Result<DailyEvidenceDeferral> {
     let local_date: String = row.get(1)?;
     let deferred_at: String = row.get(6)?;
@@ -3197,6 +3705,14 @@ pub fn validate_daily_evidence_content(
     expected_event_ids: &[String],
     context_payload: Option<&serde_json::Value>,
 ) -> Result<()> {
+    validate_daily_workstream_content_bound(workstreams)?;
+    validate_workstream_evidence(workstreams, expected_event_ids)?;
+    validate_context_links(workstreams, context_payload)
+}
+
+/// Check the exact persisted workstream representation, including duplicated clause maps.
+/// Legacy workstreams without retained history keep their existing acceptance contract.
+pub fn validate_daily_workstream_content_bound(workstreams: &[DailyWorkstream]) -> Result<()> {
     anyhow::ensure!(
         workstreams
             .iter()
@@ -3204,8 +3720,7 @@ pub fn validate_daily_evidence_content(
             || serde_json::to_vec(workstreams)?.len() <= 512 * 1024,
         "daily workstreams exceed the bounded content limit"
     );
-    validate_workstream_evidence(workstreams, expected_event_ids)?;
-    validate_context_links(workstreams, context_payload)
+    Ok(())
 }
 
 fn validate_workstream_evidence(
@@ -3275,7 +3790,8 @@ fn validate_workstream_evidence(
             anyhow::ensure!(
                 report.fact.evidence_event_ids.len() == 1
                     && report.fact.source_clauses.len() == 1
-                    && report.fact.text.chars().count() <= 320,
+                    && report.fact.text.chars().count()
+                        <= crate::models::MAX_DAILY_SOURCE_FACT_CHARS,
                 "reported history must retain one bounded source-owned clause"
             );
         }
@@ -3676,6 +4192,77 @@ mod tests {
         let amendment: DailyRevisionContent = serde_json::from_value(amendment.content).unwrap();
         assert_eq!(amendment.recap, roundtrip.recap);
         assert_eq!(amendment.workstreams, original.workstreams);
+    }
+
+    #[test]
+    fn extended_source_maps_must_be_retained_exactly_when_editing() {
+        let fixture = context_comparison_fixture();
+        let mut content = fixture.without_context_content.clone();
+        let fact = &mut content.workstreams[0].outcome[0];
+        fact.text = "界".repeat(429);
+        fact.source_clauses = vec![crate::models::DailySourceClause {
+            text: fact.text.clone(),
+            evidence_event_id: fact.evidence_event_ids[0].clone(),
+        }];
+        let generated = fixture
+            .store
+            .create_proposal_revision(
+                &fixture.profile.id,
+                fixture.date,
+                Some(&fixture.snapshot.id),
+                "generated",
+                &serde_json::to_value(&content).unwrap(),
+            )
+            .unwrap();
+        fixture
+            .store
+            .create_proposal_revision(
+                &fixture.profile.id,
+                fixture.date,
+                Some(&fixture.snapshot.id),
+                "structured_edit",
+                &serde_json::to_value(&content).unwrap(),
+            )
+            .unwrap();
+        let fact = &mut content.workstreams[0].outcome[0];
+        fact.text.push('!');
+        fact.source_clauses[0].text.push('!');
+        assert!(
+            fixture
+                .store
+                .create_proposal_revision(
+                    &fixture.profile.id,
+                    fixture.date,
+                    Some(&fixture.snapshot.id),
+                    "structured_edit",
+                    &serde_json::to_value(&content).unwrap()
+                )
+                .unwrap_err()
+                .to_string()
+                .contains("read-only")
+        );
+        let fact = &mut content.workstreams[0].outcome[0];
+        fact.text = "Owner clarification".into();
+        fact.source_clauses.clear();
+        fixture
+            .store
+            .create_proposal_revision(
+                &fixture.profile.id,
+                fixture.date,
+                Some(&fixture.snapshot.id),
+                "structured_edit",
+                &serde_json::to_value(&content).unwrap(),
+            )
+            .unwrap();
+        assert_eq!(
+            fixture
+                .store
+                .proposal_revision(&generated.id)
+                .unwrap()
+                .unwrap()
+                .content["workstreams"][0]["outcome"][0]["text"],
+            "界".repeat(429)
+        );
     }
 
     #[test]
@@ -5161,6 +5748,668 @@ mod tests {
                 .freshness,
             "current"
         );
+    }
+
+    fn freshness_fixture(name: &str) -> (Store, String, NaiveDate) {
+        let store = Store::open(
+            std::env::temp_dir().join(format!("log-inbox-daily-{name}-{}.sqlite3", Uuid::new_v4())),
+        )
+        .expect("store opens");
+        let profile = store
+            .create_pending_workspace_profile(
+                name,
+                "UTC",
+                "Work Log",
+                "{date}.md",
+                None,
+                "markdown",
+            )
+            .and_then(|profile| store.activate_workspace_profile(&profile.id))
+            .expect("profile activates");
+        let date = NaiveDate::from_ymd_opt(2026, 12, 4).unwrap();
+        store
+            .ensure_daily_day(date, "Work Log/2026-12-04.md", None)
+            .expect("day freezes");
+        (store, profile.id, date)
+    }
+
+    fn event_at(store: &Store, source: &str, message: &str) -> crate::models::StoredLogEvent {
+        store
+            .insert_event(LogEventInput {
+                source: source.to_owned(),
+                level: Some("info".to_owned()),
+                timestamp: Some("2026-12-04T12:00:00Z".parse().unwrap()),
+                message: message.to_owned(),
+                metadata: None,
+                fingerprint: None,
+            })
+            .expect("event stores")
+    }
+
+    #[test]
+    fn owner_notes_are_never_counted_as_new_activity() {
+        let (store, workspace, date) = freshness_fixture("owner-note-freshness");
+        store
+            .create_proposal_revision(
+                &workspace,
+                date,
+                None,
+                "advanced_markdown",
+                &serde_json::json!("Reviewed Daily"),
+            )
+            .expect("revision stores");
+        event_at(
+            &store,
+            MANUAL_SOURCE,
+            "Creating the space for knowledge base.",
+        );
+        let facts = &store
+            .daily_overview_facts(&workspace, "UTC", &[date])
+            .unwrap()[0];
+        assert_eq!(facts.new_evidence_count, 0, "a note is not new activity");
+        assert_eq!(facts.event_count, 0, "a note is not an agent report");
+
+        event_at(&store, "codex/test", "agent update");
+        assert_eq!(
+            store
+                .daily_overview_facts(&workspace, "UTC", &[date])
+                .unwrap()[0]
+                .new_evidence_count,
+            1
+        );
+    }
+
+    #[test]
+    fn review_projection_preserves_included_source_clauses_and_upgrade_is_concurrent() {
+        let (store, workspace, date) = freshness_fixture("review-projection-upgrade");
+        let a = event_at(&store, "codex/test", "Synthetic included source");
+        let b = event_at(&store, "codex/test", "Synthetic omitted source");
+        let snapshot = store
+            .create_evidence_snapshot(&workspace, date, &[a.id.clone(), b.id.clone()])
+            .unwrap();
+        let fact = serde_json::json!({"text":"Included work; omitted work","evidence_event_ids":[a.id,b.id],"source_clauses":[{"text":"Included work","evidence_event_id":a.id},{"text":"omitted work","evidence_event_id":b.id}]});
+        let content = serde_json::json!({"schema_version":1,"workstreams":[{"id":"synthetic-workstream","title":"Synthetic work","evidence_event_ids":[a.id,b.id],"outcome":[fact]}]});
+        let revision = store
+            .create_proposal_revision(&workspace, date, Some(&snapshot.id), "generated", &content)
+            .unwrap();
+        let original = store
+            .daily_review_projection_hash(&workspace, date)
+            .unwrap();
+        store
+            .decide_snapshot_evidence(&snapshot.id, &b.id, "omit", None, "synthetic", None)
+            .unwrap();
+        let changed = store
+            .daily_review_projection_hash(&workspace, date)
+            .unwrap();
+        assert_ne!(original, changed);
+        assert!(
+            store
+                .mark_daily_revision_reviewed(
+                    &workspace,
+                    date,
+                    &revision.id,
+                    &revision.content_hash,
+                    &original,
+                    "wrong"
+                )
+                .is_err()
+        );
+        let frozen: Value = serde_json::from_str(
+            &review_content_on(
+                &store.connect().unwrap(),
+                &content.to_string(),
+                Some(&snapshot.id),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            frozen["workstreams"][0]["outcome"][0]["text"],
+            "Included work"
+        );
+        assert_eq!(
+            frozen["workstreams"][0]["evidence_event_ids"],
+            serde_json::json!([a.id])
+        );
+        store
+            .mark_daily_revision_reviewed(
+                &workspace,
+                date,
+                &revision.id,
+                &revision.content_hash,
+                &changed,
+                "Included work",
+            )
+            .unwrap();
+        let reviewed_b = store
+            .reviewed_daily_revision(&workspace, date)
+            .unwrap()
+            .unwrap();
+        store.reopen_snapshot_evidence(&snapshot.id, &b.id).unwrap();
+        assert!(
+            store
+                .validate_daily_review_replay(&workspace, date, &revision.id, &original)
+                .is_err(),
+            "replaying A after B cannot confer approval"
+        );
+
+        assert_eq!(
+            store
+                .daily_review_projection_hash(&workspace, date)
+                .unwrap(),
+            original
+        );
+        store
+            .mark_daily_revision_reviewed(
+                &workspace,
+                date,
+                &revision.id,
+                &revision.content_hash,
+                &original,
+                "Included work; omitted work",
+            )
+            .unwrap();
+        assert_eq!(
+            store
+                .reviewed_daily_revision(&workspace, date)
+                .unwrap()
+                .unwrap()["projection_hash"],
+            original
+        );
+        store
+            .decide_snapshot_evidence(&snapshot.id, &b.id, "omit", None, "synthetic", None)
+            .unwrap();
+        store
+            .mark_daily_revision_reviewed(
+                &workspace,
+                date,
+                &revision.id,
+                &revision.content_hash,
+                &changed,
+                "Included work",
+            )
+            .unwrap();
+        let current_b = store
+            .reviewed_daily_revision(&workspace, date)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            current_b["preview_markdown"],
+            reviewed_b["preview_markdown"]
+        );
+        store
+            .mark_daily_revision_reviewed(
+                &workspace,
+                date,
+                &revision.id,
+                &revision.content_hash,
+                &changed,
+                "Included work",
+            )
+            .unwrap();
+        assert_eq!(
+            current_b,
+            store
+                .reviewed_daily_revision(&workspace, date)
+                .unwrap()
+                .unwrap(),
+            "identical review preserves approval time"
+        );
+        let report = store
+            .time_report(
+                &workspace,
+                "UTC",
+                date,
+                date,
+                crate::time_report::PeriodFilters::default(),
+            )
+            .unwrap();
+        let row = &report.days[0].rows[0];
+        assert_eq!(row.description, "Included work");
+        let row_key = row.key.clone();
+        let attribution = row.event_ids.clone();
+        store
+            .save_time_report_override(
+                &workspace,
+                date,
+                &row_key,
+                Some(90),
+                Some("Synthetic owner override"),
+            )
+            .unwrap();
+        store
+            .create_proposal_revision(
+                &workspace,
+                date,
+                Some(&snapshot.id),
+                "advanced_markdown",
+                &serde_json::json!("Unreviewed replacement"),
+            )
+            .unwrap();
+        let after = store
+            .time_report(
+                &workspace,
+                "UTC",
+                date,
+                date,
+                crate::time_report::PeriodFilters::default(),
+            )
+            .unwrap();
+        let row = &after.days[0].rows[0];
+        assert_eq!(
+            row.description, "Included work",
+            "saved approval remains preferred through edits"
+        );
+        assert_eq!(
+            after.days[0].reviewed_revision_number,
+            Some(revision.revision_number)
+        );
+        assert_eq!(
+            after.days[0].current_revision_number,
+            Some(revision.revision_number + 1)
+        );
+        assert_eq!(row.event_ids, attribution);
+        assert_eq!(row.override_minutes, Some(90));
+        assert_eq!(
+            row.override_description.as_deref(),
+            Some("Synthetic owner override")
+        );
+        store.connect().unwrap().execute_batch("DROP TABLE daily_apply_review_material; DROP TABLE daily_revision_reviews; DELETE FROM schema_migrations WHERE version=40;").unwrap();
+        let handles = (0..3)
+            .map(|_| {
+                let path = store.database_path().to_path_buf();
+                std::thread::spawn(move || Store::open(path).unwrap().schema_version().unwrap())
+            })
+            .collect::<Vec<_>>();
+        for handle in handles {
+            assert_eq!(handle.join().unwrap(), 40);
+        }
+        assert!(store.proposal_revision(&revision.id).unwrap().is_some());
+    }
+
+    #[test]
+    fn verified_conflict_supersession_is_bound_atomic_and_latest_even_at_equal_times() {
+        let (store, input) = apply_operation_fixture();
+        store.prepare_apply_operation(&input).unwrap();
+        let mut next = input.clone();
+        next.id = "apply_aaa_fresh".into();
+        next.temporary_name = input.temporary_name.replace(&input.id, &next.id);
+        next.recovery_payload = Some(b"Synthetic outside edits".to_vec());
+        next.expected_original_content_hash = digest(b"Synthetic outside edits");
+        let reason = format!("verified_conflict:{}", next.expected_original_content_hash);
+        store
+            .transition_apply_operation(
+                &input.id,
+                "prepared",
+                "reconciliation_required",
+                Some(&reason),
+            )
+            .unwrap();
+        let token = store
+            .daily_review_projection_hash(&input.workspace_id, input.local_date)
+            .unwrap();
+        assert!(
+            store
+                .prepare_apply_operation_with_review_and_conflict_resolution(
+                    &next,
+                    Some(("stale", "Synthetic")),
+                    true
+                )
+                .is_err()
+        );
+        assert_eq!(
+            store.apply_operation(&input.id).unwrap().unwrap().state,
+            "reconciliation_required",
+            "failed fresh approval rolls back supersession"
+        );
+        assert!(
+            store
+                .prepare_apply_operation_with_review(&next, Some((&token, "Synthetic")))
+                .is_err(),
+            "legacy wrapper cannot supersede"
+        );
+        store
+            .prepare_apply_operation_with_review_and_conflict_resolution(
+                &next,
+                Some((&token, "Synthetic")),
+                true,
+            )
+            .unwrap();
+        store.connect().unwrap().execute("UPDATE apply_operations SET updated_at='2026-09-09T12:00:00Z',created_at='2026-09-09T12:00:00Z'",[]).unwrap();
+        assert_eq!(
+            store
+                .latest_apply_operation(&input.workspace_id, input.local_date)
+                .unwrap()
+                .unwrap()
+                .id,
+            next.id
+        );
+        assert_eq!(
+            store
+                .daily_overview_facts(&input.workspace_id, "UTC", &[input.local_date])
+                .unwrap()[0]
+                .apply_operation
+                .as_ref()
+                .unwrap()
+                .id,
+            next.id
+        );
+        let old = store.apply_operation(&input.id).unwrap().unwrap();
+        assert_eq!(old.state, "failed");
+        assert_eq!(old.recovery_payload, input.recovery_payload);
+    }
+
+    #[test]
+    fn projection_bound_intent_cannot_bypass_unfinished_legacy_operation() {
+        let (store, input) = apply_operation_fixture();
+        store.prepare_apply_operation(&input).unwrap();
+        let mut next = input.clone();
+        next.id = "synthetic-projection-intent".into();
+        next.temporary_name = input.temporary_name.replace(&input.id, &next.id);
+        let token = store
+            .daily_review_projection_hash(&input.workspace_id, input.local_date)
+            .unwrap();
+        assert!(
+            store
+                .prepare_apply_operation_with_review(&next, Some((&token, "Synthetic summary")))
+                .is_err()
+        );
+        assert!(store.apply_operation(&next.id).unwrap().is_none());
+        store
+            .transition_apply_operation(
+                &input.id,
+                "prepared",
+                "failed",
+                Some("Synthetic verified not applied"),
+            )
+            .unwrap();
+        store
+            .prepare_apply_operation_with_review(&next, Some((&token, "Synthetic summary")))
+            .unwrap();
+        assert!(
+            store
+                .reviewed_daily_revision(&input.workspace_id, input.local_date)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn apply_review_is_atomic_and_recovery_finalization_is_idempotent() {
+        let (store, input) = apply_operation_fixture();
+        let projection = store
+            .daily_review_projection_hash(&input.workspace_id, input.local_date)
+            .unwrap();
+        store
+            .prepare_apply_operation_with_review(
+                &input,
+                Some((&projection, "Synthetic approved Markdown")),
+            )
+            .unwrap();
+        assert!(
+            store
+                .reviewed_daily_revision(&input.workspace_id, input.local_date)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            store
+                .finalize_apply_operation(
+                    &input.id,
+                    &input.revision_id,
+                    &input.revision_content_hash
+                )
+                .is_err()
+        );
+        store
+            .transition_apply_operation(&input.id, "prepared", "writing", None)
+            .unwrap();
+        store
+            .transition_apply_operation(&input.id, "writing", "written", None)
+            .unwrap();
+        let reopened = Store::open(store.database_path().to_path_buf()).unwrap();
+        reopened
+            .finalize_apply_operation(&input.id, &input.revision_id, &input.revision_content_hash)
+            .unwrap();
+        let first = reopened
+            .reviewed_daily_revision(&input.workspace_id, input.local_date)
+            .unwrap()
+            .unwrap();
+        assert_eq!(first["preview_markdown"], "Synthetic approved Markdown");
+        reopened
+            .finalize_apply_operation(&input.id, &input.revision_id, &input.revision_content_hash)
+            .unwrap();
+        assert_eq!(
+            first,
+            reopened
+                .reviewed_daily_revision(&input.workspace_id, input.local_date)
+                .unwrap()
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn exact_review_survives_restart_edits_and_rejects_stale_or_late_confirmation() {
+        let (store, workspace, date) = freshness_fixture("review-retention");
+        let first = store
+            .create_proposal_revision(
+                &workspace,
+                date,
+                None,
+                "advanced_markdown",
+                &serde_json::json!("Synthetic summary"),
+            )
+            .unwrap();
+        let token = store
+            .daily_review_projection_hash(&workspace, date)
+            .unwrap();
+        store
+            .mark_daily_revision_reviewed(
+                &workspace,
+                date,
+                &first.id,
+                &first.content_hash,
+                &token,
+                "Synthetic summary",
+            )
+            .unwrap();
+        store
+            .mark_daily_revision_reviewed(
+                &workspace,
+                date,
+                &first.id,
+                &first.content_hash,
+                &token,
+                "Synthetic summary",
+            )
+            .unwrap();
+        let reopened = Store::open(store.database_path().to_path_buf()).unwrap();
+        assert_eq!(
+            reopened
+                .reviewed_daily_revision(&workspace, date)
+                .unwrap()
+                .unwrap()["revision_id"],
+            first.id
+        );
+        assert!(
+            store
+                .mark_daily_revision_reviewed(&workspace, date, &first.id, "stale", &token, "wrong")
+                .is_err()
+        );
+        let late = event_at(&store, "codex/test", "Synthetic late update");
+        assert_eq!(
+            token,
+            store
+                .daily_review_projection_hash(&workspace, date)
+                .unwrap(),
+            "late evidence preserves reviewed projection"
+        );
+        assert!(
+            store
+                .mark_daily_revision_reviewed(
+                    &workspace,
+                    date,
+                    &first.id,
+                    &first.content_hash,
+                    &token,
+                    "wrong"
+                )
+                .is_err()
+        );
+        store
+            .defer_daily_evidence(&workspace, date, &first.id, &late.id)
+            .unwrap();
+        store
+            .mark_daily_revision_reviewed(
+                &workspace,
+                date,
+                &first.id,
+                &first.content_hash,
+                &token,
+                "Synthetic summary",
+            )
+            .unwrap();
+        store
+            .create_manual_daily_entry(&workspace, date, "Synthetic manual note", &[])
+            .unwrap();
+        assert!(
+            store
+                .mark_daily_revision_reviewed(
+                    &workspace,
+                    date,
+                    &first.id,
+                    &first.content_hash,
+                    &token,
+                    "wrong"
+                )
+                .is_err()
+        );
+        let second = store
+            .create_proposal_revision(
+                &workspace,
+                date,
+                None,
+                "advanced_markdown",
+                &serde_json::json!("New draft"),
+            )
+            .unwrap();
+        assert_ne!(first.id, second.id);
+        let settings = store
+            .save_daily_automation_settings(&workspace, false, "00:15", 7, 30, 30, 1, None)
+            .unwrap();
+        store
+            .run_retention_maintenance(&settings, Utc::now() + Duration::days(60))
+            .unwrap();
+        assert!(store.proposal_revision(&first.id).unwrap().is_some());
+        assert_eq!(
+            store
+                .reviewed_daily_revision(&workspace, date)
+                .unwrap()
+                .unwrap()["revision_id"],
+            first.id
+        );
+        assert!(
+            store
+                .mark_daily_revision_reviewed(
+                    &workspace,
+                    date,
+                    &first.id,
+                    &first.content_hash,
+                    &token,
+                    "wrong"
+                )
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn batch_skip_is_all_or_nothing_and_survives_a_rebuild() {
+        let (store, workspace, date) = freshness_fixture("batch-skip");
+        let first = store
+            .create_proposal_revision(
+                &workspace,
+                date,
+                None,
+                "advanced_markdown",
+                &serde_json::json!("Reviewed Daily"),
+            )
+            .expect("revision stores");
+        let a = event_at(&store, "codex/test", "update a");
+        let b = event_at(&store, "codex/test", "update b");
+        let note = event_at(&store, MANUAL_SOURCE, "my note");
+        let new_count = |store: &Store| {
+            store
+                .daily_overview_facts(&workspace, "UTC", &[date])
+                .unwrap()[0]
+                .new_evidence_count
+        };
+        assert_eq!(new_count(&store), 2);
+
+        // A note in the batch rejects the whole batch.
+        assert!(
+            store
+                .defer_daily_evidence_batch(
+                    &workspace,
+                    date,
+                    &first.id,
+                    &[a.id.clone(), note.id.clone()],
+                )
+                .is_err()
+        );
+        assert_eq!(new_count(&store), 2, "nothing was skipped");
+        // A stale revision is refused.
+        assert!(
+            store
+                .defer_daily_evidence_batch(&workspace, date, "stale", std::slice::from_ref(&a.id))
+                .is_err()
+        );
+
+        assert_eq!(
+            store
+                .defer_daily_evidence_batch(
+                    &workspace,
+                    date,
+                    &first.id,
+                    &[a.id.clone(), b.id.clone()],
+                )
+                .unwrap(),
+            2
+        );
+        assert_eq!(new_count(&store), 0);
+
+        // Undo brings both back, then skip b only.
+        store
+            .reopen_deferred_daily_evidence_batch(
+                &workspace,
+                date,
+                &first.id,
+                &[a.id.clone(), b.id.clone()],
+            )
+            .unwrap();
+        assert_eq!(new_count(&store), 2);
+        store
+            .defer_daily_evidence_batch(&workspace, date, &first.id, std::slice::from_ref(&b.id))
+            .unwrap();
+
+        // A rebuilt draft that includes a keeps b skipped.
+        let snapshot = store
+            .create_evidence_snapshot(&workspace, date, std::slice::from_ref(&a.id))
+            .expect("snapshot stores");
+        let second = store
+            .create_proposal_revision(
+                &workspace,
+                date,
+                Some(&snapshot.id),
+                "advanced_markdown",
+                &serde_json::json!("Updated Daily"),
+            )
+            .expect("replacement revision stores");
+        let carried = store
+            .active_daily_evidence_deferrals(&workspace, date, &second.id)
+            .unwrap();
+        assert_eq!(carried.len(), 1);
+        assert_eq!(carried[0].event_id, b.id);
+        assert_eq!(new_count(&store), 0, "skipped update does not reappear");
     }
 
     #[test]

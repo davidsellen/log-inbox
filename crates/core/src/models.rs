@@ -197,6 +197,7 @@ pub struct BackupVerification {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct WorkspaceProfile {
+    pub markdown_sync_enabled: bool,
     pub id: String,
     pub status: String,
     pub root_binding: String,
@@ -524,6 +525,8 @@ pub struct DailySourceClause {
     pub evidence_event_id: String,
 }
 
+pub const MAX_DAILY_SOURCE_FACT_CHARS: usize = 2048;
+
 /// Legacy facts have no clause map. Mapped facts must preserve the exact text,
 /// unique citations and bounds; editing text requires an explicit new fact.
 pub fn daily_source_clauses_are_valid(
@@ -550,13 +553,14 @@ pub fn daily_source_clauses_are_valid(
         .iter()
         .map(|clause| clause.evidence_event_id.as_str())
         .collect::<BTreeSet<_>>();
-    text.chars().count() <= 320
+    text.chars().count() <= MAX_DAILY_SOURCE_FACT_CHARS
         && citations.len() == evidence_event_ids.len()
         && owners.len() == clauses.len()
         && owners == citations
-        && clauses
-            .iter()
-            .all(|clause| !clause.text.trim().is_empty() && clause.text.chars().count() <= 320)
+        && clauses.iter().all(|clause| {
+            !clause.text.trim().is_empty()
+                && clause.text.chars().count() <= MAX_DAILY_SOURCE_FACT_CHARS
+        })
         && clauses
             .iter()
             .map(|clause| clause.text.as_str())

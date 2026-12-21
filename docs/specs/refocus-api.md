@@ -34,21 +34,27 @@ The host or Compose configuration mounts one Markdown workspace at `LOG_INBOX_WO
 
 ### `GET /api/v2/settings/workspace`
 
-Requires `logs:read`. Returns the configured server path, the active stable profile when present, and whether its reviewed binding still matches the mounted directory.
+Requires `logs:read`. Returns the configured server path, the active stable profile when present, and whether its reviewed binding still matches the mounted directory. The profile field `markdown_sync_enabled` records whether Daily can offer Apply. A local profile with sync off still supports Daily, Space and Time report.
 
 ### `POST /api/v2/settings/workspace/preview`
 
 Requires `settings:write` and CSRF. Validates an IANA timezone, relative daily root, supported date-token pattern, optional existing Markdown template, and link style. It rejects traversal, protected editor/Git locations, symlinks, and non-Markdown targets. The response contains the normalized settings, an example resolved destination, and a digest binding the reviewed values to the current mount. It saves nothing.
 
+First-run local setup sends `markdown_sync_enabled: false`. Preview binds this choice to the settings digest. Omitting the field preserves the current setting or uses the historical enabled default for a first profile. Local setup cannot turn off an existing Markdown destination.
+
 ### `PUT /api/v2/settings/workspace`
 
 Requires `settings:write`, CSRF, and the exact preview digest. It activates the first workspace profile or updates the active profile in place using its expected ID and timestamp, preserving the stable workspace ID. Existing days retain their frozen timezone and destination. A replaced mount or stale settings editor returns `409 Conflict` and must be reviewed again.
+
+When sync is off, Daily Apply preview, confirmation and retry return `409 Conflict`. Enabling sync requires an explicit destination preview and save with `markdown_sync_enabled: true`. Saving never applies a draft.
 
 ## Dashboard navigation and history
 
 The dashboard no longer displays a recent-day list or exposes its count setting. The existing dashboard-preference endpoint and overview limit remain supported for API compatibility; no stored preferences are deleted.
 
 `GET /api/v2/settings/dashboard` requires `logs:read` and an active reviewed workspace. Returns `{ "recent_days": 10 }` by default. `PUT` accepts the same shape with 7, 10, 14 or 30, requires `settings:write` and CSRF, and saves only workspace-scoped app preferences. Invalid values return 400; no scheduling, retention or Markdown behaviour changes. Explicit saves use last-write-wins semantics for this display-only setting.
+
+`GET /api/v2/settings/agent-connections` requires `logs:read` and a matching profile. Alongside setup instructions, `latest_report` returns the most recently received non-manual report or null. Use the event timestamp in the workspace timezone to open the corresponding day. Receiving a report does not prove that every configured agent is connected. Setup instructions refer to the ingest credential by variable name.
 
 `GET /api/v2/settings/agent-guidance` requires `logs:read` and returns the workspace's recommended metadata fields, the supported field catalog, a copyable instruction snippet, and bounded coverage grouped by source for up to 500 events from the last 30 days. Coverage is advisory; missing values never block ingestion or Daily generation. `PUT` requires `settings:write` and CSRF and saves a unique subset of supported fields to the active workspace. Log Inbox does not edit agent-local instruction files.
 
@@ -211,6 +217,45 @@ Manual-only days create a reviewable revision without an LLM. Failures after acc
 
 Requires `draft:generate`, the session cookie, an allowed Host/Origin and CSRF. Cancellation is bound to an exact attempt and date. It stops waiting for the model and prevents the cancelled attempt from publishing a revision; it cannot guarantee a remote provider stops computing. Once final persistence has begun, completion wins instead of falsely reporting cancellation. Cancelled scheduled work stays stopped until explicit retry.
 
+## Review a saved summary
+
+### `POST /api/v2/daily/{YYYY-MM-DD}/review`
+
+Requires an authenticated owner session, `review:write`, the allowed origin
+and CSRF token. Send the values returned by the latest Daily read.
+
+| Request field | Daily response field |
+|---|---|
+| `expected_revision_id` | `current_revision.id` |
+| `expected_revision_content_hash` | `current_revision.content_hash` |
+| `expected_review_projection_hash` | `review_projection_hash` |
+
+The projection hash binds the summary to its evidence choices and notes.
+A stale confirmation returns 409. Fetch the day again and let the owner
+inspect the saved summary before another confirmation. Resolve new activity
+by updating or skipping it. The review endpoint does not require Markdown
+sync, initiate Apply or authorize a file write.
+
+Daily exposes `current_revision_reviewed`, the latest `reviewed_revision`
+and its frozen `reviewed_preview_markdown`. Use the current review flag for
+the displayed revision and Apply history for file state. The day overview
+can show `reviewed` when no action remains. A newer draft does not inherit
+approval. Copy and download use `preview_markdown` without the file's
+ownership comments. Successful Apply records review during finalization.
+
+Apply clients should echo `review_projection_hash` from the Apply preview
+as `expected_review_projection_hash` alongside the revision and file guards.
+This detects changes to evidence choices even on the same saved revision.
+Existing clients may omit this field. Replaying a historical Apply does
+not retroactively review a summary.
+
+When `apply_status.can_preview_again` is true, recovery has verified a
+changed destination. Show a fresh preview and require explicit confirmation.
+Only a projection-bound confirmation for that exact file and day can
+supersede the interrupted operation. A further edit requires verification
+again. An unreadable or uncertain destination stays blocked. Superseded
+journals remain in history and cannot be retried.
+
 ## Review evidence
 
 ### `PUT /api/v2/daily/{YYYY-MM-DD}/evidence/{event_id}`
@@ -223,7 +268,11 @@ Requires `review:write` and CSRF. Body contains the exact `expected_revision_id`
 
 ### `POST|DELETE /api/v2/daily/{YYYY-MM-DD}/late-evidence/{event_id}`
 
-Requires `review:write` and CSRF. POST explicitly leaves one live event that arrived after the named current revision for later; DELETE reopens that exact deferral. Snapshot evidence cannot be deferred through this route. A deferral never deletes or marks the event reviewed, never changes candidate content, and applies only while its bound revision remains current. Replacing the revision automatically closes its deferrals.
+Requires `review:write` and CSRF. POST explicitly leaves one live event that arrived after the named current revision for later; DELETE reopens that exact deferral. Snapshot evidence cannot be deferred through this route. A deferral never deletes or marks the event reviewed, never changes candidate content, and applies only while its bound revision remains current. Replacing the revision closes its deferrals and carries active ones onto the new revision unless its snapshot includes the event.
+
+### `POST|DELETE /api/v2/daily/{YYYY-MM-DD}/late-evidence`
+
+Requires `review:write` and CSRF. Body: `{expected_revision_id, event_ids}`. POST skips every listed event in one transaction or none (owner notes, snapshot evidence, events of another day or a stale revision are refused with `409`). DELETE undoes those exact skips, also all or none. A new revision carries active skips forward for events its snapshot does not include. `GET /api/v2/daily/{date}` returns `new_event_ids`, the agent events after the current snapshot that are not skipped; the overview's `new_evidence_count` uses the same rules (owner notes excluded, same 500-event window).
 
 ### `POST /api/v2/daily/{YYYY-MM-DD}/dismiss`
 

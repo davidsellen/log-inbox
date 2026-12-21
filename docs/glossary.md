@@ -109,13 +109,25 @@ Where you see it: Daily > Daily draft; options under Draft options.
 One saved version of a draft. Editing or regenerating makes a new revision; old ones are never changed.
 Where you see it: Daily > Daily draft (for example "Generated without reference notes").
 
-**Mark as reviewed (coming)**
-Planned for days without a notes folder: confirms the draft as the day's summary without writing a file, and the time report then uses that text.
-Where you see it: nowhere yet (Daily > Daily draft, once built).
+**New updates**
+Agent reports that arrived after the day's summary was made. Your own notes never count. The day shows "N new updates" and appears under Needs attention until you add or skip them.
+Where you see it: Daily > Daily draft (top row and Review button); Needs attention.
+
+**Skip (an update)**
+Leaves a new update out of the summary so the day stops asking about it. Nothing is deleted, the summary stays as it is, and skips stay skipped when the draft is rebuilt. Undo brings it back. (Formerly "Leave for later".)
+Where you see it: Daily > Review N new updates (step 1, untick or Skip all); Activity > Choose what to include > Skip.
+
+**Mark as reviewed**
+Confirms the saved version of the summary in Log Inbox without changing a file. A new revision needs its own review. Time report prefers the last reviewed summary and keeps your edited descriptions and hours.
+Where you see it: Daily > Daily draft.
+
+**Copy summary / Download Markdown**
+Copies the saved summary to the clipboard or downloads it as a Markdown file. Preview Markdown shows the same text. These actions leave the review status and your connected notes folder unchanged.
+Where you see it: Daily > Daily draft.
 
 **Apply (only with a notes folder)**
-Writes the draft into your daily Markdown note, inside a managed block only. It starts with Review & save, shows the exact change, and only Confirm Apply writes. Needs a notes folder.
-Where you see it: Daily > Review & save > Apply to Markdown dialog; Settings > Markdown sync.
+Review & save shows the destination and the exact change to the part of the note managed by Log Inbox. Confirm Apply writes that change. A successful Apply also marks that revision as reviewed.
+Where you see it: Daily > Review & save > Apply to Markdown dialog and Settings > Markdown sync.
 
 **Context used / Reference notes (legacy, now part of Space)**
 Older Daily feature that linked names to notes and showed which notes a draft used. Space now holds this knowledge. The old screens (Reference notes, Context used) still exist in Daily/Settings.
@@ -182,6 +194,14 @@ Where you see it: the left of every page.
 **Keys**
 Four shortcuts that work on every page unless you are typing or a dialog is open: `n` jumps to the note line (it opens Daily first when you are elsewhere), `/` goes to the page search or filter, `[` and `]` step to the previous or next day (Daily) or week (Time report).
 Where you see it: footer > Keys.
+
+**First-run guide**
+A walkthrough for confirming your timezone, connecting an agent, finding its report in Daily and Space, and preparing a draft. You can skip the guide and resume it later. Example activity stays out of your records.
+Where you see it: Settings > Agents.
+
+**Local setup**
+Confirms the timezone and workspace profile Daily uses to organize your days. You can keep your records in Log Inbox without connecting a personal Markdown folder.
+Where you see it: Settings > Agents on a new installation.
 
 **Markdown sync**
 Optional. Log Inbox keeps everything itself; turn sync on only if you also want your Daily records written to a Markdown folder (for example an Obsidian vault). When it is on, Settings shows the folder and the daily file template.

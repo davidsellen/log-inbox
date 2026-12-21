@@ -1,6 +1,6 @@
 # Log Inbox
 
-Local-first software for turning selected engineering activity into reviewed daily records in an existing Markdown workspace.
+Local-first software for turning selected engineering activity into reviewed daily records with optional Markdown sync.
 
 ## Goal
 
@@ -8,7 +8,7 @@ Log Inbox is a single-owner, self-hosted pipeline:
 
 - Hosts and scripts send selected activity to the HTTP ingest API; configured coding agents can use the ingestion-only MCP tool.
 - Log Inbox keeps the redacted evidence in SQLite and prepares one structured candidate per day.
-- You add manual work, review or edit the candidate, inspect the exact Markdown change, and explicitly Apply it.
+- You add manual work and review or edit the draft. With Markdown sync enabled, inspect the exact change before you confirm Apply.
 
 Daily review is the product. Knowledge context is optional. Log Inbox is not a vault manager, a Notion clone, or an automatic recorder of everything you do.
 
@@ -26,7 +26,7 @@ existing eligible Reference note; this flow does not create new pages.
 
 The **Overview** in Settings (formerly the Dashboard) shows preparation status, recent days to review, and bounded model timing/outcome samples. Open it from Settings or `/settings?section=overview`; Daily remains the main review workflow. [Dashboard behavior](docs/specs/dashboard.md#compact-dashboard) explains inactive schedule records and comparison limits.
 
-The browser never mounts or browses a local folder. The service receives one existing Markdown workspace as a host mount; Settings only defines the daily-note convention inside it. Log Inbox writes nothing until **Confirm Apply**, and then changes only its owned managed block.
+Compose mounts a workspace on the server. You can start with the default folder and keep Daily and Space in SQLite. A personal Markdown folder is optional. Only **Confirm Apply** writes a Daily record to Markdown, and it changes only the managed block.
 
 ## Run with Docker Compose
 
@@ -37,7 +37,7 @@ The browser never mounts or browses a local folder. The service receives one exi
    openssl rand -base64 32
    ```
 
-2. Set `LOG_INBOX_OWNER_SECRET` to that value and set `LOG_INBOX_WORKSPACE_HOST_DIR` to your existing Markdown workspace.
+2. Set `LOG_INBOX_OWNER_SECRET` to that value. On a new installation, set `LOG_INBOX_API_KEYS` to a separate private ingest key. Keep `LOG_INBOX_WORKSPACE_HOST_DIR=./data/vault` for local setup, or choose an existing workspace on the server. Preserve the current keys and mount on upgrades.
 
 3. Start the stack:
 
@@ -45,13 +45,15 @@ The browser never mounts or browses a local folder. The service receives one exi
    docker compose up --build
    ```
 
-4. Open `http://127.0.0.1:8788/`, sign in, and review the timezone, Daily folder, filename pattern, and optional template. Previewing or saving Settings does not create a Markdown file.
+4. Open `http://127.0.0.1:8788/`, sign in and confirm your timezone in **Settings → Agents**. Confirming local setup saves a profile without creating a Markdown file. You can skip the guide and resume it from Agents. Daily needs a confirmed profile even if you skip the guide. Existing installations with a matching profile open as usual.
+
+5. Connect an agent and check for its first report, or explore the example without saving it. Choose **Activity list** for a draft without a model. To write Daily records to Markdown later, review the destination under **Settings → Markdown sync**. The service needs write access to that folder. If a mount changed, review its binding before continuing.
 
 The stack includes a private Ollama service and pulls `granite3.3:2b` by default. Its API is not published to the host. A first start can take several minutes while the model downloads.
 
 ## Send activity
 
-The dashboard's Settings → General → **Connect an agent** has copy-ready setup for Claude Code, Codex and scripts, with your address filled in and a connection check. The commands below are the same.
+The dashboard's Settings → Agents → **Connect an agent** has copy-ready setup for Claude Code, Codex and scripts, with your address filled in and a connection check. The commands below are the same.
 
 Codex can use the authenticated MCP endpoint without a shell command:
 
@@ -94,9 +96,10 @@ Messages up to 1 MiB and metadata up to 512 KiB are accepted after secret redact
 1. Choose the calendar date you want to review. The server resolves its exact interval using the saved timezone; changing the selector loads only that day.
 2. Add work that did not come from an agent under **My notes**. Those words remain separate and are never rewritten by the model.
 3. **Human summary (Semantic)** prepares a plain-language paragraph and up to three **Done/Pending** topics using a tested model. It retains cited source reports underneath for review. Daily selects it when a saved default model is available with any required consent. **Source reports (no model)** selects original reports without writing a recap and remains available without a model. Scheduled preparation remains source-based.
-4. Review the short recap against its supporting reports, correct it under **Edit draft**, and include or omit evidence as needed. Copy and Apply use the recap; original reports stay collapsed in Daily. You can also add a recap manually to source-based drafts. Each save creates an immutable revision in SQLite and still does not touch Markdown. A model-authored recap is an interpretation requiring review, not independent verification.
-5. Select **Review Apply** to see the current and approved managed blocks plus the exact frozen destination.
-6. Select **Confirm Apply** to write. Existing frontmatter and all content outside the Log Inbox block are preserved. Interrupted or conflicting writes remain visible and retryable.
+4. Review the short recap against its supporting reports, correct it under **Edit draft**, and include or omit evidence as needed. Copy, Download and Apply use the recap; original reports stay collapsed in Daily. You can also add a recap manually to source-based drafts. Each save creates an immutable revision in SQLite and still does not touch Markdown. A model-authored recap is an interpretation requiring review, not independent verification.
+5. Save any edits, then use **Copy summary** or **Download Markdown** to take the summary with you. **Preview Markdown** shows the exported text. Neither export marks the day reviewed.
+6. Choose **Mark as reviewed** to finish the day in Log Inbox without writing a note. Time report prefers the reviewed version, even if a newer draft is in progress. Your manual time entries, edited hours and description overrides stay intact.
+7. With Markdown sync enabled, choose **Review & save** to inspect the destination and the before/after preview. **Confirm Apply** writes just the managed block and marks that same revision reviewed on success. You can Apply a previously reviewed summary. Connecting a folder never writes earlier days automatically.
 
 If an older date was missed, select it with the date controls or find its retained work through Search history and run the same flow. Optional scheduling prepares previous-day and catch-up candidates for review; it never auto-Applies Markdown. An explicitly saved retention policy is owned by the Daily service and never by the collector.
 
@@ -132,7 +135,7 @@ The essential settings are:
 
 - `LOG_INBOX_API_KEYS`: comma-separated ingest credentials.
 - `LOG_INBOX_OWNER_SECRET`: private dashboard credential, at least 20 bytes.
-- `LOG_INBOX_WORKSPACE_HOST_DIR`: host path of the existing Markdown workspace.
+- `LOG_INBOX_WORKSPACE_HOST_DIR`: workspace directory on the host, default `./data/vault`.
 - `LOG_INBOX_WORKSPACE_DIR`: container mount path, normally `/workspace`.
 - `LOG_INBOX_ALLOWED_HOSTS` and `LOG_INBOX_ALLOWED_ORIGINS`: exact dashboard request boundaries.
 - Optional `LOG_INBOX_LLM_MASTER_KEY_FILE`: separately mounted encryption key for UI-managed provider credentials; no-key connections and environment API keys do not need it.

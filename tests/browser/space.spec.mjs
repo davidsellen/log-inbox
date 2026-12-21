@@ -1194,7 +1194,7 @@ test("Recently removed offers the previous Space until it expires", async ({
   );
   expect(calls.some((c) => c.path.includes("/snapshots/"))).toBe(false);
   await page.getByRole("button", { name: "Restore", exact: true }).click();
-  expect(
+  await expect.poll(() =>
     calls.some(
       (c) =>
         c.path === "/api/v2/space/snapshots/7/restore" && c.method === "POST",

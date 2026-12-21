@@ -380,6 +380,78 @@ button.primary:not(:disabled):hover {
   color: var(--red);
   border-color: var(--line);
 }
+/* New updates since the saved summary: one calm row, one action. */
+.updates-notice {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin: 0 0 16px;
+  padding: 12px 14px;
+  border: 1px solid #e7c77d;
+  border-radius: 8px;
+  background: #fff8e8;
+}
+.updates-list {
+  display: grid;
+  gap: 8px;
+  max-height: 50vh;
+  overflow-y: auto;
+}
+.updates-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-height: 44px;
+  padding: 8px 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  cursor: pointer;
+}
+.updates-row input {
+  width: 18px;
+  height: 18px;
+  accent-color: var(--green);
+  flex: none;
+}
+.updates-row .updates-meta {
+  flex: none;
+  width: 9rem;
+  color: var(--muted);
+  font-size: 0.85rem;
+}
+.updates-row .updates-text {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.updates-warning {
+  color: var(--amber);
+}
+.updates-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+.updates-actions-end {
+  display: flex;
+  gap: 10px;
+}
+.link-button {
+  background: transparent;
+  border-color: transparent;
+  color: var(--green);
+  font-weight: 600;
+  min-height: 44px;
+  text-decoration: underline;
+}
+.notice-action {
+  margin-left: 12px;
+  min-height: 44px;
+}
 .draft-save {
   display: flex;
   flex-wrap: wrap;
@@ -1439,4 +1511,256 @@ kbd {
 }
 .sync-form {
   min-width: 0;
+}
+
+.onboarding-guide {
+  margin: 20px 0;
+  padding: 26px;
+  border: 1px solid #aac2ac;
+  border-radius: 12px;
+  background: #f5f8f2;
+}
+.onboarding-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 16px;
+  margin-bottom: 22px;
+}
+.onboarding-guide h2 {
+  font-size: 28px;
+  line-height: 1.2;
+  margin-bottom: 16px;
+}
+.onboarding-lead {
+  font-size: 17px;
+  line-height: 1.6;
+  max-width: 760px;
+}
+.onboarding-setup {
+  max-width: 660px;
+}
+.onboarding-setup .field {
+  max-width: 400px;
+}
+.onboarding-sample {
+  background: var(--surface, #fff);
+  margin: 20px 0;
+}
+.onboarding-example {
+  border-left: 4px solid #ab843b;
+}
+@media (max-width: 600px) {
+  .onboarding-guide {
+    padding: 18px;
+  }
+  .onboarding-head {
+    align-items: flex-start;
+  }
+  .onboarding-guide h2 {
+    font-size: 24px;
+  }
+  .onboarding-guide .actions {
+    align-items: stretch;
+    flex-direction: column;
+  }
+}
+
+.onboarding-dots {
+  display: flex;
+  gap: 5px;
+}
+.onboarding-dots span {
+  width: 20px;
+  height: 5px;
+  background: #d6dfd3;
+  border-radius: 3px;
+}
+.onboarding-dots .on {
+  background: #467348;
+}
+.onboarding-head > .subtle {
+  margin-right: auto;
+}
+.onboarding-setup-active #resume-first-run,
+.onboarding-setup-active [data-settings-section="agents"] > h2,
+.onboarding-setup-active [data-settings-section="agents"] > .settings-section {
+  display: none;
+}
+.onboarding-setup-active [data-settings-section="agents"] {
+  background: transparent;
+  border: 0;
+  padding: 0;
+}
+#onboarding-page {
+  max-width: 1100px;
+}
+#onboarding-space-rail {
+  padding: 24px;
+}
+
+.onboarding-split {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 260px;
+  gap: 30px;
+}
+.onboarding-routine {
+  border-left: 1px solid #d5dfd1;
+  padding-left: 25px;
+}
+.onboarding-columns {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: 20px;
+}
+.onboarding-note {
+  border: 1px solid #d6dfd3;
+  padding: 12px;
+  color: #738275;
+  border-radius: 8px;
+}
+@media (max-width: 760px) {
+  .onboarding-split,
+  .onboarding-columns {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .onboarding-routine {
+    border-left: 0;
+    border-top: 1px solid #d5dfd1;
+    padding: 18px 0 0;
+  }
+}
+
+.onboarding-setup-active .settings-layout {
+  max-width: 1100px;
+}
+.onboarding-visible #settings-page-notice {
+  display: none;
+}
+.onboarding-guide {
+  padding: 0;
+  background: #fff;
+  overflow: hidden;
+}
+.onboarding-guide > :not(.onboarding-head) {
+  margin-left: 28px;
+  margin-right: 28px;
+}
+.onboarding-head {
+  background: #edf3e8;
+  padding: 14px 22px;
+  margin-bottom: 26px;
+}
+.onboarding-head > button {
+  border: 0;
+  background: transparent;
+  color: #637565;
+  font-size: 12px;
+  padding: 4px;
+  white-space: nowrap;
+}
+.onboarding-head .subtle {
+  font-size: 12px;
+}
+.onboarding-dots span {
+  width: 13px;
+  height: 5px;
+}
+.onboarding-split {
+  margin-bottom: 24px;
+}
+.onboarding-choice {
+  border: 1px solid #d6dfd3;
+  border-radius: 8px;
+  padding: 16px;
+  margin-top: 24px;
+  font-size: 14px;
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+}
+.onboarding-badge {
+  border-radius: 14px;
+  background: #e8f1e2;
+  color: #3e6c39;
+  padding: 3px 8px;
+  font-size: 11px;
+  font-weight: normal;
+}
+.onboarding-routine {
+  border: 0;
+  background: #f3f5ef;
+  border-radius: 10px;
+  padding: 22px;
+  align-self: start;
+}
+.onboarding-guide > .actions {
+  margin-top: 20px;
+  margin-bottom: 24px;
+}
+@media (max-width: 600px) {
+  .onboarding-guide > :not(.onboarding-head) {
+    margin-left: 18px;
+    margin-right: 18px;
+  }
+  .onboarding-head {
+    padding: 12px 14px;
+    gap: 8px;
+  }
+  .onboarding-routine {
+    padding: 18px;
+  }
+}
+
+.onboarding-visible .settings-layout {
+  max-width: 1100px;
+}
+.onboarding-visible #resume-first-run,
+.onboarding-visible [data-settings-section="agents"] > h2,
+.onboarding-visible [data-settings-section="agents"] > .settings-section {
+  display: none;
+}
+.onboarding-visible [data-settings-section="agents"] {
+  background: transparent;
+  border: 0;
+  padding: 0;
+}
+.onboarding-guide #agent-connect {
+  padding: 0;
+  border: 0;
+}
+.onboarding-guide #agent-connect .agent-connect-status {
+  display: none;
+}
+
+.review-badges {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  margin-block: 0.75rem;
+}
+.export-explanation {
+  flex-basis: 100%;
+  margin: 0.5rem 0;
+}
+#apply-review-consequence {
+  padding: 1rem;
+  border-inline-start: 3px solid var(--accent, #406b52);
+  background: var(--surface, #f3f1e8);
+}
+#previous-review pre,
+#rebuild-dialog pre,
+#revision-technical {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+@media (max-width: 600px) {
+  .draft-save .actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.5rem;
+  }
+  .draft-save .actions button {
+    flex: 1 1 9rem;
+  }
 }

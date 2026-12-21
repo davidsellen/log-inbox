@@ -77,7 +77,11 @@ fn counts_of(p: &Plan) -> DeleteCounts {
 }
 
 /// The counts the confirm step shows. Changes nothing.
-pub fn delete_for_good_preview(store: &Store, workspace: &str, node_id: i64) -> Result<DeleteCounts> {
+pub fn delete_for_good_preview(
+    store: &Store,
+    workspace: &str,
+    node_id: i64,
+) -> Result<DeleteCounts> {
     let conn = store.connect()?;
     Ok(counts_of(&plan(&conn, workspace, node_id)?))
 }
@@ -103,9 +107,8 @@ pub fn delete_for_good(
     // Tidy history that touched a page going away can no longer be undone.
     let gone: BTreeSet<i64> = p.delete_nodes.iter().copied().collect();
     let tidy = {
-        let mut s = tx.prepare(
-            "SELECT id,node_id,payload_json FROM space_tidy_log WHERE workspace_id=?1",
-        )?;
+        let mut s =
+            tx.prepare("SELECT id,node_id,payload_json FROM space_tidy_log WHERE workspace_id=?1")?;
         s.query_map(params![workspace], |r| {
             Ok((
                 r.get::<_, i64>(0)?,
@@ -125,7 +128,10 @@ pub fn delete_for_good(
     }
     tx.execute("PRAGMA defer_foreign_keys=ON", [])?;
     for id in &p.delete_nodes {
-        tx.execute("DELETE FROM space_node_revisions WHERE node_id=?1", params![id])?;
+        tx.execute(
+            "DELETE FROM space_node_revisions WHERE node_id=?1",
+            params![id],
+        )?;
         tx.execute("DELETE FROM space_aliases WHERE node_id=?1", params![id])?;
         tx.execute("DELETE FROM space_path_rules WHERE node_id=?1", params![id])?;
         tx.execute(

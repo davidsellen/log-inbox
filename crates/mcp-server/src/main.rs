@@ -9,6 +9,7 @@ use axum::{
 };
 use chrono::{DateTime, Duration, NaiveDate, NaiveTime, Utc};
 use log_inbox_core::{
+    DAILY_EVIDENCE_LIMIT,
     auth::{
         DASHBOARD_SCOPES, generate_session_credentials, hash_owner_secret, verify_owner_secret,
     },
@@ -206,6 +207,8 @@ struct DailyOverviewQuery {
 struct ApplyDailyRequest {
     expected_revision_id: String,
     expected_revision_content_hash: String,
+    #[serde(default)]
+    expected_review_projection_hash: Option<String>,
     destination_path: String,
     expected_old_block_hash: Option<String>,
     intended_new_block_hash: String,
@@ -223,11 +226,15 @@ struct DailyApplyMaterial {
     template_used: Option<String>,
     original_content: Vec<u8>,
     plan: daily_writer::ManagedBlockPlan,
+    review_projection_hash: String,
+    review_preview_markdown: String,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct WorkspaceSettingsDraft {
+    #[serde(default)]
+    markdown_sync_enabled: Option<bool>,
     timezone: String,
     daily_root: String,
     daily_pattern: String,
@@ -604,6 +611,7 @@ fn build_router(state: AppState) -> Router {
             "/api/v2/daily/{date}/manual/{entry_id}",
             delete(refocus_delete_manual_entry),
         )
+        .route("/api/v2/daily/{date}/review", post(refocus_review_daily))
         .route(
             "/api/v2/daily/{date}/dismiss",
             post(refocus_dismiss_daily).delete(refocus_reopen_daily),
@@ -619,6 +627,11 @@ fn build_router(state: AppState) -> Router {
         .route(
             "/api/v2/daily/{date}/evidence/{event_id}/metadata",
             put(refocus_save_evidence_metadata).delete(refocus_remove_evidence_metadata),
+        )
+        .route(
+            "/api/v2/daily/{date}/late-evidence",
+            post(refocus_defer_daily_evidence_batch)
+                .delete(refocus_reopen_deferred_daily_evidence_batch),
         )
         .route(
             "/api/v2/daily/{date}/late-evidence/{event_id}",
@@ -894,12 +907,18 @@ async fn refocus_agent_connections(
         .source_last_seen()
         .map_err(|error| ApiError::internal(error.to_string()))?;
     let public_ingest_url = std::env::var("LOG_INBOX_PUBLIC_INGEST_URL").ok();
-    Ok(Json(agent_setup::agent_connections(
+    let mut connections = agent_setup::agent_connections(
         &fields,
         &last_seen,
         public_ingest_url.as_deref(),
         &known_space_names(&state, &profile.id),
-    )))
+    );
+    connections["latest_report"] = state
+        .store
+        .latest_original_report()
+        .map_err(|error| ApiError::internal(error.to_string()))?
+        .unwrap_or(Value::Null);
+    Ok(Json(connections))
 }
 
 #[derive(Debug, Deserialize)]
@@ -2014,7 +2033,7 @@ async fn refocus_save_evidence_metadata(
         effective_daily_window(date, &profile, day.as_ref()).map_err(ApiError::bad_request)?;
     let events = state
         .store
-        .get_events_between(window.start_utc, window.end_utc, 500)
+        .get_events_between(window.start_utc, window.end_utc, DAILY_EVIDENCE_LIMIT)
         .map_err(|error| ApiError::internal(error.to_string()))?;
     let event = events
         .events
@@ -2100,7 +2119,7 @@ async fn refocus_remove_evidence_metadata(
         effective_daily_window(date, &profile, day.as_ref()).map_err(ApiError::bad_request)?;
     let events = state
         .store
-        .get_events_between(window.start_utc, window.end_utc, 500)
+        .get_events_between(window.start_utc, window.end_utc, DAILY_EVIDENCE_LIMIT)
         .map_err(|error| ApiError::internal(error.to_string()))?;
     if !events.events.iter().any(|event| event.id == event_id) {
         return Err(ApiError::not_found(
@@ -2834,7 +2853,7 @@ async fn refocus_save_workspace_settings(
     };
     let profile = state
         .store
-        .save_active_workspace_profile(
+        .save_active_workspace_profile_with_sync(
             workspace.root_binding(),
             &settings.timezone,
             &settings.daily_root,
@@ -2842,6 +2861,7 @@ async fn refocus_save_workspace_settings(
             settings.template_path.as_deref(),
             &settings.link_style,
             expected,
+            settings.markdown_sync_enabled.unwrap_or(true),
         )
         .map_err(|error| ApiError::conflict(error.to_string()))?;
     Ok(Json(json!({
@@ -2857,7 +2877,28 @@ fn preview_workspace_settings(
     input: WorkspaceSettingsDraft,
 ) -> Result<(WorkspaceSettingsDraft, String, String, InspectedWorkspace), ApiError> {
     let workspace = inspect_refocus_workspace(state)?;
+    let active = state
+        .store
+        .active_workspace_profile()
+        .map_err(|error| ApiError::internal(error.to_string()))?;
+    if input.markdown_sync_enabled == Some(false)
+        && active.as_ref().is_some_and(|p| p.markdown_sync_enabled)
+    {
+        return Err(ApiError::conflict(
+            "existing Markdown destinations cannot be disabled by local setup",
+        ));
+    }
     let settings = WorkspaceSettingsDraft {
+        markdown_sync_enabled: Some(
+            input.markdown_sync_enabled.unwrap_or(
+                state
+                    .store
+                    .active_workspace_profile()
+                    .map_err(|error| ApiError::internal(error.to_string()))?
+                    .map(|p| p.markdown_sync_enabled)
+                    .unwrap_or(true),
+            ),
+        ),
         timezone: input.timezone.trim().to_owned(),
         daily_root: input.daily_root.trim().trim_matches('/').to_owned(),
         daily_pattern: input.daily_pattern.trim().to_owned(),
@@ -2888,6 +2929,24 @@ fn preview_workspace_settings(
             MarkdownPathMode::MayCreate,
         )
         .map_err(|error| ApiError::bad_request(error.to_string()))?;
+    if settings.markdown_sync_enabled == Some(true)
+        && active.as_ref().is_none_or(|p| !p.markdown_sync_enabled)
+    {
+        use cap_fs_ext::DirExt;
+        use cap_primitives::fs::{AccessModes, AccessType};
+        let destination = std::path::Path::new(&destination_example);
+        let mut parent = destination.parent().unwrap_or(std::path::Path::new(""));
+        while !parent.as_os_str().is_empty() && !workspace.directory().is_dir(parent) {
+            parent = parent.parent().unwrap_or(std::path::Path::new(""));
+        }
+        let parent = if parent.as_os_str().is_empty() {
+            std::path::Path::new(".")
+        } else {
+            parent
+        };
+        workspace.directory().access(parent, AccessType::Access(AccessModes { readable: false, writable: true, executable: true }))
+            .map_err(|_| ApiError::bad_request("Markdown destination is not writable by the service. Select a writable mounted folder and preview it again; permissions and existing files have not been changed."))?;
+    }
     if let Some(template_path) = settings.template_path.as_deref() {
         workspace
             .resolve_markdown_path(
@@ -2965,6 +3024,14 @@ async fn refocus_daily_day(
     let local_date = NaiveDate::parse_from_str(&date, "%Y-%m-%d")
         .map_err(|_| ApiError::bad_request("date must use YYYY-MM-DD"))?;
     let profile = active_refocus_workspace(&state)?;
+    let review_projection_hash = state
+        .store
+        .daily_review_projection_hash(&profile.id, local_date)
+        .map_err(generation::database_error)?;
+    let reviewed_revision = state
+        .store
+        .reviewed_daily_revision(&profile.id, local_date)
+        .map_err(generation::database_error)?;
     let frozen_day = state
         .store
         .daily_day(&profile.id, local_date)
@@ -2973,7 +3040,7 @@ async fn refocus_daily_day(
         .map_err(ApiError::bad_request)?;
     let mut evidence = state
         .store
-        .get_events_between(window.start_utc, window.end_utc, 500)
+        .get_events_between(window.start_utc, window.end_utc, DAILY_EVIDENCE_LIMIT)
         .map_err(|error| ApiError::internal(error.to_string()))?;
     let owner_note_events = take_owner_notes(&mut evidence.events);
     let space_snapshot = log_inbox_core::space::snapshot(&state.store, &profile.id).ok();
@@ -3105,21 +3172,22 @@ async fn refocus_daily_day(
         .iter()
         .filter(|item| !item.available)
         .count();
-    let new_evidence_count = if current_revision.is_some() {
-        current_snapshot
-            .as_ref()
-            .map(|snapshot| {
-                live_event_ids
-                    .iter()
-                    .filter(|event_id| {
-                        !snapshot.event_ids.iter().any(|stored| stored == **event_id)
-                    })
-                    .count()
+    // Agent updates that arrived after the current revision and were not
+    // skipped. Owner notes were taken out above: they are never "new activity".
+    let new_event_ids: Vec<&str> = if current_revision.is_some() {
+        live_event_ids
+            .iter()
+            .copied()
+            .filter(|event_id| {
+                current_snapshot.as_ref().is_none_or(|snapshot| {
+                    !snapshot.event_ids.iter().any(|stored| stored == event_id)
+                })
             })
-            .unwrap_or(live_event_ids.len())
+            .collect()
     } else {
-        0
+        Vec::new()
     };
+    let new_evidence_count = new_event_ids.len();
     let apply_status = state
         .store
         .latest_apply_operation(&profile.id, local_date)
@@ -3144,6 +3212,10 @@ async fn refocus_daily_day(
         },
         "manual_entries": legacy_manual_entries,
         "owner_notes": owner_notes,
+        "review_projection_hash": review_projection_hash,
+        "current_revision_reviewed": reviewed_revision.as_ref().is_some_and(|r| r["projection_hash"].as_str()==Some(review_projection_hash.as_str()) && current_revision.as_ref().is_some_and(|c|r["revision_id"].as_str()==Some(c.id.as_str()))),
+        "reviewed_preview_markdown": reviewed_revision.as_ref().and_then(|r|r.get("preview_markdown")),
+        "reviewed_revision": reviewed_revision,
         "current_revision": current_revision,
         "revision_preparation_mode": current_revision.as_ref().map(|revision| revision_preparation_mode(&state, &revision.id)).transpose()?,
         "revision_reference_mode": current_context_snapshot.as_ref().and_then(|snapshot| snapshot.payload.get("reference_mode")).and_then(Value::as_str).unwrap_or("configured"),
@@ -3153,6 +3225,7 @@ async fn refocus_daily_day(
         "active_late_evidence_deferrals": active_deferrals,
         "candidate_freshness": candidate_freshness,
         "new_evidence_count": new_evidence_count,
+        "new_event_ids": new_event_ids,
         "expired_evidence_count": expired_evidence_count,
         "evidence_complete": expired_evidence_count == 0,
         "preview_markdown": preview_markdown,
@@ -3681,6 +3754,25 @@ async fn refocus_daily_overview(
         {
             continue;
         }
+        let reviewed = state
+            .store
+            .reviewed_daily_revision(&profile.id, facts.local_date)
+            .map_err(generation::database_error)?;
+        let projection = if reviewed.is_some() {
+            state
+                .store
+                .daily_review_projection_hash(&profile.id, facts.local_date)
+                .map_err(generation::database_error)?
+        } else {
+            String::new()
+        };
+        let current_reviewed = reviewed.as_ref().is_some_and(|r| {
+            r["projection_hash"].as_str() == Some(projection.as_str())
+                && facts
+                    .revision
+                    .as_ref()
+                    .is_some_and(|c| r["revision_id"].as_str() == Some(c.id.as_str()))
+        });
         let status = daily_overview_status(
             facts.local_date,
             today,
@@ -3692,7 +3784,13 @@ async fn refocus_daily_overview(
             facts.manual_entry_count > 0,
             facts.new_evidence_count > 0 || facts.manual_entries_changed,
         );
+        let status = if current_reviewed && status == "in_review" {
+            "reviewed"
+        } else {
+            status
+        };
         days.push(json!({
+            "current_revision_reviewed": current_reviewed,
             "local_date": facts.local_date,
             "status": status,
             "event_count": facts.event_count,
@@ -3867,6 +3965,7 @@ async fn refocus_daily_apply_preview(
         "destination_path": material.day.destination_path,
         "revision_id": material.revision.id,
         "revision_content_hash": material.revision.content_hash,
+        "review_projection_hash": material.review_projection_hash,
         "block_id": material.day.block_id,
         "will_create_note": !material.target_exists,
         "template_used": material.template_used,
@@ -3888,9 +3987,23 @@ async fn refocus_daily_apply(
 ) -> Result<Json<Value>, ApiError> {
     authorize_refocus(&state, &headers, "vault:write", true)?;
     require_cutover_for_daily_mutation(&state)?;
+    if !active_refocus_workspace(&state)?.markdown_sync_enabled {
+        return Err(ApiError::conflict("Markdown sync is off"));
+    }
     let local_date = NaiveDate::parse_from_str(&date, "%Y-%m-%d")
         .map_err(|_| ApiError::bad_request("date must use YYYY-MM-DD"))?;
     let profile = active_refocus_workspace(&state)?;
+    if let Some(expected) = input.expected_review_projection_hash.as_deref() {
+        let current = state
+            .store
+            .daily_review_projection_hash(&profile.id, local_date)
+            .map_err(generation::database_error)?;
+        if expected != current {
+            return Err(ApiError::conflict(
+                "Daily review projection changed; preview Apply again",
+            ));
+        }
+    }
     let operation_id = apply_operation_id(&profile.id, local_date, &input);
     let _guard = state
         .apply_lock
@@ -3900,11 +4013,31 @@ async fn refocus_daily_apply(
         .store
         .apply_operation(&operation_id)
         .map_err(|error| ApiError::internal(error.to_string()))?;
+    if existing_operation.as_ref().is_some_and(|op| {
+        op.failure_reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains("; superseded by explicitly confirmed Apply "))
+    }) {
+        return Err(ApiError::conflict(
+            "this Apply journal was superseded; reload and use the newer confirmed operation",
+        ));
+    }
     if let Some(operation) = existing_operation
         .as_ref()
         .filter(|operation| operation.state == "finalized")
     {
         validate_apply_operation_approval(operation, &input)?;
+        if let Some(expected) = input.expected_review_projection_hash.as_deref() {
+            state
+                .store
+                .validate_daily_review_replay(
+                    &profile.id,
+                    local_date,
+                    &input.expected_revision_id,
+                    expected,
+                )
+                .map_err(|error| ApiError::conflict(error.to_string()))?;
+        }
         cleanup_applied_pending_proposals(&state, operation);
         return Ok(Json(json!({
             "operation": public_apply_operation(operation),
@@ -3935,27 +4068,37 @@ async fn refocus_daily_apply(
             }
             state
                 .store
-                .prepare_apply_operation(&PrepareApplyOperation {
-                    id: operation_id.clone(),
-                    workspace_id: material.profile.id.clone(),
-                    local_date,
-                    revision_id: material.revision.id.clone(),
-                    revision_content_hash: material.revision.content_hash.clone(),
-                    destination_path: material.day.destination_path.clone(),
-                    expected_old_block_hash: material.plan.expected_old_block_hash.clone(),
-                    intended_new_block_hash: material.plan.intended_new_block_hash.clone(),
-                    expected_target_exists: material.target_exists,
-                    expected_original_content_hash: daily_writer::digest(
-                        &material.original_content,
-                    ),
-                    intended_updated_content_hash: daily_writer::digest(
-                        &material.plan.updated_content,
-                    ),
-                    temporary_name: daily_writer::temporary_name(&material.target, &operation_id)
+                .prepare_apply_operation_with_review_and_conflict_resolution(
+                    &PrepareApplyOperation {
+                        id: operation_id.clone(),
+                        workspace_id: material.profile.id.clone(),
+                        local_date,
+                        revision_id: material.revision.id.clone(),
+                        revision_content_hash: material.revision.content_hash.clone(),
+                        destination_path: material.day.destination_path.clone(),
+                        expected_old_block_hash: material.plan.expected_old_block_hash.clone(),
+                        intended_new_block_hash: material.plan.intended_new_block_hash.clone(),
+                        expected_target_exists: material.target_exists,
+                        expected_original_content_hash: daily_writer::digest(
+                            &material.original_content,
+                        ),
+                        intended_updated_content_hash: daily_writer::digest(
+                            &material.plan.updated_content,
+                        ),
+                        temporary_name: daily_writer::temporary_name(
+                            &material.target,
+                            &operation_id,
+                        )
                         .map_err(|error| ApiError::internal(error.to_string()))?,
-                    recovery_payload: Some(material.original_content.clone()),
-                    recovery_path: None,
-                })
+                        recovery_payload: Some(material.original_content.clone()),
+                        recovery_path: None,
+                    },
+                    Some((
+                        &material.review_projection_hash,
+                        &material.review_preview_markdown,
+                    )),
+                    input.expected_review_projection_hash.is_some(),
+                )
                 .map_err(|error| ApiError::conflict(error.to_string()))?
         }
     };
@@ -3971,10 +4114,11 @@ fn public_apply_operation(operation: &ApplyOperation) -> Value {
     json!({
         "id": operation.id,
         "state": operation.state,
-        "failure_reason": operation.failure_reason,
+        "failure_reason": operation.failure_reason.as_deref().map(|reason| if reason.contains("; superseded by explicitly confirmed Apply ") {"Superseded by a newer confirmed Apply."} else if reason.starts_with("verified_conflict:") {"The saved file changed. Review a fresh preview before confirming Apply."} else {reason}),
         "created_at": operation.created_at,
         "updated_at": operation.updated_at,
-        "can_retry": matches!(operation.state.as_str(), "failed" | "reconciliation_required" | "prepared" | "writing" | "written")
+        "can_preview_again": operation.state=="reconciliation_required" && operation.failure_reason.as_deref().is_some_and(|reason|reason.starts_with("verified_conflict:")),
+        "can_retry": !operation.failure_reason.as_deref().is_some_and(|reason|reason.contains("; superseded by explicitly confirmed Apply ")) && matches!(operation.state.as_str(), "failed" | "reconciliation_required" | "prepared" | "writing" | "written")
     })
 }
 
@@ -4013,6 +4157,9 @@ async fn refocus_retry_daily_apply(
 ) -> Result<Json<Value>, ApiError> {
     authorize_refocus(&state, &headers, "vault:write", true)?;
     require_cutover_for_daily_mutation(&state)?;
+    if !active_refocus_workspace(&state)?.markdown_sync_enabled {
+        return Err(ApiError::conflict("Markdown sync is off"));
+    }
     let local_date = NaiveDate::parse_from_str(&date, "%Y-%m-%d")
         .map_err(|_| ApiError::bad_request("date must use YYYY-MM-DD"))?;
     let (profile, workspace) = active_refocus_context(&state)?;
@@ -4027,6 +4174,15 @@ async fn refocus_retry_daily_apply(
         .ok_or_else(|| ApiError::not_found("Apply operation was not found"))?;
     if operation.workspace_id != profile.id || operation.local_date != local_date {
         return Err(ApiError::not_found("Apply operation was not found"));
+    }
+    if operation
+        .failure_reason
+        .as_deref()
+        .is_some_and(|reason| reason.contains("; superseded by explicitly confirmed Apply "))
+    {
+        return Err(ApiError::conflict(
+            "this Apply journal was superseded by a fresh confirmed preview; inspect the newer operation",
+        ));
     }
     if operation.state == "finalized" {
         return Ok(Json(
@@ -4069,6 +4225,10 @@ fn apply_operation_id(
         input.expected_original_content_hash,
         input.expected_updated_content_hash
     );
+    let identity = match input.expected_review_projection_hash.as_deref() {
+        Some(projection) => format!("review-projection-v1\0{identity}\0{projection}"),
+        None => identity,
+    };
     format!("apply_{}", daily_writer::digest(identity.as_bytes()))
 }
 
@@ -4098,7 +4258,11 @@ fn validate_apply_material_approval(
     material: &DailyApplyMaterial,
     input: &ApplyDailyRequest,
 ) -> Result<(), ApiError> {
-    if material.revision.id != input.expected_revision_id
+    if input
+        .expected_review_projection_hash
+        .as_deref()
+        .is_some_and(|expected| expected != material.review_projection_hash)
+        || material.revision.id != input.expected_revision_id
         || material.revision.content_hash != input.expected_revision_content_hash
         || material.day.destination_path != input.destination_path
         || material.plan.intended_new_block_hash != input.intended_new_block_hash
@@ -4451,7 +4615,15 @@ fn recover_daily_apply(
             &operation.id,
             &operation.state,
             "reconciliation_required",
-            Some("startup recovery found a Daily target that differs from its exact journal identity"),
+            Some(&if current.is_some()
+                && current_hash != expected_original_content_hash
+                && current_hash != intended_updated_content_hash
+            {
+                format!("verified_conflict:{current_hash}")
+            } else {
+                "startup recovery found a Daily target that differs from its exact journal identity"
+                    .to_owned()
+            }),
         )?;
         return Ok(());
     }
@@ -4575,6 +4747,15 @@ fn daily_apply_material(
     local_date: NaiveDate,
 ) -> Result<DailyApplyMaterial, ApiError> {
     let (profile, workspace) = active_refocus_context(state)?;
+    let review_projection_hash = state
+        .store
+        .daily_review_projection_hash(&profile.id, local_date)
+        .map_err(generation::database_error)?;
+    if !profile.markdown_sync_enabled {
+        return Err(ApiError::conflict(
+            "Markdown sync is off; explicitly preview and save a destination in Settings first",
+        ));
+    }
     let day = state
         .store
         .daily_day(&profile.id, local_date)
@@ -4615,7 +4796,7 @@ fn daily_apply_material(
     };
     let mut live = state
         .store
-        .get_events_between(day.start_utc, day.end_utc, 500)
+        .get_events_between(day.start_utc, day.end_utc, DAILY_EVIDENCE_LIMIT)
         .map_err(|error| ApiError::internal(error.to_string()))?;
     take_owner_notes(&mut live.events);
     if live.truncated {
@@ -4666,6 +4847,8 @@ fn daily_apply_material(
         .map_err(|error| ApiError::internal(format!("reading Daily target failed: {error}")))?;
     let target_exists = original.is_some();
     let original_content = original.unwrap_or_default();
+    let markdown =
+        llm::render_daily_revision_preview(&content, &manual_entries, &snapshot_evidence);
     let (initial_content, template_used) = if target_exists {
         (original_content.as_slice(), None)
     } else if day.template_revision.as_deref() == Some("none") {
@@ -4691,7 +4874,7 @@ fn daily_apply_material(
         let plan = daily_writer::plan_managed_block(
             Some(rendered_template.as_bytes()),
             &day.block_id,
-            &llm::render_daily_revision_preview(&content, &manual_entries, &snapshot_evidence),
+            &markdown,
             &format!("Daily log {local_date}"),
         )
         .map_err(ApiError::conflict)?;
@@ -4704,14 +4887,14 @@ fn daily_apply_material(
             template_used: Some(template.template_path),
             original_content,
             plan,
+            review_projection_hash,
+            review_preview_markdown: markdown,
         });
     } else {
         return Err(ApiError::conflict(
             "this legacy Daily record has no frozen template choice; regenerate it before Apply",
         ));
     };
-    let markdown =
-        llm::render_daily_revision_preview(&content, &manual_entries, &snapshot_evidence);
     let plan = daily_writer::plan_managed_block(
         Some(initial_content),
         &day.block_id,
@@ -4728,6 +4911,8 @@ fn daily_apply_material(
         template_used,
         original_content,
         plan,
+        review_projection_hash,
+        review_preview_markdown: markdown,
     })
 }
 
@@ -4877,7 +5062,7 @@ fn create_activity_record(state: &AppState, date: NaiveDate) -> Result<ProposalR
     ensure_refocus_daily_day(state, &profile, &workspace, date, &window.destination_path)?;
     let mut evidence = state
         .store
-        .get_events_between(window.start_utc, window.end_utc, 500)
+        .get_events_between(window.start_utc, window.end_utc, DAILY_EVIDENCE_LIMIT)
         .map_err(generation::database_error)?;
     take_owner_notes(&mut evidence.events);
     state
@@ -5534,7 +5719,7 @@ async fn generate_daily_candidate_inner(
     )?;
     let mut evidence = state
         .store
-        .get_events_between(window.start_utc, window.end_utc, 500)
+        .get_events_between(window.start_utc, window.end_utc, DAILY_EVIDENCE_LIMIT)
         .map_err(|error| ApiError::internal(error.to_string()))?;
     // Notes typed in by the owner feed the draft as "My notes", not as evidence.
     take_owner_notes(&mut evidence.events);
@@ -6151,6 +6336,138 @@ async fn refocus_reopen_deferred_daily_evidence(
         )
         .map_err(|error| ApiError::conflict(error.to_string()))?;
     Ok(Json(json!({ "deferral": deferral })))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LateEvidenceBatchRequest {
+    expected_revision_id: String,
+    event_ids: Vec<String>,
+}
+
+/// Skip several new updates in one step; all succeed or none do.
+async fn refocus_defer_daily_evidence_batch(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxumPath(date): AxumPath<String>,
+    Json(input): Json<LateEvidenceBatchRequest>,
+) -> Result<Json<Value>, ApiError> {
+    authorize_refocus(&state, &headers, "review:write", true)?;
+    require_cutover_for_daily_mutation(&state)?;
+    let local_date = NaiveDate::parse_from_str(&date, "%Y-%m-%d")
+        .map_err(|_| ApiError::bad_request("date must use YYYY-MM-DD"))?;
+    let profile = active_refocus_workspace(&state)?;
+    let skipped = state
+        .store
+        .defer_daily_evidence_batch(
+            &profile.id,
+            local_date,
+            &input.expected_revision_id,
+            &input.event_ids,
+        )
+        .map_err(|error| ApiError::conflict(error.to_string()))?;
+    Ok(Json(json!({ "skipped": skipped })))
+}
+
+/// Undo a batch skip.
+async fn refocus_reopen_deferred_daily_evidence_batch(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxumPath(date): AxumPath<String>,
+    Json(input): Json<LateEvidenceBatchRequest>,
+) -> Result<Json<Value>, ApiError> {
+    authorize_refocus(&state, &headers, "review:write", true)?;
+    require_cutover_for_daily_mutation(&state)?;
+    let local_date = NaiveDate::parse_from_str(&date, "%Y-%m-%d")
+        .map_err(|_| ApiError::bad_request("date must use YYYY-MM-DD"))?;
+    let profile = active_refocus_workspace(&state)?;
+    let reopened = state
+        .store
+        .reopen_deferred_daily_evidence_batch(
+            &profile.id,
+            local_date,
+            &input.expected_revision_id,
+            &input.event_ids,
+        )
+        .map_err(|error| ApiError::conflict(error.to_string()))?;
+    Ok(Json(json!({ "reopened": reopened })))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReviewDailyRequest {
+    expected_revision_id: String,
+    expected_revision_content_hash: String,
+    expected_review_projection_hash: String,
+}
+
+// Read the projection token before rendering; a concurrent mutation makes the
+// transactional save reject rather than approve different visible content.
+fn daily_review_material(
+    state: &AppState,
+    workspace: &str,
+    date: NaiveDate,
+) -> Result<(String, ProposalRevision, String), ApiError> {
+    let projection = state
+        .store
+        .daily_review_projection_hash(workspace, date)
+        .map_err(generation::database_error)?;
+    let revision = state
+        .store
+        .current_proposal_revision(workspace, date)
+        .map_err(generation::database_error)?
+        .ok_or_else(|| ApiError::conflict("save a Daily summary before reviewing"))?;
+    let content = serde_json::from_value::<DailyRevisionContent>(revision.content.clone())
+        .map_err(|e| ApiError::conflict(e.to_string()))?;
+    let notes = state
+        .store
+        .manual_daily_entries(workspace, date)
+        .map_err(generation::database_error)?;
+    let evidence = match revision.snapshot_id.as_deref() {
+        Some(id) => state
+            .store
+            .snapshot_evidence(id)
+            .map_err(generation::database_error)?,
+        None => Vec::new(),
+    };
+    let markdown = llm::render_daily_revision_preview(&content, &notes, &evidence);
+    Ok((projection, revision, markdown))
+}
+
+async fn refocus_review_daily(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxumPath(date): AxumPath<String>,
+    Json(input): Json<ReviewDailyRequest>,
+) -> Result<Json<Value>, ApiError> {
+    authorize_refocus(&state, &headers, "review:write", true)?;
+    require_cutover_for_daily_mutation(&state)?;
+    let date = NaiveDate::parse_from_str(&date, "%Y-%m-%d")
+        .map_err(|_| ApiError::bad_request("date must use YYYY-MM-DD"))?;
+    let profile = active_refocus_workspace(&state)?;
+    let (projection, revision, markdown) = daily_review_material(&state, &profile.id, date)?;
+    if projection != input.expected_review_projection_hash
+        || revision.id != input.expected_revision_id
+        || revision.content_hash != input.expected_revision_content_hash
+    {
+        return Err(ApiError::conflict(
+            "Daily summary changed; reload before reviewing",
+        ));
+    }
+    state
+        .store
+        .mark_daily_revision_reviewed(
+            &profile.id,
+            date,
+            &revision.id,
+            &revision.content_hash,
+            &projection,
+            &markdown,
+        )
+        .map_err(|e| ApiError::conflict(e.to_string()))?;
+    Ok(Json(
+        json!({"reviewed_revision":state.store.reviewed_daily_revision(&profile.id,date).map_err(generation::database_error)?}),
+    ))
 }
 
 async fn refocus_dismiss_daily(
@@ -8524,8 +8841,147 @@ mod knowledge_destination_tests {
     }
 
     #[tokio::test]
+    async fn retained_content_overflow_preserves_draft_before_either_mode_requests_inference() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let requests = Arc::new(AtomicUsize::new(0));
+        let captured = requests.clone();
+        let model = Router::new().route(
+            "/chat/completions",
+            post(move || {
+                captured.fetch_add(1, Ordering::SeqCst);
+                async { StatusCode::INTERNAL_SERVER_ERROR }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (mut state, profile, date) = generation_test_state();
+        // Preparing this much evidence is slow in a debug build under load.
+        state.llm_config = Some(
+            llm::LlmConfig::for_test(&format!("http://{}", listener.local_addr().unwrap()))
+                .with_test_timeout(120),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, model).await.unwrap() });
+        let guard = state
+            .daily_generation_lock
+            .clone()
+            .try_lock_owned()
+            .unwrap();
+        let (mut attempt, _) = generation::begin(&state, date, "manual").unwrap();
+        attempt.preparation_mode = llm::PreparationMode::SourceBased;
+        let previous = generation::run(&state, date, false, None, attempt, guard)
+            .await
+            .unwrap();
+        for index in 0..260 {
+            state
+                .store
+                .insert_event(log_inbox_core::models::LogEventInput {
+                    timestamp: Some(
+                        date.and_hms_opt(12, 0, 0).unwrap().and_utc() + Duration::seconds(index),
+                    ),
+                    source: "codex/test".into(),
+                    level: None,
+                    message: "x".repeat(1024),
+                    metadata: Some(
+                        serde_json::from_value(json!({"repo":"alpha","task_id":"retained"}))
+                            .unwrap(),
+                    ),
+                    fingerprint: None,
+                })
+                .unwrap();
+        }
+        for mode in [
+            llm::PreparationMode::SourceBased,
+            llm::PreparationMode::Semantic,
+        ] {
+            let guard = state
+                .daily_generation_lock
+                .clone()
+                .try_lock_owned()
+                .unwrap();
+            let (mut attempt, _) = generation::begin(&state, date, "manual").unwrap();
+            attempt.preparation_mode = mode;
+            let error = generation::run(&state, date, true, None, attempt, guard)
+                .await
+                .unwrap_err();
+            assert_eq!(error.failure_code, Some("source_evidence_unrepresentable"));
+            assert_eq!(
+                state
+                    .store
+                    .current_proposal_revision(&profile.id, date)
+                    .unwrap()
+                    .unwrap()
+                    .id,
+                previous.id
+            );
+            let attempt = state
+                .store
+                .latest_generation_attempt(&profile.id, date)
+                .unwrap()
+                .unwrap();
+            assert_eq!(attempt["failure_code"], "source_evidence_unrepresentable");
+        }
+        assert_eq!(requests.load(Ordering::SeqCst), 0);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn source_limit_failure_preserves_previous_draft_and_records_source_recovery() {
+        let (state, profile, date) = generation_test_state();
+        let guard = state
+            .daily_generation_lock
+            .clone()
+            .try_lock_owned()
+            .unwrap();
+        let (mut attempt, _) = generation::begin(&state, date, "manual").unwrap();
+        attempt.preparation_mode = llm::PreparationMode::SourceBased;
+        let previous = generation::run(&state, date, false, None, attempt, guard)
+            .await
+            .unwrap();
+        state
+            .store
+            .insert_event(log_inbox_core::models::LogEventInput {
+                timestamp: Some("2026-09-09T12:00:00Z".parse().unwrap()),
+                source: "codex/test".into(),
+                level: None,
+                message: format!(
+                    "Short report. {} but acceptance remains pending",
+                    "界".repeat(1025)
+                ),
+                metadata: None,
+                fingerprint: None,
+            })
+            .unwrap();
+        let guard = state
+            .daily_generation_lock
+            .clone()
+            .try_lock_owned()
+            .unwrap();
+        let (mut attempt, _) = generation::begin(&state, date, "manual").unwrap();
+        attempt.preparation_mode = llm::PreparationMode::SourceBased;
+        let error = generation::run(&state, date, true, None, attempt, guard)
+            .await
+            .unwrap_err();
+        assert_eq!(error.failure_code, Some("source_evidence_unrepresentable"));
+        let attempt = state
+            .store
+            .latest_generation_attempt(&profile.id, date)
+            .unwrap()
+            .unwrap();
+        assert_eq!(attempt["failure_code"], "source_evidence_unrepresentable");
+        assert_eq!(attempt["state"], "failed");
+        assert_eq!(
+            state
+                .store
+                .current_proposal_revision(&profile.id, date)
+                .unwrap()
+                .unwrap()
+                .id,
+            previous.id
+        );
+    }
+
+    #[tokio::test]
     async fn packed_source_clauses_follow_evidence_review_through_apply_and_restart() {
-        const ALPHA: &str = "Alpha validation passed.";
+        const ALPHA: &str = "Alpha validation passed with complete local verification for the explicitly described synthetic investigation scope and with every reported qualification retained because this long source report must survive review and exclusion without being clipped or paraphrased even when it exceeds the previous short fact limit but this report does not establish provider acceptance and the broader live validation gate remains pending.";
         const BETA: &str = "Beta validation passed.";
         for disposition in ["omit", "duplicate_of", "superseded_by"] {
             let (mut state, profile, date) = generation_test_state();
@@ -8628,6 +9084,18 @@ mod knowledge_destination_tests {
                     .contains(ALPHA)
             );
             assert!(initial["preview_markdown"].as_str().unwrap().contains(BETA));
+            let stale_preview = response_json(
+                json_response(
+                    app.clone(),
+                    "GET",
+                    &format!("{uri}/apply-preview"),
+                    json!({}),
+                    Some(&cookie),
+                    None,
+                )
+                .await,
+            )
+            .await;
             let related = if disposition == "omit" {
                 Value::Null
             } else {
@@ -8641,6 +9109,25 @@ mod knowledge_destination_tests {
                 json_response(app.clone(), "GET", &uri, json!({}), Some(&cookie), None).await,
             )
             .await;
+            assert_eq!(
+                reviewed["current_revision"]["id"],
+                initial["current_revision"]["id"]
+            );
+            let stale_approval = json!({"expected_revision_id":stale_preview["revision_id"],"expected_revision_content_hash":stale_preview["revision_content_hash"],"expected_review_projection_hash":stale_preview["review_projection_hash"],"destination_path":stale_preview["destination_path"],"expected_old_block_hash":stale_preview["expected_old_block_hash"],"intended_new_block_hash":stale_preview["intended_new_block_hash"],"expected_target_exists":stale_preview["expected_target_exists"],"expected_original_content_hash":stale_preview["expected_original_content_hash"],"expected_updated_content_hash":stale_preview["updated_content_hash"]});
+            let rejected = json_response(
+                app.clone(),
+                "POST",
+                &format!("{uri}/apply"),
+                stale_approval,
+                Some(&cookie),
+                Some(csrf),
+            )
+            .await;
+            assert_eq!(
+                rejected.status(),
+                StatusCode::CONFLICT,
+                "same-revision disposition changes require fresh Apply approval"
+            );
             // Copy uses this exact server-returned preview_markdown value.
             let copy_markdown = reviewed["preview_markdown"].as_str().unwrap();
             assert!(
@@ -8666,7 +9153,7 @@ mod knowledge_destination_tests {
             assert!(!preview["next_block"].as_str().unwrap().contains(ALPHA));
             assert!(preview["next_block"].as_str().unwrap().contains(BETA));
             let response = json_response(app, "POST", &format!("{uri}/apply"), json!({
-                "expected_revision_id":preview["revision_id"], "expected_revision_content_hash":preview["revision_content_hash"],
+                "expected_revision_id":preview["revision_id"], "expected_review_projection_hash":preview["review_projection_hash"], "expected_revision_content_hash":preview["revision_content_hash"],
                 "destination_path":preview["destination_path"], "expected_old_block_hash":preview["expected_old_block_hash"],
                 "intended_new_block_hash":preview["intended_new_block_hash"], "expected_target_exists":preview["expected_target_exists"],
                 "expected_original_content_hash":preview["expected_original_content_hash"], "expected_updated_content_hash":preview["updated_content_hash"]
@@ -9172,6 +9659,143 @@ mod knowledge_destination_tests {
                 .as_str()
                 .unwrap()
                 .starts_with("csrf_")
+        );
+    }
+
+    #[tokio::test]
+    async fn local_setup_persists_sync_choice_and_requires_explicit_opt_in() {
+        let state = test_state();
+        let credentials = generate_session_credentials();
+        state
+            .store
+            .create_dashboard_session(
+                &credentials,
+                &[
+                    "logs:read".into(),
+                    "settings:write".into(),
+                    "vault:write".into(),
+                ],
+                Utc::now(),
+                Duration::hours(1),
+                Duration::hours(1),
+            )
+            .unwrap();
+        let cookie = format!("log_inbox_session={}", credentials.session_token);
+        let app = build_router(state.clone());
+        let draft = json!({"timezone":"Europe/Stockholm","daily_root":"Work Log","daily_pattern":"{date}.md","template_path":null,"link_style":"markdown","markdown_sync_enabled":false});
+        let preview = response_json(
+            json_response(
+                app.clone(),
+                "POST",
+                "/api/v2/settings/workspace/preview",
+                draft,
+                Some(&cookie),
+                Some(&credentials.csrf_token),
+            )
+            .await,
+        )
+        .await;
+        assert!(
+            state.store.active_workspace_profile().unwrap().is_none(),
+            "preview never saves"
+        );
+        let save = json!({"settings":preview["settings"],"preview_digest":preview["preview_digest"],"expected_profile_id":null,"expected_updated_at":null});
+        let response = json_response(
+            app.clone(),
+            "PUT",
+            "/api/v2/settings/workspace",
+            save.clone(),
+            Some(&cookie),
+            Some(&credentials.csrf_token),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let first = state.store.active_workspace_profile().unwrap().unwrap();
+        assert!(!first.markdown_sync_enabled);
+        assert_eq!(
+            std::fs::read_dir(state.workspace.canonical_root())
+                .unwrap()
+                .count(),
+            0,
+            "local setup creates no Markdown files"
+        );
+        assert_eq!(
+            json_response(
+                app.clone(),
+                "PUT",
+                "/api/v2/settings/workspace",
+                save,
+                Some(&cookie),
+                Some(&credentials.csrf_token)
+            )
+            .await
+            .status(),
+            StatusCode::CONFLICT,
+            "concurrent initial setup cannot overwrite"
+        );
+        assert!(
+            daily_apply_material(&state, NaiveDate::from_ymd_opt(2026, 12, 15).unwrap()).is_err()
+        );
+        let omitted = json!({"timezone":"UTC","daily_root":"Work Log","daily_pattern":"{date}.md","template_path":null,"link_style":"markdown"});
+        let preview = response_json(
+            json_response(
+                app.clone(),
+                "POST",
+                "/api/v2/settings/workspace/preview",
+                omitted,
+                Some(&cookie),
+                Some(&credentials.csrf_token),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(
+            preview["settings"]["markdown_sync_enabled"], false,
+            "legacy omitted flag preserves off"
+        );
+        let saved = json_response(app.clone(),"PUT","/api/v2/settings/workspace",json!({"settings":preview["settings"],"preview_digest":preview["preview_digest"],"expected_profile_id":first.id,"expected_updated_at":first.updated_at}),Some(&cookie),Some(&credentials.csrf_token)).await;
+        assert_eq!(saved.status(), StatusCode::OK);
+        let current = state.store.active_workspace_profile().unwrap().unwrap();
+        assert!(!current.markdown_sync_enabled);
+        let mut opt_in = preview["settings"].clone();
+        opt_in["markdown_sync_enabled"] = json!(true);
+        let preview = response_json(
+            json_response(
+                app.clone(),
+                "POST",
+                "/api/v2/settings/workspace/preview",
+                opt_in,
+                Some(&cookie),
+                Some(&credentials.csrf_token),
+            )
+            .await,
+        )
+        .await;
+        let saved = json_response(app.clone(),"PUT","/api/v2/settings/workspace",json!({"settings":preview["settings"],"preview_digest":preview["preview_digest"],"expected_profile_id":current.id,"expected_updated_at":current.updated_at}),Some(&cookie),Some(&credentials.csrf_token)).await;
+        assert_eq!(saved.status(), StatusCode::OK);
+        assert!(
+            state
+                .store
+                .active_workspace_profile()
+                .unwrap()
+                .unwrap()
+                .markdown_sync_enabled
+        );
+        let mut off = preview["settings"].clone();
+        off["markdown_sync_enabled"] = json!(false);
+        assert_eq!(
+            json_response(
+                app,
+                "POST",
+                "/api/v2/settings/workspace/preview",
+                off,
+                Some(&cookie),
+                Some(&credentials.csrf_token)
+            )
+            .await
+            .status(),
+            StatusCode::CONFLICT,
+            "existing destination cannot be disabled or strand Apply recovery"
         );
     }
 
@@ -11561,6 +12185,29 @@ mod knowledge_destination_tests {
         }
     }
 
+    #[test]
+    fn apply_identity_separates_projection_approval_from_legacy_and_other_projections() {
+        let base = json!({"expected_revision_id":"revision_synthetic","expected_revision_content_hash":"a","destination_path":"Synthetic.md","expected_old_block_hash":null,"intended_new_block_hash":"b","expected_target_exists":false,"expected_original_content_hash":"c","expected_updated_content_hash":"d"});
+        let legacy: ApplyDailyRequest = serde_json::from_value(base.clone()).unwrap();
+        let date = NaiveDate::from_ymd_opt(2026, 9, 9).unwrap();
+        let legacy_id = apply_operation_id("synthetic", date, &legacy);
+        let mut a = base.clone();
+        a["expected_review_projection_hash"] = json!("projection-a");
+        let a: ApplyDailyRequest = serde_json::from_value(a).unwrap();
+        let mut b = base;
+        b["expected_review_projection_hash"] = json!("projection-b");
+        let b: ApplyDailyRequest = serde_json::from_value(b).unwrap();
+        assert_ne!(legacy_id, apply_operation_id("synthetic", date, &a));
+        assert_ne!(
+            apply_operation_id("synthetic", date, &a),
+            apply_operation_id("synthetic", date, &b)
+        );
+        assert_eq!(
+            apply_operation_id("synthetic", date, &a),
+            apply_operation_id("synthetic", date, &a)
+        );
+    }
+
     #[tokio::test]
     async fn apply_preview_is_exact_read_only_and_rejects_stale_manual_evidence() {
         let state = test_state();
@@ -11671,6 +12318,7 @@ mod knowledge_destination_tests {
 
         let approval = json!({
             "expected_revision_id": apply_preview["revision_id"],
+            "expected_review_projection_hash": apply_preview["review_projection_hash"],
             "expected_revision_content_hash": apply_preview["revision_content_hash"],
             "destination_path": apply_preview["destination_path"],
             "expected_old_block_hash": apply_preview["expected_old_block_hash"],
@@ -11679,6 +12327,65 @@ mod knowledge_destination_tests {
             "expected_original_content_hash": apply_preview["expected_original_content_hash"],
             "expected_updated_content_hash": apply_preview["updated_content_hash"]
         });
+        let review_request = json!({"expected_revision_id":apply_preview["revision_id"],"expected_revision_content_hash":apply_preview["revision_content_hash"],"expected_review_projection_hash":apply_preview["review_projection_hash"]});
+        let denied = json_response(
+            app.clone(),
+            "POST",
+            "/api/v2/daily/2026-09-09/review",
+            review_request.clone(),
+            None,
+            None,
+        )
+        .await;
+        assert!(!denied.status().is_success());
+        let denied = json_response(
+            app.clone(),
+            "POST",
+            "/api/v2/daily/2026-09-09/review",
+            review_request.clone(),
+            Some(&cookie),
+            None,
+        )
+        .await;
+        assert!(!denied.status().is_success());
+        let marked = json_response(
+            app.clone(),
+            "POST",
+            "/api/v2/daily/2026-09-09/review",
+            review_request,
+            Some(&cookie),
+            Some(&csrf),
+        )
+        .await;
+        assert_eq!(marked.status(), StatusCode::OK);
+        let marked = response_json(marked).await;
+        assert!(
+            !workspace_root.join("Work Log").exists(),
+            "review never writes Markdown"
+        );
+        let denied = json_response(
+            app.clone(),
+            "POST",
+            "/api/v2/daily/2026-09-09/apply",
+            approval.clone(),
+            Some(&cookie),
+            None,
+        )
+        .await;
+        assert!(!denied.status().is_success());
+        let mut stale = approval.clone();
+        stale["expected_review_projection_hash"] = json!("stale-projection");
+        let rejected = json_response(
+            app.clone(),
+            "POST",
+            "/api/v2/daily/2026-09-09/apply",
+            stale,
+            Some(&cookie),
+            Some(&csrf),
+        )
+        .await;
+        assert_eq!(rejected.status(), StatusCode::CONFLICT);
+        assert!(!workspace_root.join("Work Log").exists());
         let applied = json_response(
             app.clone(),
             "POST",
@@ -11694,6 +12401,21 @@ mod knowledge_destination_tests {
         assert!(applied["operation"].get("recovery_payload").is_none());
         assert!(applied["operation"].get("recovery_path").is_none());
         assert!(applied["operation"].get("temporary_name").is_none());
+        let reviewed = json_response(
+            app.clone(),
+            "GET",
+            "/api/v2/daily/2026-09-09",
+            json!({}),
+            Some(&cookie),
+            None,
+        )
+        .await;
+        let reviewed = response_json(reviewed).await;
+        assert_eq!(
+            reviewed["reviewed_revision"]["reviewed_at"],
+            marked["reviewed_revision"]["reviewed_at"],
+            "Apply preserves an already-current review time"
+        );
         let destination = apply_preview["destination_path"].as_str().unwrap();
         let written = std::fs::read_to_string(workspace_root.join(destination)).unwrap();
         assert!(written.contains("Reviewed the safe Apply boundary."));
@@ -11817,6 +12539,288 @@ mod knowledge_destination_tests {
         .await;
         assert_eq!(rejected_apply.status(), StatusCode::CONFLICT);
         assert_eq!(std::fs::read(&target).unwrap(), externally_edited);
+    }
+
+    #[tokio::test]
+    async fn verified_changed_file_can_be_explicitly_superseded_without_losing_outside_edits() {
+        let state = test_state();
+        state
+            .store
+            .set_owner_secret_hash(&hash_owner_secret("synthetic-owner-secret").unwrap())
+            .unwrap();
+        let profile = state
+            .store
+            .save_active_workspace_profile(
+                state.workspace.root_binding(),
+                "UTC",
+                "Work Log",
+                "{date}.md",
+                None,
+                "markdown",
+                None,
+            )
+            .unwrap();
+        let date = NaiveDate::from_ymd_opt(2026, 9, 9).unwrap();
+        let day = state
+            .store
+            .ensure_daily_day(date, "Work Log/2026-09-09.md", None)
+            .unwrap();
+        state
+            .store
+            .freeze_daily_template(&profile.id, date, None)
+            .unwrap();
+        let note = state
+            .store
+            .create_manual_daily_entry(&profile.id, date, "Synthetic approved note", &[])
+            .unwrap();
+        state
+            .store
+            .create_proposal_revision(
+                &profile.id,
+                date,
+                None,
+                "manual",
+                &json!({"schema_version":1,"manual_entry_ids":[note.id]}),
+            )
+            .unwrap();
+        let material = daily_apply_material(&state, date).unwrap();
+        let old = state
+            .store
+            .prepare_apply_operation(&PrepareApplyOperation {
+                id: "apply_synthetic_interrupted".into(),
+                workspace_id: profile.id.clone(),
+                local_date: date,
+                revision_id: material.revision.id.clone(),
+                revision_content_hash: material.revision.content_hash.clone(),
+                destination_path: day.destination_path.clone(),
+                expected_old_block_hash: material.plan.expected_old_block_hash.clone(),
+                intended_new_block_hash: material.plan.intended_new_block_hash.clone(),
+                expected_target_exists: false,
+                expected_original_content_hash: daily_writer::digest(&material.original_content),
+                intended_updated_content_hash: daily_writer::digest(&material.plan.updated_content),
+                temporary_name: daily_writer::temporary_name(
+                    Path::new(&day.destination_path),
+                    "apply_synthetic_interrupted",
+                )
+                .unwrap(),
+                recovery_payload: Some(material.original_content),
+                recovery_path: None,
+            })
+            .unwrap();
+        state
+            .store
+            .transition_apply_operation(&old.id, "prepared", "writing", None)
+            .unwrap();
+        let target = state.workspace.canonical_root().join(&day.destination_path);
+        std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+        let outside = b"Owner outside edit\r\n";
+        std::fs::write(&target, outside).unwrap();
+        assert!(
+            !public_apply_operation(&old)["can_preview_again"]
+                .as_bool()
+                .unwrap()
+        );
+        let app = build_router(state.clone());
+        let login = json_response(
+            app.clone(),
+            "POST",
+            "/api/v2/auth/login",
+            json!({"owner_secret":"synthetic-owner-secret"}),
+            None,
+            None,
+        )
+        .await;
+        let cookie = login
+            .headers()
+            .get(header::SET_COOKIE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_owned();
+        let csrf = response_json(login).await["csrf_token"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let uri = "/api/v2/daily/2026-09-09";
+        let approval = |p: &Value| json!({"expected_revision_id":p["revision_id"],"expected_revision_content_hash":p["revision_content_hash"],"expected_review_projection_hash":p["review_projection_hash"],"destination_path":p["destination_path"],"expected_old_block_hash":p["expected_old_block_hash"],"intended_new_block_hash":p["intended_new_block_hash"],"expected_target_exists":p["expected_target_exists"],"expected_original_content_hash":p["expected_original_content_hash"],"expected_updated_content_hash":p["updated_content_hash"]});
+        let preview = response_json(
+            json_response(
+                app.clone(),
+                "GET",
+                &format!("{uri}/apply-preview"),
+                json!({}),
+                Some(&cookie),
+                None,
+            )
+            .await,
+        )
+        .await;
+        let blocked = json_response(
+            app.clone(),
+            "POST",
+            &format!("{uri}/apply"),
+            approval(&preview),
+            Some(&cookie),
+            Some(&csrf),
+        )
+        .await;
+        assert_eq!(
+            blocked.status(),
+            StatusCode::CONFLICT,
+            "unverified interruption stays blocked"
+        );
+        let verify_uri = format!("{uri}/apply/{}/retry", old.id);
+        let verified = json_response(
+            app.clone(),
+            "POST",
+            &verify_uri,
+            json!({}),
+            Some(&cookie),
+            Some(&csrf),
+        )
+        .await;
+        assert_eq!(verified.status(), StatusCode::OK);
+        assert_eq!(
+            response_json(verified).await["operation"]["can_preview_again"],
+            true
+        );
+        assert_eq!(
+            std::fs::read(&target).unwrap(),
+            outside,
+            "verification never overwrites a conflict"
+        );
+        let public =
+            public_apply_operation(&state.store.apply_operation(&old.id).unwrap().unwrap());
+        assert!(
+            !public["failure_reason"]
+                .as_str()
+                .unwrap()
+                .contains("verified_conflict:")
+        );
+        // A newly changed file cannot use an earlier conflict verification.
+        let outside = b"Owner outside edit\r\nSecond independent edit\r\n";
+        std::fs::write(&target, outside).unwrap();
+        let fresh = response_json(
+            json_response(
+                app.clone(),
+                "GET",
+                &format!("{uri}/apply-preview"),
+                json!({}),
+                Some(&cookie),
+                None,
+            )
+            .await,
+        )
+        .await;
+        let blocked = json_response(
+            app.clone(),
+            "POST",
+            &format!("{uri}/apply"),
+            approval(&fresh),
+            Some(&cookie),
+            Some(&csrf),
+        )
+        .await;
+        assert_eq!(
+            blocked.status(),
+            StatusCode::CONFLICT,
+            "new file identity requires fresh verification"
+        );
+        let verified = json_response(
+            app.clone(),
+            "POST",
+            &verify_uri,
+            json!({}),
+            Some(&cookie),
+            Some(&csrf),
+        )
+        .await;
+        assert_eq!(verified.status(), StatusCode::OK);
+        let fresh = response_json(
+            json_response(
+                app.clone(),
+                "GET",
+                &format!("{uri}/apply-preview"),
+                json!({}),
+                Some(&cookie),
+                None,
+            )
+            .await,
+        )
+        .await;
+        let mut unbound = approval(&fresh);
+        unbound
+            .as_object_mut()
+            .unwrap()
+            .remove("expected_review_projection_hash");
+        let blocked = json_response(
+            app.clone(),
+            "POST",
+            &format!("{uri}/apply"),
+            unbound,
+            Some(&cookie),
+            Some(&csrf),
+        )
+        .await;
+        assert_eq!(
+            blocked.status(),
+            StatusCode::CONFLICT,
+            "legacy approvals cannot supersede journals"
+        );
+        let confirmed = json_response(
+            app.clone(),
+            "POST",
+            &format!("{uri}/apply"),
+            approval(&fresh),
+            Some(&cookie),
+            Some(&csrf),
+        )
+        .await;
+        let status = confirmed.status();
+        let confirmed = response_json(confirmed).await;
+        assert_eq!(status, StatusCode::OK, "{confirmed}");
+        assert_eq!(confirmed["operation"]["state"], "finalized");
+        let written = std::fs::read(&target).unwrap();
+        assert!(written.starts_with(outside));
+        assert!(
+            String::from_utf8(written.clone())
+                .unwrap()
+                .contains("Synthetic approved note")
+        );
+        let retained = state.store.apply_operation(&old.id).unwrap().unwrap();
+        assert_eq!(retained.state, "failed");
+        assert_eq!(retained.recovery_payload, old.recovery_payload);
+        assert!(
+            retained
+                .failure_reason
+                .unwrap()
+                .contains("superseded by explicitly confirmed Apply")
+        );
+        let retry = json_response(
+            app.clone(),
+            "POST",
+            &verify_uri,
+            json!({}),
+            Some(&cookie),
+            Some(&csrf),
+        )
+        .await;
+        assert_eq!(
+            retry.status(),
+            StatusCode::CONFLICT,
+            "superseded journal cannot be resurrected"
+        );
+        assert_eq!(std::fs::read(target).unwrap(), written);
+        assert!(
+            state
+                .store
+                .reviewed_daily_revision(&profile.id, date)
+                .unwrap()
+                .is_some()
+        );
     }
 
     #[test]
@@ -11987,6 +12991,7 @@ mod knowledge_destination_tests {
         let date = NaiveDate::from_ymd_opt(2026, 3, 29).unwrap();
         let created_at: DateTime<Utc> = "2026-01-01T00:00:00Z".parse().unwrap();
         let profile = log_inbox_core::models::WorkspaceProfile {
+            markdown_sync_enabled: true,
             id: "workspace_test".to_owned(),
             status: "active".to_owned(),
             root_binding: "root".to_owned(),

@@ -130,6 +130,8 @@ pub fn assign_space_paths(
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct TimeReportDay {
+    pub reviewed_revision_number: Option<u64>,
+    pub current_revision_number: Option<u64>,
     pub date: NaiveDate,
     pub rows: Vec<TimeReportRow>,
     /// Union of all observed spans for the day; parallel projects count once here.
@@ -345,6 +347,33 @@ fn note_description(
     event_ids: &BTreeSet<&str>,
     day_ids: &BTreeSet<&str>,
 ) -> Option<String> {
+    if let Some(topics) = revision
+        .get("_reviewed_projection")
+        .filter(|v| v.as_bool() == Some(true))
+        .and_then(|_| revision.get("recap"))
+        .and_then(|r| r.get("topics"))
+        .and_then(Value::as_array)
+    {
+        let parts = topics
+            .iter()
+            .filter_map(|t| t.get("done"))
+            .filter(|f| {
+                f.get("evidence_event_ids")
+                    .and_then(Value::as_array)
+                    .is_some_and(|ids| {
+                        !ids.is_empty()
+                            && ids
+                                .iter()
+                                .filter_map(Value::as_str)
+                                .all(|id| day_ids.contains(id) && event_ids.contains(id))
+                    })
+            })
+            .filter_map(|f| f.get("text").and_then(Value::as_str))
+            .collect::<Vec<_>>();
+        if !parts.is_empty() {
+            return Some(clip(&parts.join(" "), 600));
+        }
+    }
     let mut parts = Vec::new();
     for workstream in revision.get("workstreams")?.as_array()? {
         let cited = workstream
@@ -542,6 +571,8 @@ pub fn build_day(
         .collect();
     rows.extend(manual_rows);
     TimeReportDay {
+        reviewed_revision_number: None,
+        current_revision_number: None,
         date,
         rows,
         observed_minutes,
@@ -577,7 +608,7 @@ impl Store {
                     self.get_events_between(window.start_utc, window.end_utc, MAX_EVENTS_PER_DAY)?;
                 let revision = conn
                     .query_row(
-                        "SELECT p.content_json FROM daily_days d JOIN proposal_revisions p ON p.id = d.current_revision_id WHERE d.workspace_id = ?1 AND d.local_date = ?2",
+                        "SELECT COALESCE((SELECT content_json FROM daily_revision_reviews WHERE workspace_id=?1 AND local_date=?2 ORDER BY reviewed_at DESC,rowid DESC LIMIT 1),p.content_json) FROM daily_days d JOIN proposal_revisions p ON p.id = d.current_revision_id WHERE d.workspace_id = ?1 AND d.local_date = ?2",
                         params![workspace_id, date.to_string()],
                         |row| row.get::<_, String>(0),
                     )
@@ -590,6 +621,11 @@ impl Store {
                     &filters,
                     events.truncated,
                 );
+                let identities: Option<(u64,Option<u64>)>=conn.query_row("SELECT p.revision_number,(SELECT r.revision_number FROM daily_revision_reviews v JOIN proposal_revisions r ON r.id=v.revision_id WHERE v.workspace_id=?1 AND v.local_date=?2 ORDER BY v.reviewed_at DESC,v.rowid DESC LIMIT 1) FROM daily_days d JOIN proposal_revisions p ON p.id=d.current_revision_id WHERE d.workspace_id=?1 AND d.local_date=?2",params![workspace_id,date.to_string()],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
+                if let Some((current, reviewed)) = identities {
+                    day.current_revision_number = Some(current);
+                    day.reviewed_revision_number = reviewed;
+                }
                 assign_space_paths(&mut day, &events.events, &snapshot);
                 let mut statement = conn.prepare(
                     "SELECT row_key, minutes, description FROM time_report_overrides WHERE workspace_id = ?1 AND local_date = ?2",
@@ -854,6 +890,75 @@ mod tests {
             json!({}),
         );
         assert_eq!(event_project(&source_only), "codex");
+    }
+
+    #[test]
+    fn reviewed_recap_preserves_row_attribution_and_unreviewed_fallback() {
+        let events = vec![
+            event(
+                "r1",
+                "2026-11-04T10:00:00Z",
+                "codex/test",
+                "Original work",
+                json!({"repo":"app","work_item":"42"}),
+            ),
+            event(
+                "r2",
+                "2026-11-04T10:10:00Z",
+                "codex/test",
+                "Other work",
+                json!({"repo":"other"}),
+            ),
+        ];
+        let mut content = json!({"workstreams":[{"evidence_event_ids":["r1"],"outcome":[{"text":"Legacy description"}]}],"recap":{"topics":[{"done":{"text":"Reviewed description","evidence_event_ids":["r1"]}}]}});
+        let legacy = build_day(
+            date(),
+            &events,
+            Some(&content),
+            &PeriodFilters::default(),
+            false,
+        );
+        assert_eq!(
+            legacy
+                .rows
+                .iter()
+                .find(|r| r.project == "app")
+                .unwrap()
+                .description,
+            "Legacy description"
+        );
+        content["_reviewed_projection"] = json!(true);
+        let reviewed = build_day(
+            date(),
+            &events,
+            Some(&content),
+            &PeriodFilters::default(),
+            false,
+        );
+        let row = reviewed.rows.iter().find(|r| r.project == "app").unwrap();
+        assert_eq!(row.description, "Reviewed description");
+        assert_eq!(
+            row.key,
+            legacy.rows.iter().find(|r| r.project == "app").unwrap().key
+        );
+        assert_eq!(
+            row.observed_minutes,
+            legacy
+                .rows
+                .iter()
+                .find(|r| r.project == "app")
+                .unwrap()
+                .observed_minutes
+        );
+        assert_ne!(
+            reviewed
+                .rows
+                .iter()
+                .find(|r| r.project == "other")
+                .unwrap()
+                .description,
+            "Reviewed description"
+        );
     }
 
     #[test]
@@ -1193,7 +1298,7 @@ mod tests {
             day
         };
         let chat = json!({"product": "Sweet Next", "feature": "Chat"});
-        let days = vec![
+        let days = [
             day(
                 "2026-11-02",
                 vec![

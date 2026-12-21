@@ -1768,3 +1768,646 @@ fn frozen_replay_checks_fixture_evidence_and_knowledge_without_reading_notes() -
     );
     Ok(())
 }
+
+#[derive(Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+struct LocalSemanticCase {
+    local_date: String,
+    events: Vec<StoredLogEvent>,
+    manual_entries: Vec<LocalOwnerNote>,
+    revision_number: u64,
+}
+
+#[derive(Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+struct LocalOwnerNote {
+    id: String,
+    text: String,
+}
+
+fn validate_local_semantic_cases(cases: &[LocalSemanticCase]) -> Result<()> {
+    ensure!((20..=31).contains(&cases.len()), "expected 20–31 cases");
+    let mut dates = std::collections::BTreeSet::new();
+    for case in cases {
+        let date = chrono::NaiveDate::parse_from_str(&case.local_date, "%Y-%m-%d")?;
+        ensure!(
+            date.to_string() == case.local_date && dates.insert(&case.local_date),
+            "invalid or duplicate date"
+        );
+        ensure!(
+            (1..=500).contains(&case.events.len()),
+            "invalid evidence count"
+        );
+        let ids = case
+            .events
+            .iter()
+            .map(|event| &event.id)
+            .collect::<std::collections::BTreeSet<_>>();
+        ensure!(
+            ids.len() == case.events.len() && ids.iter().all(|id| !id.is_empty()),
+            "duplicate or empty evidence ID"
+        );
+        ensure!(
+            case.revision_number > 0 && case.manual_entries.len() <= 500,
+            "invalid revision or notes"
+        );
+    }
+    Ok(())
+}
+
+fn validate_local_semantic_endpoint(endpoint: &str) -> Result<reqwest::Url> {
+    let url = reqwest::Url::parse(endpoint)?;
+    ensure!(
+        url.scheme() == "http"
+            && url.host_str() == Some("127.0.0.1")
+            && url.port().is_some()
+            && url.path() == "/v1"
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.query().is_none()
+            && url.fragment().is_none()
+            && endpoint == url.as_str(),
+        "literal loopback /v1 endpoint required"
+    );
+    Ok(url)
+}
+
+/// Opt-in local-only production Semantic pipeline. No Store, Knowledge, or
+/// credential configuration is loaded. Owner notes are saved outside inference.
+#[tokio::test]
+#[ignore = "requires frozen 20–31 day input and explicitly pinned local model"]
+async fn evaluate_local_semantic_days() -> Result<()> {
+    let required = |key| std::env::var(key).context("missing Pass 5 configuration");
+    let input_path = required("LOG_INBOX_PASS5_INPUT")?;
+    let output_path = required("LOG_INBOX_PASS5_OUTPUT")?;
+    let endpoint = required("LOG_INBOX_PASS5_BASE_URL")?;
+    let model = required("LOG_INBOX_PASS5_MODEL")?;
+    let model_digest = required("LOG_INBOX_PASS5_MODEL_DIGEST")?;
+    let url = validate_local_semantic_endpoint(&endpoint)?;
+    ensure!(
+        !model.is_empty() && !model.to_ascii_lowercase().contains("cloud") && !model.contains('/'),
+        "explicit local model required"
+    );
+    ensure!(
+        model_digest.len() == 64 && model_digest.bytes().all(|b| b.is_ascii_hexdigit()),
+        "full model SHA256 required"
+    );
+    let config = llm::LlmConfig::connection(
+        endpoint,
+        None,
+        model.clone(),
+        llm::RequestProfile::MaxTokens,
+    );
+    let (input_path, output) = local_semantic_paths(
+        Path::new(&input_path),
+        Path::new(&output_path),
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."),
+    )?;
+    let bytes = read_bounded(&input_path)?;
+    let cases: Vec<LocalSemanticCase> =
+        serde_json::from_slice(&bytes).map_err(|_| anyhow::anyhow!("invalid Pass 5 input"))?;
+    validate_local_semantic_cases(&cases).map_err(|_| anyhow::anyhow!("invalid Pass 5 cases"))?;
+    let identity = json!({"version":1,"input_sha256":digest(&bytes),"model":model,
+        "model_digest":model_digest,"endpoint":url.as_str(),"request_profile":"max_tokens",
+        "timeout_seconds":config.timeout_seconds(),"pipeline":"production-semantic",
+        "code_sha256":digest(concat!(include_str!("llm.rs"), include_str!("evaluation.rs")).as_bytes())});
+    let manifest = output.join("manifest.json");
+    if manifest.exists() {
+        ensure!(
+            read_json(&manifest)? == identity,
+            "resume manifest mismatch"
+        );
+    } else {
+        write_new_json(&manifest, &identity)?;
+    }
+    let manifest_digest = value_digest(&identity)?;
+    // Query only this same literal loopback origin, without redirects or proxies.
+    let client = config
+        .client()
+        .map_err(|_| anyhow::anyhow!("local client unavailable"))?;
+    for case in cases {
+        let path = output.join(format!("{}.json", case.local_date));
+        if path.exists() {
+            let saved = read_json(&path)?;
+            validate_local_semantic_artifact(
+                &saved,
+                &case,
+                &manifest_digest,
+                config.timeout_seconds(),
+            )?;
+            continue;
+        }
+        let tags: Value = client
+            .get(url.join("/api/tags")?)
+            .send()
+            .await
+            .map_err(|_| anyhow::anyhow!("local model inventory unavailable"))?
+            .error_for_status()
+            .map_err(|_| anyhow::anyhow!("local model inventory rejected"))?
+            .json()
+            .await
+            .map_err(|_| anyhow::anyhow!("invalid local model inventory"))?;
+        let tag = tags["models"]
+            .as_array()
+            .and_then(|items| items.iter().find(|item| item["name"] == model))
+            .context("pinned local model missing")?;
+        ensure!(
+            tag["digest"] == model_digest
+                && tag.get("remote_host").is_none_or(Value::is_null)
+                && tag.get("remote_model").is_none_or(Value::is_null),
+            "model digest or local provenance mismatch"
+        );
+        let args = llm::SuggestMarkdownSummaryArgs {
+            vault_context: without_knowledge(),
+            mode: "daily-consolidation".into(),
+            task: None,
+        };
+        let started = Instant::now();
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(config.timeout_seconds()),
+            llm::generate_daily_preparation_with_progress(
+                Some(&config),
+                args.clone(),
+                case.events.clone(),
+                llm::PreparationMode::Semantic,
+                |_, _, _| Ok(()),
+            ),
+        )
+        .await;
+        let mut artifact = json!({"manifest_sha256":manifest_digest,"local_date":case.local_date,
+            "revision_number":case.revision_number,"manual_entries":case.manual_entries,
+            "source_event_count":case.events.len(),"elapsed_ms":started.elapsed().as_millis(),
+            "retry_count":null,"retry_count_source":"external-loopback-proxy",
+            "status":"failed","error":"semantic_generation_failed","proposal":null,"daily_revision_content":null});
+        match result {
+            Err(_) => {
+                artifact["status"] = json!("timed_out");
+                artifact["error"] = json!("deadline_exceeded");
+            }
+            Ok(Err(error)) => {
+                artifact["error"] = json!(
+                    llm::daily_model_failure_code(&error)
+                        .unwrap_or("generation_or_provider_failure")
+                );
+            }
+            Ok(Ok(proposal)) => {
+                if let Some(draft) = proposal.structured_draft.clone() {
+                    let mut content = llm::daily_revision_content(draft, Vec::new(), &args);
+                    if validate_candidate_for_save(&content, &case.events, None).is_ok() {
+                        let cited = content
+                            .workstreams
+                            .iter()
+                            .flat_map(|work| work.evidence_event_ids.iter())
+                            .collect::<std::collections::BTreeSet<_>>();
+                        artifact["covered_source_count"] = json!(cited.len());
+                        artifact["uncovered_source_count"] =
+                            json!(case.events.len().saturating_sub(cited.len()));
+                        artifact["status"] = json!("succeeded");
+                        artifact["error"] = Value::Null;
+                        artifact["proposal"] = serde_json::to_value(proposal)?;
+                        content.manual_entry_ids = case
+                            .manual_entries
+                            .iter()
+                            .map(|note| note.id.clone())
+                            .collect();
+                        artifact["daily_revision_content"] = serde_json::to_value(content)?;
+                    } else {
+                        artifact["error"] = json!("revision_contract_invalid");
+                    }
+                } else {
+                    artifact["error"] = json!("structured_draft_missing");
+                }
+            }
+        }
+        write_new_json(&path, &artifact)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn local_semantic_endpoint_is_strictly_loopback() {
+    assert!(validate_local_semantic_endpoint("http://127.0.0.1:11434/v1").is_ok());
+    for endpoint in [
+        "http://localhost:11434/v1",
+        "https://127.0.0.1:11434/v1",
+        "http://127.0.0.1:11434/v1/",
+        "http://127.0.0.1:11434/v1?x=y",
+        "http://user@127.0.0.1:11434/v1",
+        "http://192.168.1.1:11434/v1",
+    ] {
+        assert!(validate_local_semantic_endpoint(endpoint).is_err());
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires explicitly pinned local model; no private input"]
+async fn evaluate_local_settings_compatibility() -> Result<()> {
+    let endpoint = std::env::var("LOG_INBOX_PASS5_BASE_URL")?;
+    let url = validate_local_semantic_endpoint(&endpoint)?;
+    let model = std::env::var("LOG_INBOX_PASS5_MODEL")?;
+    let model_digest = std::env::var("LOG_INBOX_PASS5_MODEL_DIGEST")?;
+    ensure!(
+        !model.is_empty() && !model.to_ascii_lowercase().contains("cloud") && !model.contains('/'),
+        "explicit local model required"
+    );
+    ensure!(
+        model_digest.len() == 64 && model_digest.bytes().all(|b| b.is_ascii_hexdigit()),
+        "full model SHA256 required"
+    );
+    for profile in [
+        llm::RequestProfile::MaxTokens,
+        llm::RequestProfile::MaxCompletionTokens,
+    ] {
+        let config = llm::LlmConfig::connection(endpoint.clone(), None, model.clone(), profile);
+        let tags: Value = config
+            .client()
+            .map_err(|_| anyhow::anyhow!("local client unavailable"))?
+            .get(url.join("/api/tags")?)
+            .send()
+            .await
+            .map_err(|_| anyhow::anyhow!("inventory unavailable"))?
+            .error_for_status()
+            .map_err(|_| anyhow::anyhow!("inventory rejected"))?
+            .json()
+            .await
+            .map_err(|_| anyhow::anyhow!("invalid inventory"))?;
+        let tag = tags["models"]
+            .as_array()
+            .and_then(|items| items.iter().find(|item| item["name"] == model))
+            .context("pinned model missing")?;
+        ensure!(
+            tag["digest"] == model_digest
+                && tag.get("remote_host").is_none_or(Value::is_null)
+                && tag.get("remote_model").is_none_or(Value::is_null),
+            "model provenance mismatch"
+        );
+        let started = Instant::now();
+        let outcome = tokio::time::timeout(
+            std::time::Duration::from_secs(config.timeout_seconds()),
+            llm::test_compatibility(&config),
+        )
+        .await;
+        let status = match outcome {
+            Ok(Ok(())) => "succeeded",
+            Ok(Err(_)) => "failed",
+            Err(_) => "timed_out",
+        };
+        println!(
+            "local compatibility profile={profile:?} status={status} elapsed_ms={}",
+            started.elapsed().as_millis()
+        );
+        if status == "succeeded" {
+            return Ok(());
+        }
+    }
+    anyhow::bail!("local compatibility failed for both profiles")
+}
+
+#[test]
+fn local_semantic_cases_are_bounded_and_distinct() -> Result<()> {
+    let event: StoredLogEvent = serde_json::from_value(json!({
+        "id":"synthetic", "received_at":"2026-10-01T12:00:00Z", "timestamp":"2026-10-01T12:00:00Z",
+        "source":"synthetic/test", "level":"info", "message":"Synthetic validation completed.",
+        "metadata":{}, "fingerprint":null, "truncated":false, "reviewed":false
+    }))?;
+    let mut cases = (1..=20)
+        .map(|day| LocalSemanticCase {
+            local_date: format!("2026-10-{day:02}"),
+            events: vec![event.clone()],
+            manual_entries: vec![LocalOwnerNote {
+                id: "owner-note".into(),
+                text: "Synthetic owner text".into(),
+            }],
+            revision_number: 1,
+        })
+        .collect::<Vec<_>>();
+    validate_local_semantic_cases(&cases)?;
+    cases[1].local_date = cases[0].local_date.clone();
+    assert!(validate_local_semantic_cases(&cases).is_err());
+    cases[1].local_date = "2026-10-02".into();
+    cases[0].events.push(event);
+    assert!(validate_local_semantic_cases(&cases).is_err());
+    assert!(validate_local_semantic_cases(&cases[..19]).is_err());
+    Ok(())
+}
+
+/// Resolve ancestors before creating output, so a symlink into the checkout
+/// cannot redirect private artifacts into tracked source.
+fn local_semantic_paths(
+    input: &Path,
+    output: &Path,
+    checkout: &Path,
+) -> Result<(std::path::PathBuf, std::path::PathBuf)> {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    let checkout = fs::canonicalize(checkout)?;
+    ensure!(
+        fs::symlink_metadata(input)?.file_type().is_file(),
+        "regular private input required"
+    );
+    let input = fs::canonicalize(input)?;
+    ensure!(
+        !input.starts_with(&checkout) && fs::metadata(&input)?.permissions().mode() & 0o077 == 0,
+        "private input outside checkout required"
+    );
+    let output = if output.try_exists()? {
+        ensure!(
+            fs::symlink_metadata(output)?.file_type().is_dir(),
+            "real output directory required"
+        );
+        fs::canonicalize(output)?
+    } else {
+        let parent = fs::canonicalize(output.parent().context("output parent required")?)?;
+        parent.join(output.file_name().context("output name required")?)
+    };
+    ensure!(
+        !output.starts_with(&checkout) && !input.starts_with(&output),
+        "separate private output outside checkout required"
+    );
+    if !output.try_exists()? {
+        fs::DirBuilder::new().mode(0o700).create(&output)?;
+    }
+    ensure!(
+        fs::symlink_metadata(&output)?.file_type().is_dir()
+            && fs::metadata(&output)?.permissions().mode() & 0o077 == 0,
+        "private output directory required"
+    );
+    Ok((input, output))
+}
+
+fn validate_local_semantic_artifact(
+    saved: &Value,
+    case: &LocalSemanticCase,
+    manifest: &str,
+    timeout_seconds: u64,
+) -> Result<()> {
+    for key in [
+        "manifest_sha256",
+        "local_date",
+        "revision_number",
+        "manual_entries",
+        "source_event_count",
+        "elapsed_ms",
+        "retry_count",
+        "retry_count_source",
+        "status",
+        "error",
+        "proposal",
+        "daily_revision_content",
+    ] {
+        ensure!(saved.get(key).is_some(), "incomplete resume artifact");
+    }
+    ensure!(
+        saved["manifest_sha256"] == manifest
+            && saved["local_date"] == case.local_date
+            && saved["revision_number"] == case.revision_number
+            && saved["manual_entries"] == serde_json::to_value(&case.manual_entries)?
+            && saved["source_event_count"] == case.events.len()
+            && saved["elapsed_ms"]
+                .as_u64()
+                .is_some_and(|ms| ms <= timeout_seconds.saturating_mul(1000).saturating_add(5000))
+            && saved["retry_count"].is_null()
+            && saved["retry_count_source"] == "external-loopback-proxy",
+        "resume identity or timing mismatch"
+    );
+    match saved["status"].as_str() {
+        Some("succeeded") => {
+            ensure!(saved["error"].is_null(), "successful artifact has error");
+            let draft: llm::StructuredDailyDraft =
+                serde_json::from_value(saved["proposal"]["structured_draft"].clone())
+                    .map_err(|_| anyhow::anyhow!("invalid resumed structured proposal"))?;
+            let content: log_inbox_core::models::DailyRevisionContent =
+                serde_json::from_value(saved["daily_revision_content"].clone())
+                    .map_err(|_| anyhow::anyhow!("invalid resumed content"))?;
+            let args = llm::SuggestMarkdownSummaryArgs {
+                vault_context: without_knowledge(),
+                mode: "daily-consolidation".into(),
+                task: None,
+            };
+            llm::validate_evaluation_semantic_recap(&draft, &case.events)
+                .map_err(|_| anyhow::anyhow!("resumed Semantic recap rejected"))?;
+            let generated = llm::daily_revision_content(draft, Vec::new(), &args);
+            validate_candidate_for_save(&generated, &case.events, None)
+                .map_err(|_| anyhow::anyhow!("resumed content rejected"))?;
+            let mut expected = generated;
+            expected.manual_entry_ids = case
+                .manual_entries
+                .iter()
+                .map(|note| note.id.clone())
+                .collect();
+            ensure!(
+                serde_json::to_value(&content)? == serde_json::to_value(expected)?,
+                "resume proposal/content mismatch"
+            );
+            let cited = content
+                .workstreams
+                .iter()
+                .flat_map(|work| work.evidence_event_ids.iter())
+                .collect::<std::collections::BTreeSet<_>>();
+            ensure!(
+                saved["covered_source_count"] == cited.len()
+                    && saved["uncovered_source_count"]
+                        == case.events.len().saturating_sub(cited.len()),
+                "resume coverage mismatch"
+            );
+            // SummaryProposal is serialize-only; enforce its serialized required fields.
+            for key in [
+                "target_note",
+                "markdown",
+                "confidence",
+                "provider",
+                "link_context_revision",
+            ] {
+                ensure!(
+                    saved["proposal"][key].is_string(),
+                    "incomplete resumed proposal"
+                );
+            }
+            for key in [
+                "canonical_links",
+                "link_candidates",
+                "evidence_event_ids",
+                "open_questions",
+                "supersedes_proposal_ids",
+            ] {
+                let items = saved["proposal"][key]
+                    .as_array()
+                    .context("incomplete resumed proposal")?;
+                ensure!(
+                    items.iter().all(Value::is_string),
+                    "invalid resumed proposal list"
+                );
+            }
+            ensure!(
+                saved["proposal"]["requires_review"].is_boolean()
+                    && saved["proposal"]
+                        .get("consolidation_job_id")
+                        .is_some_and(|id| id.is_null() || id.is_string()),
+                "invalid resumed proposal metadata"
+            );
+            let ids: Vec<String> =
+                serde_json::from_value(saved["proposal"]["evidence_event_ids"].clone())?;
+            let available = case
+                .events
+                .iter()
+                .map(|event| &event.id)
+                .collect::<std::collections::BTreeSet<_>>();
+            ensure!(
+                ids.iter().collect::<std::collections::BTreeSet<_>>().len() == ids.len()
+                    && ids.iter().all(|id| available.contains(id)),
+                "invalid resumed proposal evidence"
+            );
+        }
+        Some(status @ ("failed" | "timed_out")) => {
+            let error = saved["error"]
+                .as_str()
+                .context("resume failure code required")?;
+            let allowed = [
+                "model_response_invalid",
+                "model_output_truncated",
+                "model_schema_invalid",
+                "model_lifecycle_coverage",
+                "model_group_identity",
+                "source_evidence_unrepresentable",
+                "model_content_invalid",
+                "generation_or_provider_failure",
+                "revision_contract_invalid",
+                "structured_draft_missing",
+            ];
+            ensure!(
+                (status == "timed_out" && error == "deadline_exceeded")
+                    || (status == "failed" && allowed.contains(&error)),
+                "invalid resume failure code"
+            );
+            ensure!(
+                saved["proposal"].is_null()
+                    && saved["daily_revision_content"].is_null()
+                    && saved.get("covered_source_count").is_none()
+                    && saved.get("uncovered_source_count").is_none(),
+                "failed artifact contains successful output"
+            );
+        }
+        _ => anyhow::bail!("invalid resume status"),
+    }
+    Ok(())
+}
+
+#[test]
+fn local_semantic_resume_rejects_incomplete_or_corrupt_results() -> Result<()> {
+    let case = LocalSemanticCase {
+        local_date: "2026-10-01".into(),
+        events: vec![serde_json::from_value(
+            json!({"id":"synthetic", "received_at":"2026-10-01T12:00:00Z", "timestamp":"2026-10-01T12:00:00Z", "source":"synthetic/test", "level":"info", "message":"Synthetic validation completed.", "metadata":{}, "fingerprint":null, "truncated":false, "reviewed":false}),
+        )?],
+        manual_entries: vec![],
+        revision_number: 1,
+    };
+    let failed = json!({"manifest_sha256":"manifest","local_date":case.local_date,"revision_number":1,
+        "manual_entries":[],"source_event_count":1,"elapsed_ms":20,"retry_count":null,
+        "retry_count_source":"external-loopback-proxy","status":"failed","error":"model_content_invalid",
+        "proposal":null,"daily_revision_content":null});
+    validate_local_semantic_artifact(&failed, &case, "manifest", 5)?;
+    for key in failed.as_object().unwrap().keys() {
+        let mut missing = failed.clone();
+        missing.as_object_mut().unwrap().remove(key);
+        assert!(validate_local_semantic_artifact(&missing, &case, "manifest", 5).is_err());
+    }
+    for (key, value) in [
+        ("revision_number", json!(2)),
+        ("manual_entries", json!([{"id":"other","text":"synthetic"}])),
+        ("elapsed_ms", json!(999999)),
+        ("error", json!("provider body")),
+        ("status", json!("succeeded")),
+        ("proposal", json!({})),
+        ("source_event_count", json!(2)),
+    ] {
+        let mut corrupt = failed.clone();
+        corrupt[key] = value;
+        assert!(validate_local_semantic_artifact(&corrupt, &case, "manifest", 5).is_err());
+    }
+    let args = llm::SuggestMarkdownSummaryArgs {
+        vault_context: without_knowledge(),
+        mode: "daily-consolidation".into(),
+        task: None,
+    };
+    let draft: llm::StructuredDailyDraft = serde_json::from_value(
+        json!({"recap":{"summary":{"text":"Synthetic validation completed.","evidence_event_ids":["synthetic"]},"topics":[{"title":"Synthetic validation","done":{"text":"Synthetic validation completed.","evidence_event_ids":["synthetic"]},"pending":null}]},"open_questions":[],"workstreams":[{"id":"synthetic","title":"Synthetic","evidence_event_ids":["synthetic"],"outcome":[{"text":"Synthetic validation completed.","evidence_event_ids":["synthetic"]}],"decision":[],"trade_off":[],"validation":[],"blocker":[],"follow_up":[]}]}),
+    )?;
+    let content = llm::daily_revision_content(draft.clone(), vec![], &args);
+    let mut success = failed.clone();
+    success["status"] = json!("succeeded");
+    success["error"] = Value::Null;
+    success["covered_source_count"] = json!(1);
+    success["uncovered_source_count"] = json!(0);
+    success["daily_revision_content"] = serde_json::to_value(content)?;
+    success["proposal"] = json!({"structured_draft":draft,"target_note":"","markdown":"","confidence":"low","provider":"model",
+        "link_context_revision":"","canonical_links":[],"link_candidates":[],"evidence_event_ids":[],"open_questions":[],
+        "supersedes_proposal_ids":[],"requires_review":true,"consolidation_job_id":null});
+    validate_local_semantic_artifact(&success, &case, "manifest", 5)?;
+    for recap in [
+        Value::Null,
+        json!({"summary":{"text":"Synthetic validation completed.","evidence_event_ids":["unknown"]},"topics":[{"title":"Synthetic validation","done":{"text":"Synthetic validation completed.","evidence_event_ids":["synthetic"]},"pending":null}]}),
+        json!({"summary":{"text":"","evidence_event_ids":["synthetic"]},"topics":[]}),
+    ] {
+        let mut corrupt = success.clone();
+        corrupt["proposal"]["structured_draft"]["recap"] = recap.clone();
+        corrupt["daily_revision_content"]["recap"] = recap;
+        assert!(validate_local_semantic_artifact(&corrupt, &case, "manifest", 5).is_err());
+    }
+    let mut missing = success.clone();
+    missing["proposal"]["structured_draft"]
+        .as_object_mut()
+        .unwrap()
+        .remove("recap");
+    missing["daily_revision_content"]
+        .as_object_mut()
+        .unwrap()
+        .remove("recap");
+    assert!(validate_local_semantic_artifact(&missing, &case, "manifest", 5).is_err());
+
+    for (pointer, value) in [
+        ("/covered_source_count", json!(2)),
+        ("/daily_revision_content/manual_entry_ids", json!(["other"])),
+        (
+            "/proposal/structured_draft/open_questions",
+            json!(["changed"]),
+        ),
+        ("/proposal/evidence_event_ids", json!(["unknown"])),
+    ] {
+        let mut corrupt = success.clone();
+        *corrupt.pointer_mut(pointer).unwrap() = value;
+        assert!(validate_local_semantic_artifact(&corrupt, &case, "manifest", 5).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn local_semantic_paths_reject_checkout_and_symlink_ancestors() -> Result<()> {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let root = std::env::temp_dir().join(format!("li-path-test-{}", uuid::Uuid::new_v4()));
+    fs::create_dir(&root)?;
+    let result = (|| -> Result<()> {
+        let checkout = root.join("checkout");
+        fs::create_dir(&checkout)?;
+        let private = root.join("private");
+        fs::create_dir(&private)?;
+        fs::set_permissions(&private, fs::Permissions::from_mode(0o700))?;
+        let input = private.join("input.json");
+        fs::write(&input, b"[]")?;
+        fs::set_permissions(&input, fs::Permissions::from_mode(0o600))?;
+        let output = private.join("output");
+        local_semantic_paths(&input, &output, &checkout)?;
+        let alias = root.join("alias");
+        symlink(&checkout, &alias)?;
+        assert!(local_semantic_paths(&input, &alias.join("new-output"), &checkout).is_err());
+        assert!(!checkout.join("new-output").exists());
+        let tracked = checkout.join("input.json");
+        fs::write(&tracked, b"[]")?;
+        fs::set_permissions(&tracked, fs::Permissions::from_mode(0o600))?;
+        assert!(local_semantic_paths(&alias.join("input.json"), &output, &checkout).is_err());
+        fs::set_permissions(&input, fs::Permissions::from_mode(0o644))?;
+        assert!(local_semantic_paths(&input, &output, &checkout).is_err());
+        Ok(())
+    })();
+    let _ = fs::remove_dir_all(&root);
+    result
+}

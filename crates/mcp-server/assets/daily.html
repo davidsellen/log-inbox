@@ -9,6 +9,7 @@
   </head>
   <body data-page="daily" data-rail="Pick a day">
     <div data-shell-content>
+      <section id="onboarding-page" class="shell" hidden></section>
       <main class="shell" id="main-shell">
         <section id="daily-app" hidden>
           <section id="daily-panel" aria-labelledby="day-title">
@@ -73,6 +74,12 @@
                   <p id="draft-intro" class="draft-intro">
                     Turn today's notes and activity into a draft you can edit.
                   </p>
+                  <div id="updates-notice" class="updates-notice" hidden>
+                    <span id="updates-notice-text"></span>
+                    <button id="updates-review" class="primary">
+                      Review new updates
+                    </button>
+                  </div>
                   <div class="draft-start">
                     <button id="generate" class="primary">Create draft</button>
                     <p class="subtle draft-safety">
@@ -235,17 +242,40 @@
                     <button id="retry-apply">Verify and retry</button>
                   </section>
 
+                  <div class="review-badges">
+                    <span id="review-badge" class="pill"></span
+                    ><span id="applied-badge" class="pill" hidden
+                      >Applied to Markdown</span
+                    >
+                  </div>
                   <div id="readable-draft"></div>
                   <div id="candidate"></div>
+                  <details id="previous-review" hidden>
+                    <summary id="previous-review-label">
+                      Previously reviewed summary
+                    </summary>
+                    <pre id="previous-review-markdown"></pre>
+                  </details>
                   <details id="file-details" hidden>
                     <summary id="file-details-label">Preview</summary>
+                    <p id="revision-technical" class="subtle"></p>
                     <pre id="preview" hidden></pre>
                   </details>
                   <div id="draft-save" class="draft-save" hidden>
                     <span id="write-status" class="subtle"></span>
+                    <p class="subtle export-explanation">
+                      Copy and download export the saved summary without marking
+                      it reviewed. Apply changes only this day; no backfill.
+                    </p>
                     <div class="actions">
                       <button id="dismiss" hidden>Dismiss</button>
-                      <button id="copy-draft" hidden>Copy draft</button>
+                      <button id="mark-reviewed" hidden>
+                        Mark as reviewed
+                      </button>
+                      <button id="copy-draft" hidden>Copy summary</button>
+                      <button id="download-markdown" hidden>
+                        Download Markdown
+                      </button>
                       <button id="review-apply" class="primary" hidden>
                         Review &amp; save
                       </button>
@@ -429,6 +459,16 @@
               aria-labelledby="settings-agents-title"
             >
               <h2 id="settings-agents-title" tabindex="-1">Agents</h2>
+              <button id="resume-first-run" type="button" hidden>
+                Resume first-run guide
+              </button>
+              <div id="onboarding-agent-guide"></div>
+              <section
+                id="first-run-guide"
+                class="onboarding-guide"
+                aria-label="First-run guide"
+                hidden
+              ></section>
               <section class="settings-section">
                 <h3>Activity connections</h3>
                 <p class="subtle">
@@ -439,6 +479,7 @@
                   <summary>Connected activity sources</summary>
                   <ul id="intake-sources"></ul>
                 </details>
+                <span id="agent-connect-home" hidden></span>
                 <section
                   id="agent-connect"
                   class="agent-connect"
@@ -665,7 +706,10 @@
                     <datalist id="generation-discovered-models"></datalist>
                     <p class="subtle">
                       Testing sends synthetic activity only and verifies the
-                      same structured output used for Daily drafts.
+                      same structured output used for Daily drafts. Passing does
+                      not measure real summary quality or speed. If a test
+                      fails, retry or choose another model. Daily’s Use activity
+                      list remains available without AI.
                     </p>
                     <button type="submit" id="generation-test-model">
                       Test &amp; save model
@@ -685,7 +729,7 @@
                 Preparation &amp; retention
               </h2>
               <p id="preparation-unavailable" class="notice" hidden>
-                Save a Markdown destination before configuring preparation and
+                Confirm local setup before configuring preparation and
                 retention.
               </p>
               <form id="automation-box" class="settings-section" hidden>
@@ -931,6 +975,13 @@
       </main>
     </div>
     <div data-shell-rail>
+      <aside id="onboarding-space-rail" hidden>
+        <p class="subtle">FROM AGENTS · EXAMPLE</p>
+        <p>⌄ Log Inbox</p>
+        <p>　Search</p>
+        <a href="/space">Open your real Space →</a>
+      </aside>
+
       <div id="rail-daily">
         <div class="cal" id="cal">
           <div class="mh">
@@ -985,6 +1036,7 @@
         <div class="dialog-head">
           <div>
             <h2>Apply to Markdown</h2>
+            <div id="apply-step" class="subtle" hidden>Step 2 of 2</div>
             <div id="apply-target" class="subtle"></div>
           </div>
           <button
@@ -1018,11 +1070,66 @@
           <h3>Approved Markdown</h3>
           <pre id="apply-after-raw"></pre>
         </details>
+        <p id="apply-review-consequence"></p>
         <div class="dialog-actions">
           <button type="button" id="cancel-apply">Cancel</button
           ><button type="button" id="confirm-apply" class="primary">
-            Save to note
+            Confirm Apply
           </button>
+        </div>
+      </div>
+    </dialog>
+    <dialog id="rebuild-dialog" aria-labelledby="rebuild-title">
+      <div class="dialog-body">
+        <h2 id="rebuild-title">Compare updated summary</h2>
+        <p>
+          Inspect the saved revision before accepting it for review. Skipped
+          updates can still be restored from Activity.
+        </p>
+        <h3>Previous summary</h3>
+        <pre id="rebuild-before"></pre>
+        <h3>Updated summary</h3>
+        <pre id="rebuild-after"></pre>
+        <section id="rebuild-skipped" hidden>
+          <h3>Skipped updates</h3>
+          <div id="rebuild-skipped-list"></div>
+        </section>
+        <div class="dialog-actions">
+          <button id="rebuild-later">Inspect later</button
+          ><button id="rebuild-accept" class="primary">
+            Accept updated summary
+          </button>
+        </div>
+      </div>
+    </dialog>
+    <dialog id="updates-dialog" aria-labelledby="updates-title">
+      <div class="dialog-body">
+        <div class="dialog-head">
+          <div>
+            <h2 id="updates-title">Update this day</h2>
+            <div id="updates-step" class="subtle">Step 1 of 2</div>
+          </div>
+          <button type="button" id="close-updates" aria-label="Close updates">
+            Close
+          </button>
+        </div>
+        <p id="updates-intro"></p>
+        <div id="updates-list" class="updates-list"></div>
+        <p id="updates-edit-warning" class="subtle updates-warning" hidden>
+          Updating rebuilds the draft and replaces your edits to it. You'll see
+          the before and after next; nothing is written yet.
+        </p>
+        <p id="updates-status" class="subtle" role="status"></p>
+        <div class="dialog-actions updates-actions">
+          <button type="button" id="updates-skip-all" class="link-button">
+            Skip all
+          </button>
+          <span class="updates-actions-end">
+            <button type="button" id="updates-cancel">Cancel</button
+            ><button type="button" id="updates-confirm" class="primary">
+              Update summary
+            </button>
+          </span>
         </div>
       </div>
     </dialog>

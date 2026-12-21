@@ -632,7 +632,7 @@ mod tests {
         let date = d(2026, 12, 3);
         let today = d(2026, 12, 4);
         let first = parse_line_with("call 45m", today, Some(date), false).unwrap();
-        let old = store.add_manual_entry(&ws, &zone, &first).unwrap();
+        let _old = store.add_manual_entry(&ws, &zone, &first).unwrap();
         let before = manual_rows(&store, &ws, date);
         // An unknown id is a no-op, and so is an entry the store rejects.
         assert!(

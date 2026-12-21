@@ -12,7 +12,8 @@ const PAGES = [
 const search = new URLSearchParams(location.search);
 const page =
   location.pathname === "/settings" ||
-  (location.pathname === "/" && ["settings", "dashboard"].includes(search.get("view")))
+  (location.pathname === "/" &&
+    ["settings", "dashboard"].includes(search.get("view")))
     ? "settings"
     : location.pathname === "/" && search.get("view") === "knowledge"
       ? "space"
@@ -199,7 +200,9 @@ export function setLocked(locked, options = {}) {
     if (!notices.has("locked")) showNotice("locked", options);
   } else hideNotice("locked");
 }
-lockPill.addEventListener("click", () => notices.get("locked")?.scrollIntoView());
+lockPill.addEventListener("click", () =>
+  notices.get("locked")?.scrollIntoView(),
+);
 
 // ---- Frame: rail, content, footer ----
 
@@ -208,7 +211,10 @@ const railBody = document.querySelector("[data-shell-rail]") || make("div");
 railBody.classList.add("li-ri");
 const rail = make("nav", "li-rail");
 rail.id = "li-rail";
-rail.setAttribute("aria-label", document.body.dataset.rail || "Page navigation");
+rail.setAttribute(
+  "aria-label",
+  document.body.dataset.rail || "Page navigation",
+);
 rail.append(railBody);
 const scrim = make("div", "li-scrim");
 const app = make("div", "li-app");
@@ -220,19 +226,25 @@ export function setRailLabel(text) {
   rail.setAttribute("aria-label", text);
 }
 
+const narrowRail = matchMedia("(max-width: 959px)");
 export function closeRail() {
-  document.body.classList.remove("li-rail-open");
-  menuButton.setAttribute("aria-expanded", "false");
-  menuButton.setAttribute("aria-label", "Open navigation");
+  toggleRail(false);
 }
 function toggleRail(open) {
+  open = open && narrowRail.matches;
+  const returnFocus =
+    !open && narrowRail.matches && rail.contains(document.activeElement);
   document.body.classList.toggle("li-rail-open", open);
+  rail.inert = narrowRail.matches && !open;
   menuButton.setAttribute("aria-expanded", String(open));
   menuButton.setAttribute(
     "aria-label",
     open ? "Close navigation" : "Open navigation",
   );
+  if (returnFocus) menuButton.focus();
 }
+narrowRail.addEventListener("change", closeRail);
+closeRail();
 menuButton.addEventListener("click", () =>
   toggleRail(!document.body.classList.contains("li-rail-open")),
 );

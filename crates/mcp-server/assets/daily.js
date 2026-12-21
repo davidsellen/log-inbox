@@ -33,6 +33,7 @@ import {
 // Daily owns the selected day, draft edits, generation, and polling.
 const state = {
   csrf: null,
+  authenticated: false,
   data: null,
   overview: null,
   contextDetails: null,
@@ -158,6 +159,7 @@ async function boot() {
   );
   try {
     const session = await api("/api/v2/auth/session");
+    state.authenticated = true;
     state.csrf = session.csrf_token;
     hideNotice("signedout");
     setLocked(!state.csrf, { onSignedIn: signedIn });
@@ -177,11 +179,15 @@ async function boot() {
       notice(
         settings.workspaceSettings.active_profile
           ? "The mounted workspace changed. Review Daily settings before continuing."
-          : "Review and save Daily settings before generating your first record.",
+          : "Confirm your local setup in Settings → Agents to open Daily.",
         true,
       );
-      settings.requestSync();
-      await settings.openSettings("sync");
+      if (settings.workspaceSettings.active_profile) {
+        settings.requestSync();
+        await settings.openSettings("sync");
+      } else {
+        await settings.openSettings("agents");
+      }
       return;
     }
     await settings.loadAutomation();
@@ -208,7 +214,7 @@ async function boot() {
       );
     }
   } catch (error) {
-    if (error.status === 401) showLogin();
+    if (error.status === 401) await showLogin();
     else {
       $("daily-app").hidden = false;
       notice(error.message, true);
@@ -224,9 +230,20 @@ async function signedIn(result) {
   await boot();
 }
 
-function showLogin() {
-  $("main-shell").hidden = false;
-  $("settings-page").hidden = true;
+async function showLogin() {
+  state.authenticated = false;
+  state.csrf = null;
+  clearTimeout(refreshTimer);
+  const url = new URL(location.href);
+  state.date = validDate(url.searchParams.get("date"))
+    ? url.searchParams.get("date")
+    : state.date || localDate();
+  await selectView(
+    url.pathname === "/settings" ? "settings" : url.searchParams.get("view"),
+    false,
+    canonicalSection(url.searchParams.get("section")),
+    true,
+  );
   $("daily-app").hidden = true;
   setLocked(false);
   showNotice("signedout", { onSignedIn: signedIn });
@@ -237,7 +254,7 @@ async function retryConnection() {
   try {
     await api("/api/v2/auth/session");
   } catch (error) {
-    if (error.status === 401) showLogin();
+    if (error.status === 401) await showLogin();
   }
 }
 
@@ -259,6 +276,12 @@ async function loadDay() {
       })),
     ]);
     if (version !== dayLoadVersion || date !== state.date) return false;
+    if (
+      state.rebuildComparison &&
+      (state.rebuildComparison.identity.date !== date ||
+        state.rebuildComparison.identity.id !== data.current_revision?.id)
+    )
+      state.rebuildComparison = null;
     state.data = data;
     state.overview = overview;
     state.contextDetails = contextDetails;
@@ -266,6 +289,10 @@ async function loadDay() {
     state.contextDraft = null;
     setDayLoadState(false);
     render();
+    if (state.openUpdatesFor === date) {
+      state.openUpdatesFor = null;
+      openUpdates();
+    }
     return true;
   } catch (error) {
     if (version === dayLoadVersion && date === state.date)
@@ -289,18 +316,54 @@ function renderDaily() {
     day: "numeric",
   });
   $("destination").textContent = data.destination_path || "";
-  const freshness =
-    data.candidate_freshness === "update_available"
-      ? " · New evidence is available"
+  const newCount = newUpdates(data).length;
+  const notesChanged =
+    data.candidate_freshness === "update_available" && !newCount;
+  const freshness = newCount
+    ? ` · ${updatesLabel(newCount)}`
+    : notesChanged
+      ? " · Notes changed since this summary"
       : "";
   const expiry = data.expired_evidence_count
     ? ` · ${data.expired_evidence_count} source event${data.expired_evidence_count === 1 ? " has" : "s have"} expired`
     : "";
   const dismissed = data.day?.review_status === "dismissed";
   $("status").textContent = data.current_revision
-    ? `${applied ? "Applied to Markdown · " : ""}Revision ${data.current_revision.revision_number}${dismissed ? " · Dismissed" : ""}${freshness}${expiry}`
+    ? `${data.current_revision_reviewed ? "Reviewed · " : "Not reviewed · "}${applied ? "Applied to Markdown · " : ""}Revision ${data.current_revision.revision_number}${dismissed ? " · Dismissed" : ""}${freshness}${expiry}`
     : "";
-  $("dismiss").hidden = !data.current_revision;
+  $("review-badge").hidden = !data.current_revision;
+  $("review-badge").textContent = data.current_revision_reviewed
+    ? "Reviewed"
+    : "Not reviewed";
+  $("applied-badge").hidden = !applied;
+  $("revision-technical").textContent = data.current_revision
+    ? `Revision ${data.current_revision.revision_number} · ${data.current_revision.content_hash || ""}`
+    : "";
+  document.querySelector(".draft-safety").textContent = settings.syncOn
+    ? "Markdown changes only after you confirm Apply for this day."
+    : "Markdown sync is off. Review and export this saved summary here.";
+  const reviewed = data.reviewed_revision;
+  $("previous-review").hidden = !reviewed || data.current_revision_reviewed;
+  if (reviewed) {
+    $("previous-review-label").textContent =
+      `Previously reviewed revision ${reviewed.revision_number} · ${reviewed.reviewed_at}`;
+    $("previous-review-markdown").textContent =
+      data.reviewed_preview_markdown ||
+      reviewed.reviewed_preview_markdown ||
+      "";
+  }
+  $("mark-reviewed").hidden = !data.current_revision;
+  $("mark-reviewed").disabled =
+    !state.csrf ||
+    state.saving ||
+    (data.current_revision_reviewed && !pendingUpdateChoice());
+  $("mark-reviewed").textContent =
+    data.current_revision_reviewed && !pendingUpdateChoice()
+      ? "Reviewed"
+      : "Mark as reviewed";
+  $("download-markdown").hidden = !data.current_revision;
+  $("dismiss").hidden =
+    !data.current_revision || Boolean(data.current_revision_reviewed);
   $("dismiss").textContent = dismissed ? "Reopen" : "Dismiss";
   $("dismiss").disabled = !state.csrf || state.saving;
   $("generate").classList.toggle("primary", !data.current_revision);
@@ -319,13 +382,13 @@ function renderDaily() {
   $("preview").hidden = !data.current_revision;
   $("draft-save").hidden = !data.current_revision;
   $("file-details").hidden = !data.current_revision;
-  $("file-details-label").textContent = "Preview file";
+  $("file-details-label").textContent = "Preview Markdown";
   $("draft-intro").hidden = Boolean(data.current_revision);
   const apply = data.apply_status;
   const pending = apply && apply.state !== "finalized";
   const invalidContext = state.contextDetails?.status === "invalid";
   $("write-status").textContent = !settings.syncOn
-    ? "Markdown sync is off. Copy the draft to use it."
+    ? "Markdown sync is off. Review or export this saved summary."
     : applied
       ? "Applied to Markdown"
       : pending
@@ -344,16 +407,40 @@ function renderDaily() {
     $("apply-attention-detail").textContent =
       apply.failure_reason ||
       "Log Inbox will verify the journal, destination, and owned temporary file before doing anything.";
+    if (apply.can_preview_again === true)
+      $("apply-attention-detail").textContent +=
+        " The file conflict was verified. Use Review & save for a fresh preview, inspect the replacement, then Confirm Apply. If the file changes again, Verify and retry before proceeding.";
     $("retry-apply").hidden = !apply.can_retry;
     $("retry-apply").disabled = !state.csrf || state.saving;
   }
   $("review-apply").hidden =
     !data.current_revision || dismissed || !settings.syncOn;
-  $("review-apply").textContent = applied
-    ? "Review & reapply"
-    : "Review & save";
+  $("review-apply").textContent = newCount
+    ? `Review ${updatesLabel(newCount)}`
+    : applied
+      ? "Review & reapply"
+      : "Review & save";
+  const showUpdates =
+    Boolean(data.current_revision) &&
+    !dismissed &&
+    (!pending || apply.can_preview_again === true) &&
+    (newCount > 0 || notesChanged) &&
+    !activeAttempt();
+  $("updates-notice").hidden = !showUpdates;
+  if (showUpdates) {
+    $("updates-notice-text").textContent = newCount
+      ? `${newCount === 1 ? "1 update" : `${newCount} updates`} arrived after this summary was ${applied ? "saved" : "drafted"}.`
+      : "Your notes changed since this summary.";
+    $("updates-review").textContent = newCount
+      ? `Review ${updatesLabel(newCount)}`
+      : "Update summary";
+    $("updates-review").disabled = !state.csrf || state.saving;
+  }
   $("review-apply").disabled =
-    !state.csrf || state.saving || pending || invalidContext;
+    !state.csrf ||
+    state.saving ||
+    (pending && apply.can_preview_again !== true) ||
+    invalidContext;
 }
 
 function renderAttentionDays() {
@@ -385,6 +472,12 @@ function renderAttentionDays() {
     scheduled: "Scheduled",
     update_available: "New activity available",
   };
+  const labelFor = (day) =>
+    day.status === "update_available"
+      ? day.new_evidence_count
+        ? `${updatesLabel(day.new_evidence_count)} · Review`
+        : "Notes changed · Review"
+      : labels[day.status] || "Needs attention";
   $("attention-summary").textContent = `Needs attention (${days.length})`;
   const list = $("attention-list");
   list.className = "attention-list";
@@ -402,9 +495,13 @@ function renderAttentionDays() {
           day: "numeric",
         }),
       ),
-      el("small", "", labels[day.status] || "Needs attention"),
+      el("small", "", labelFor(day)),
     );
-    button.addEventListener("click", () => selectDay(day.local_date));
+    button.addEventListener("click", () =>
+      day.status === "update_available"
+        ? openDayUpdates(day.local_date)
+        : selectDay(day.local_date),
+    );
     list.append(button);
   }
 }
@@ -949,7 +1046,7 @@ function renderEvidence(events, decisions, deferrals) {
   const signalCount = events.filter(isLifecycleSignal).length;
   const workCount = events.length - signalCount;
   $("evidence-count").textContent =
-    `${workCount} work update${workCount === 1 ? "" : "s"}${signalCount ? ` · ${signalCount} session signal${signalCount === 1 ? "" : "s"}` : ""}${deferredCount ? ` · ${deferredCount} left for later` : ""}`;
+    `${workCount} work update${workCount === 1 ? "" : "s"}${signalCount ? ` · ${signalCount} session signal${signalCount === 1 ? "" : "s"}` : ""}${deferredCount ? ` · ${deferredCount} skipped` : ""}`;
   // Session start/stop pings fold into one group so reported work comes first.
   const signals = document.createElement("details");
   signals.className = "signal-group";
@@ -1155,12 +1252,12 @@ function renderEvidence(events, decisions, deferrals) {
     const controls = el("div", "evidence-controls");
     if (deferralsById.has(event.id)) {
       const reopen = action(
-        "Reopen",
+        "Undo skip",
         () => toggleLateEvidence(event.id, true),
         { disabled: !state.csrf },
       );
       controls.append(
-        el("span", "subtle", "Left for later — not part of this revision"),
+        el("span", "subtle", "Skipped — not part of this summary"),
         reopen,
       );
       row.append(controls);
@@ -1206,15 +1303,10 @@ function renderEvidence(events, decisions, deferrals) {
       controls.append(select, apply);
       row.append(controls);
     } else if (state.data.current_revision) {
-      const defer = action(
-        "Leave for later",
-        () => toggleLateEvidence(event.id, false),
-        { disabled: !state.csrf },
-      );
-      controls.append(
-        el("span", "subtle", "Arrived after this revision"),
-        defer,
-      );
+      const defer = action("Skip", () => toggleLateEvidence(event.id, false), {
+        disabled: !state.csrf,
+      });
+      controls.append(el("span", "subtle", "New since this summary"), defer);
       row.append(controls);
     }
     if (isLifecycleSignal(event)) signals.append(row);
@@ -1365,6 +1457,7 @@ async function applyAllEvidence() {
   } finally {
     state.saving = false;
     refreshEvidenceToolbar();
+    renderDaily();
   }
 }
 
@@ -1418,8 +1511,8 @@ async function toggleLateEvidence(eventId, reopen) {
     await loadDay();
     notice(
       reopen
-        ? "Late evidence reopened. Regenerate after restoring any expired source evidence."
-        : "Late evidence left for later. The preserved revision can now be reviewed and applied.",
+        ? "Update brought back. Review it to add it to the summary."
+        : "Update skipped. The summary stays as it is and can be saved.",
     );
   } catch (error) {
     notice(error.message, true);
@@ -1700,17 +1793,303 @@ async function saveCandidate() {
   }
 }
 
-async function reviewApply() {
+// New updates since the summary: choose which to add (rebuild, then review
+// before/after) and which to skip. Owner notes never appear here.
+function newUpdates(data = state.data) {
+  const ids = new Set(data?.new_event_ids || []);
+  return (data?.automated_evidence?.events || []).filter((event) =>
+    ids.has(event.id),
+  );
+}
+
+function updatesLabel(count) {
+  return `${count} new update${count === 1 ? "" : "s"}`;
+}
+
+function pendingUpdateChoice(data = state.data) {
+  return (
+    Boolean(data?.current_revision) &&
+    data.day?.review_status !== "dismissed" &&
+    (newUpdates(data).length > 0 ||
+      data.candidate_freshness === "update_available")
+  );
+}
+
+function openDayUpdates(date) {
+  if (date === state.date && state.data && !state.loadingDay) {
+    if (pendingUpdateChoice()) openUpdates();
+    else $("draft-card").scrollIntoView({ block: "start" });
+    return;
+  }
+  state.openUpdatesFor = date;
+  selectDay(date);
+}
+
+function updateTime(event) {
+  const time = new Date(event.timestamp).toLocaleTimeString(undefined, {
+    hour: "2-digit",
+    minute: "2-digit",
+  });
+  const who = String(event.source || "").split("/")[0];
+  return `${time} ${who}`.trim();
+}
+
+function openUpdates() {
+  if (!pendingUpdateChoice()) return;
+  if (hasPendingChanges()) {
+    notice(
+      "Save or cancel your pending edits before updating the summary.",
+      true,
+    );
+    return;
+  }
+  const updates = newUpdates();
+  const day = new Date(`${state.date}T12:00:00`).toLocaleDateString(undefined, {
+    weekday: "short",
+    month: "short",
+    day: "numeric",
+  });
+  $("updates-title").textContent = `Update ${day}`;
+  $("updates-intro").textContent = updates.length
+    ? `${updates.length === 1 ? "1 update" : `${updates.length} updates`} arrived after this summary was saved. Ticked ones go into the summary; unticked ones are skipped.`
+    : "Your notes changed since this summary. Update it to include them.";
+  const list = $("updates-list");
+  list.replaceChildren();
+  for (const event of updates) {
+    const row = el("label", "updates-row");
+    const box = document.createElement("input");
+    box.type = "checkbox";
+    box.checked = true;
+    box.value = event.id;
+    box.addEventListener("change", renderUpdateChoice);
+    row.append(
+      box,
+      el("span", "updates-meta", updateTime(event)),
+      el("span", "updates-text", event.message || ""),
+    );
+    list.append(row);
+  }
+  list.hidden = !updates.length;
+  $("updates-skip-all").hidden = !updates.length;
+  $("updates-edit-warning").hidden =
+    state.data.current_revision?.origin !== "structured_edit";
+  $("updates-step").hidden = !settings.syncOn;
+  $("updates-status").textContent = "";
+  renderUpdateChoice();
+  openDialog($("updates-dialog"));
+}
+
+function updateChoice() {
+  const boxes = [...$("updates-list").querySelectorAll("input")];
+  return {
+    include: boxes.filter((box) => box.checked).map((box) => box.value),
+    skip: boxes.filter((box) => !box.checked).map((box) => box.value),
+  };
+}
+
+function renderUpdateChoice() {
+  const { include, skip } = updateChoice();
+  const notesOnly = !include.length && !skip.length;
+  const busy = state.saving || Boolean(state.updateFlow);
+  $("updates-confirm").textContent = notesOnly
+    ? "Update summary"
+    : include.length
+      ? `Update summary with ${include.length}`
+      : skip.length === 1
+        ? "Skip this update"
+        : "Skip these updates";
+  $("updates-confirm").disabled = !state.csrf || busy;
+  $("updates-skip-all").disabled = !state.csrf || busy;
+}
+
+async function skipUpdates(ids) {
+  const revisionId = state.data.current_revision.id;
+  await api(`/api/v2/daily/${state.date}/late-evidence`, {
+    method: "POST",
+    body: JSON.stringify({ expected_revision_id: revisionId, event_ids: ids }),
+  });
+  return { date: state.date, revisionId, ids };
+}
+
+async function finishSkip(skipped) {
+  closeDialog($("updates-dialog"), true);
+  await loadDay();
+  const count = skipped.ids.length;
+  noticeWithUndo(
+    `${count === 1 ? "1 update" : `${count} updates`} skipped. Your summary is unchanged.`,
+    () => undoSkip(skipped),
+  );
+}
+
+function noticeWithUndo(message, undo) {
+  notice(message);
+  const button = el("button", "notice-action", "Undo");
+  button.type = "button";
+  button.addEventListener("click", undo, { once: true });
+  $("notice").append(button);
+}
+
+async function undoSkip(skipped) {
+  try {
+    await api(`/api/v2/daily/${skipped.date}/late-evidence`, {
+      method: "DELETE",
+      body: JSON.stringify({
+        expected_revision_id: skipped.revisionId,
+        event_ids: skipped.ids,
+      }),
+    });
+    if (state.date === skipped.date) await loadDay();
+    notice("Skipped updates are back.");
+  } catch (error) {
+    notice(error.message, true);
+  }
+}
+
+async function skipAllUpdates() {
+  const ids = newUpdates().map((event) => event.id);
+  if (!ids.length) return;
+  await runUpdateStep(async () => finishSkip(await skipUpdates(ids)));
+}
+
+async function confirmUpdates() {
+  const { include, skip } = updateChoice();
+  await runUpdateStep(async () => {
+    const skipped = skip.length ? await skipUpdates(skip) : null;
+    const notesChanged =
+      state.data.candidate_freshness === "update_available" &&
+      !newUpdates().length;
+    if (!include.length && !notesChanged && skipped) {
+      await finishSkip(skipped);
+      return;
+    }
+    if (skipped) await loadDay();
+    // Rebuild the draft with the ticked updates, then show before/after.
+    state.updateFlow = {
+      date: state.date,
+      previousRevisionId: state.data.current_revision?.id,
+      priorAttemptId: state.data.generation_attempt?.id || null,
+      previousMarkdown: state.data.preview_markdown || "",
+    };
+    $("updates-status").textContent = "Updating the summary…";
+    // generate() owns state.saving from here; updateFlow keeps buttons busy.
+    state.saving = false;
+    renderUpdateChoice();
+    await generate();
+  });
+  continueUpdateFlow();
+}
+
+async function runUpdateStep(step) {
+  $("updates-status").textContent = "";
+  state.saving = true;
+  renderUpdateChoice();
+  try {
+    await step();
+  } catch (error) {
+    state.updateFlow = null;
+    $("updates-status").textContent = error.message;
+  } finally {
+    state.saving = false;
+    renderUpdateChoice();
+  }
+}
+
+function failUpdateFlow(message) {
+  state.updateFlow = null;
+  $("updates-status").textContent =
+    message ||
+    "The summary could not be updated. Your saved summary is unchanged.";
+  renderUpdateChoice();
+}
+
+// Called on every render: once the rebuilt draft is in, move to step 2.
+function continueUpdateFlow() {
+  const flow = state.updateFlow;
+  if (!flow || state.saving) return;
+  if (flow.date !== state.date) {
+    state.updateFlow = null;
+    return;
+  }
+  if (state.retryError) {
+    failUpdateFlow(state.retryError.message);
+    return;
+  }
+  const attempt = state.data?.generation_attempt;
+  if (activeAttempt()) return;
+  if (state.data?.current_revision?.id === flow.previousRevisionId) {
+    const ended =
+      attempt &&
+      attempt.id !== flow.priorAttemptId &&
+      attempt.state !== "succeeded";
+    if (ended) failUpdateFlow();
+    return;
+  }
+  state.updateFlow = null;
+  closeDialog($("updates-dialog"), true);
+  state.rebuildComparison = {
+    identity: savedIdentity(),
+    before: flow.previousMarkdown,
+    after: state.data.preview_markdown || "",
+  };
+  showRebuildComparison();
+}
+
+async function reviewApply(options = {}) {
   if (state.saving) return;
-  if (!$("save-candidate").hidden) {
-    notice("Save your candidate edits before reviewing Apply.", true);
+  const operation = state.data?.apply_status;
+  if (
+    operation &&
+    operation.state !== "finalized" &&
+    operation.can_preview_again !== true
+  ) {
+    notice("Apply must be verified before a fresh preview is available.", true);
+    return;
+  }
+  if (state.rebuildComparison) {
+    showRebuildComparison();
+    return;
+  }
+  if (!options.afterUpdate && pendingUpdateChoice()) {
+    openUpdates();
+    return;
+  }
+  if (
+    state.editingDraft ||
+    !$("save-candidate").hidden ||
+    contextDraftChanged()
+  ) {
+    notice("Save or cancel your pending edits before reviewing Apply.", true);
     return;
   }
   state.saving = true;
   $("review-apply").disabled = true;
   try {
+    const startingDate = state.date;
     await saveEvidenceChanges();
-    state.applyPreview = await api(`/api/v2/daily/${state.date}/apply-preview`);
+    if (state.date !== startingDate) return;
+    const identity = savedIdentity();
+    const preview = await api(`/api/v2/daily/${identity.date}/apply-preview`);
+    if (!sameIdentity(identity) || hasPendingChanges()) return;
+    const fresh = await api(`/api/v2/daily/${identity.date}`);
+    if (!sameIdentity(identity) || hasPendingChanges()) return;
+    if (
+      preview.revision_id !== identity.id ||
+      (preview.review_projection_hash &&
+        preview.review_projection_hash !== identity.projection) ||
+      (identity.hash && preview.revision_content_hash !== identity.hash) ||
+      fresh.current_revision?.id !== identity.id ||
+      fresh.review_projection_hash !== identity.projection
+    ) {
+      await loadDay();
+      notice(
+        "The saved summary or evidence changed. Inspect it again before Apply.",
+        true,
+      );
+      return;
+    }
+    state.applyPreview = { ...preview, date: identity.date };
+    $("apply-review-consequence").textContent =
+      `Confirm Apply writes only this day’s managed block and marks revision ${state.data.current_revision.revision_number} reviewed. It becomes preferred on the time report; hours, attribution and manual description overrides are preserved.`;
     $("apply-target").textContent =
       `Destination: ${state.applyPreview.destination_path}${state.applyPreview.will_create_note ? " · new note" : ""}`;
     const { previous_block, next_block, block_id } = state.applyPreview;
@@ -1722,12 +2101,20 @@ async function reviewApply() {
       previous_block || "(No managed block yet)";
     $("apply-after-raw").textContent = next_block;
     $("apply-technical-details").open = false;
+    $("apply-step").hidden = !options.afterUpdate;
     openDialog($("apply-dialog"));
   } catch (error) {
     notice(error.message, true);
   } finally {
     state.saving = false;
-    $("review-apply").disabled = !state.csrf;
+    const operation = state.data?.apply_status;
+    $("review-apply").disabled =
+      !state.csrf ||
+      Boolean(
+        operation &&
+        operation.state !== "finalized" &&
+        operation.can_preview_again !== true,
+      );
   }
 }
 
@@ -1736,11 +2123,12 @@ async function confirmApply() {
   const preview = state.applyPreview;
   $("confirm-apply").disabled = true;
   try {
-    const result = await api(`/api/v2/daily/${state.date}/apply`, {
+    const result = await api(`/api/v2/daily/${preview.date}/apply`, {
       method: "POST",
       body: JSON.stringify({
         expected_revision_id: preview.revision_id,
         expected_revision_content_hash: preview.revision_content_hash,
+        expected_review_projection_hash: preview.review_projection_hash,
         destination_path: preview.destination_path,
         expected_old_block_hash: preview.expected_old_block_hash,
         intended_new_block_hash: preview.intended_new_block_hash,
@@ -1749,12 +2137,21 @@ async function confirmApply() {
         expected_updated_content_hash: preview.updated_content_hash,
       }),
     });
+    if (state.date !== preview.date) return;
     closeDialog($("apply-dialog"));
     await loadDay();
     notice(
       `${result.idempotent ? "Already applied" : "Applied"} to ${result.destination_path}.`,
     );
   } catch (error) {
+    if (
+      error.status === 409 &&
+      state.date === preview.date &&
+      !hasPendingChanges()
+    ) {
+      closeDialog($("apply-dialog"));
+      await loadDay();
+    }
     notice(error.message, true);
   } finally {
     $("confirm-apply").disabled = false;
@@ -2036,7 +2433,7 @@ function renderGeneration() {
   $("signal-precheck-record").disabled = !state.csrf || state.saving;
   $("signal-precheck-continue").disabled = !state.csrf || state.saving;
   const applied = state.data?.day?.review_status === "applied";
-  if (applied) {
+  if (applied || (state.data?.current_revision_reviewed && !activeAttempt())) {
     $("generation-status").hidden = true;
     $("reference-recovery").hidden = true;
     document.querySelector("#draft-card .draft-start").hidden = false;
@@ -2221,10 +2618,13 @@ function renderAttemptMessage(attempt) {
       timer.setAttribute("aria-hidden", "true");
       message.append(timer);
     } else if (attempt.state === "succeeded") {
-      message.textContent = "Draft ready to review. Nothing has been written.";
+      message.textContent = "Saved summary ready to review.";
     } else if (attempt.state === "canceled") {
       message.textContent =
         "Cancelled. Your notes, activity and earlier draft are unchanged.";
+    } else if (attempt.failure_code === "source_evidence_unrepresentable") {
+      message.textContent =
+        "The activity cannot fit safely in a prepared draft. Review the activity or use an activity record. Your notes, activity and earlier draft are unchanged.";
     } else if (attempt.failure_code === "reference_context_invalid") {
       message.textContent =
         "Reference notes need attention. Your notes, activity and earlier draft are unchanged.";
@@ -2275,8 +2675,28 @@ function renderIntake(intake) {
 }
 
 function render() {
+  // Evidence choices can change the projection without creating a revision.
+  // Keep the original comparison baseline, but require acceptance of the fresh
+  // server preview and identity before any completion action.
+  if (
+    state.rebuildComparison &&
+    (state.rebuildComparison.identity.date !== state.date ||
+      state.rebuildComparison.identity.id !== state.data?.current_revision?.id)
+  )
+    state.rebuildComparison = null;
+  if (
+    state.rebuildComparison &&
+    !sameIdentity(state.rebuildComparison.identity)
+  ) {
+    state.rebuildComparison = {
+      ...state.rebuildComparison,
+      identity: savedIdentity(),
+      after: state.data.preview_markdown || "",
+    };
+  }
   renderDaily();
   renderGeneration();
+  continueUpdateFlow();
   rail.update();
   $("copy-draft").hidden = !state.data?.current_revision;
   $("copy-draft").disabled = Boolean(state.editingDraft);
@@ -2295,6 +2715,7 @@ function scheduleRefresh() {
 }
 
 async function refreshStatus() {
+  if (!state.authenticated) return;
   if (state.loadingDay || state.dayLoadError || !state.data) {
     scheduleRefresh();
     return;
@@ -2438,6 +2859,7 @@ const {
   closeDialog,
   navigationBusy,
   installNavigation,
+  useDefaultDay,
 } = createNavigation({
   state,
   notice,
@@ -2461,6 +2883,7 @@ const settings = createSettings({
   generate,
   loadDay,
   hasPendingChanges,
+  useDefaultDay,
 });
 const dashboard = createDashboard({
   api,
@@ -2491,7 +2914,140 @@ function toggleDraftEditor() {
   $("copy-draft").disabled = Boolean(state.editingDraft);
 }
 
+function showRebuildComparison() {
+  const comparison = state.rebuildComparison;
+  if (!comparison || !sameIdentity(comparison.identity)) return;
+  $("rebuild-before").textContent = comparison.before;
+  $("rebuild-after").textContent = comparison.after;
+  const skipped = state.data.active_late_evidence_deferrals || [];
+  $("rebuild-skipped").hidden = !skipped.length;
+  $("rebuild-skipped-list").replaceChildren();
+  for (const item of skipped) {
+    const event = state.data.automated_evidence?.events?.find(
+      (event) => event.id === item.event_id,
+    );
+    const row = el("div", "updates-row");
+    const undo = el("button", "", "Undo skip");
+    undo.type = "button";
+    undo.addEventListener("click", async () => {
+      if (!sameIdentity(comparison.identity)) return;
+      undo.disabled = true;
+      await toggleLateEvidence(item.event_id, true);
+      state.rebuildComparison = null;
+      closeDialog($("rebuild-dialog"));
+    });
+    row.append(
+      el("span", "", event?.message || "Skipped activity update"),
+      undo,
+    );
+    $("rebuild-skipped-list").append(row);
+  }
+
+  openDialog($("rebuild-dialog"));
+}
+
+function savedIdentity() {
+  return {
+    date: state.date,
+    id: state.data?.current_revision?.id,
+    hash: state.data?.current_revision?.content_hash,
+    projection: state.data?.review_projection_hash,
+  };
+}
+function sameIdentity(identity) {
+  const current = savedIdentity();
+  return (
+    !state.loadingDay &&
+    identity.date === current.date &&
+    identity.id === current.id &&
+    identity.hash === current.hash &&
+    identity.projection === current.projection
+  );
+}
+function exportReady() {
+  if (state.rebuildComparison) {
+    showRebuildComparison();
+    return false;
+  }
+  if (
+    state.loadingDay ||
+    state.dayLoadError ||
+    state.saving ||
+    !state.data?.current_revision ||
+    state.data.local_date !== state.date ||
+    hasPendingChanges()
+  ) {
+    notice(
+      "Save or cancel pending edits and wait for this day to load before reviewing or exporting.",
+      true,
+    );
+    return false;
+  }
+  return true;
+}
+async function markReviewed() {
+  if (!exportReady()) return;
+  if (pendingUpdateChoice()) {
+    openUpdates();
+    return;
+  }
+  const identity = savedIdentity();
+  state.saving = true;
+  $("mark-reviewed").disabled = true;
+  try {
+    await api(`/api/v2/daily/${identity.date}/review`, {
+      method: "POST",
+      body: JSON.stringify({
+        expected_revision_id: identity.id,
+        expected_revision_content_hash: identity.hash,
+        expected_review_projection_hash: identity.projection,
+      }),
+    });
+    if (!sameIdentity(identity) || hasPendingChanges()) return;
+    await loadDay();
+    notice(
+      "Saved summary marked as reviewed. Nothing was written to Markdown.",
+    );
+  } catch (error) {
+    if (identity.date !== state.date) return;
+    if (error.status === 409) {
+      if (hasPendingChanges()) {
+        notice(
+          "The saved summary or evidence changed. Your pending edits are retained; save or cancel them before refreshing and reviewing again.",
+          true,
+        );
+        return;
+      }
+      await loadDay();
+      notice(
+        "The saved summary or evidence changed. Inspect the refreshed summary before marking it reviewed again.",
+        true,
+      );
+    } else notice(error.message, true);
+  } finally {
+    state.saving = false;
+    if (identity.date === state.date) {
+      if (!hasPendingChanges()) render();
+      else $("mark-reviewed").disabled = false;
+    }
+  }
+}
+function downloadMarkdown() {
+  if (!exportReady()) return;
+  const url = URL.createObjectURL(
+    new Blob([state.data.preview_markdown || ""], {
+      type: "text/markdown;charset=utf-8",
+    }),
+  );
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = `daily-${state.date}.md`;
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
 async function copyDraft() {
+  if (!exportReady()) return;
   if (hasPendingChanges()) {
     notice(
       "Save or cancel your pending choices before copying the draft.",
@@ -2501,10 +3057,10 @@ async function copyDraft() {
   }
   try {
     await navigator.clipboard.writeText(state.data.preview_markdown || "");
-    notice("Draft copied. Nothing has been written to your note.");
+    notice("Summary copied. Review and Markdown file state are unchanged.");
   } catch {
     notice(
-      "Copy unavailable. Open Preview file and select the text to copy.",
+      "Copy unavailable. Open Preview Markdown and select the text to copy.",
       true,
     );
   }
@@ -2532,6 +3088,26 @@ async function cancelGeneration() {
 }
 
 function bindDailyEvents() {
+  $("rebuild-later").addEventListener("click", () =>
+    closeDialog($("rebuild-dialog")),
+  );
+  $("rebuild-accept").addEventListener("click", () => {
+    if (!sameIdentity(state.rebuildComparison?.identity || {})) {
+      closeDialog($("rebuild-dialog"));
+      state.rebuildComparison = null;
+      notice(
+        "The saved summary changed. Inspect it again before reviewing.",
+        true,
+      );
+      return;
+    }
+    state.rebuildComparison = null;
+    closeDialog($("rebuild-dialog"));
+    notice(
+      "Updated summary accepted. You can now mark it reviewed or export it.",
+    );
+    if (settings.syncOn) reviewApply({ afterUpdate: true });
+  });
   $("previous-day").addEventListener("click", () => shiftDay(-1));
   $("next-day").addEventListener("click", () => shiftDay(1));
   $("today").addEventListener("click", () =>
@@ -2556,7 +3132,16 @@ function bindDailyEvents() {
   $("cancel-comparison").addEventListener("click", closeComparison);
   $("finish-comparison").addEventListener("click", closeComparison);
   $("save-candidate").addEventListener("click", saveCandidate);
-  $("review-apply").addEventListener("click", reviewApply);
+  $("review-apply").addEventListener("click", () => reviewApply());
+  $("updates-review").addEventListener("click", openUpdates);
+  $("updates-confirm").addEventListener("click", confirmUpdates);
+  $("updates-skip-all").addEventListener("click", skipAllUpdates);
+  const closeUpdates = () => {
+    state.updateFlow = null;
+    closeDialog($("updates-dialog"), true);
+  };
+  $("close-updates").addEventListener("click", closeUpdates);
+  $("updates-cancel").addEventListener("click", closeUpdates);
   $("confirm-apply").addEventListener("click", confirmApply);
   $("retry-apply").addEventListener("click", retryApply);
   const closeApply = () => closeDialog($("apply-dialog"));
@@ -2572,6 +3157,8 @@ function bindDailyEvents() {
   });
   $("edit-draft").addEventListener("click", toggleDraftEditor);
   $("copy-draft").addEventListener("click", copyDraft);
+  $("mark-reviewed").addEventListener("click", markReviewed);
+  $("download-markdown").addEventListener("click", downloadMarkdown);
   $("cancel-generation").addEventListener("click", cancelGeneration);
   $("generation-repair-settings").addEventListener("click", () =>
     settings.openSettings("draft"),

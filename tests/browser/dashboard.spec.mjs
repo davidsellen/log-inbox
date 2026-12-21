@@ -33,7 +33,7 @@ const dailyAssets = Object.fromEntries(await Promise.all([
   await readFile(new URL(`../../crates/mcp-server/assets/${name}`, import.meta.url), "utf8")
 ])));
 
-function dailyResponse(date = "2026-09-08", { revisionId = "revision_1", origin = "generated", freshness = "current", applyStatus = null, dismissed = false, reviewStatus = null, lateEvidence = false, lateDeferred = false, contextSnapshot = null, evidenceDisposition = null } = {}) {
+function dailyResponse(date = "2026-09-08", { revisionId = "revision_1", origin = "generated", freshness = "current", applyStatus = null, dismissed = false, reviewStatus = null, lateEvidence = false, lateDeferred = false, lateIncluded = false, contextSnapshot = null, evidenceDisposition = null } = {}) {
   const events = [{ id: "evt_1", source: "codex/fedora", timestamp: `${date}T09:00:00Z`, message: "Validated the Daily workflow." }];
   if (lateEvidence) events.push({ id: "evt_late", source: "codex/fedora", timestamp: `${date}T10:00:00Z`, message: "Late deployment evidence." });
   return {
@@ -70,12 +70,13 @@ function dailyResponse(date = "2026-09-08", { revisionId = "revision_1", origin 
         }]
       }
     },
-    current_snapshot: { id: "snapshot_1", event_ids: ["evt_1"] },
+    current_snapshot: { id: "snapshot_1", event_ids: lateIncluded ? ["evt_1", "evt_late"] : ["evt_1"] },
     current_context_snapshot: contextSnapshot,
     current_snapshot_evidence: [{ event_id: "evt_1", available: true, position: 0, event_digest: "digest", disposition: evidenceDisposition }],
     active_late_evidence_deferrals: lateDeferred ? [{ workspace_id: "workspace_fixture", local_date: date, revision_id: "revision_1", event_id: "evt_late", available: true, event_digest: "late_digest", deferred_at: `${date}T11:00:00Z`, reopened_at: null }] : [],
-    candidate_freshness: lateEvidence ? (lateDeferred ? "current" : "update_available") : freshness,
-    new_evidence_count: lateEvidence ? (lateDeferred ? 0 : 1) : (freshness === "update_available" ? 1 : 0),
+    candidate_freshness: lateEvidence ? (lateDeferred || lateIncluded ? "current" : "update_available") : freshness,
+    new_evidence_count: lateEvidence ? (lateDeferred || lateIncluded ? 0 : 1) : (freshness === "update_available" ? 1 : 0),
+    new_event_ids: lateEvidence && !lateDeferred && !lateIncluded ? ["evt_late"] : [],
     expired_evidence_count: 0,
     evidence_complete: true,
     preview_markdown: "### My notes\n\n- Discussed the trade-off with the team.\n\n### Automated activity\n\n#### Daily workflow\n\n- **Outcome:** Built a predictable Daily review.",
@@ -127,6 +128,7 @@ async function mockDaily(page, { dailyStatus = 200, origin = "generated", freshn
   let lateDeferred = false;
   let currentOrigin = origin;
   let currentRevisionId = "revision_1";
+  let lateIncluded = false;
   let manualDeleted = false;
   let evidenceDisposition = null;
   let currentContextDetails = structuredClone(contextDetails);
@@ -248,7 +250,7 @@ async function mockDaily(page, { dailyStatus = 200, origin = "generated", freshn
       return route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ operation_id: "refocus_fixture", status: "completed", backup_file: "backup.sqlite3", imported_items: migrationItems.length, cleaned_files: 0, preserved_items: migrationItems.length, retried_preparation_runs: 5 }) });
     }
     if (url.pathname === "/api/v2/daily/overview" && request.method() === "GET") return route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ today: "2026-09-08", timezone: "Europe/Stockholm", missed_count: 1, days: [{ local_date: "2026-09-08", status: freshness === "update_available" ? "update_available" : "in_review", event_count: 1, manual_entry_count: 1, revision_number: 1, new_evidence_count: freshness === "update_available" ? 1 : 0, manual_entries_changed: false, expired_evidence_count: 0, schedule_state: null, schedule_error: null }, { local_date: "2026-09-07", status: "generation_failed", event_count: 2, manual_entry_count: 0, revision_number: null, new_evidence_count: 0, manual_entries_changed: false, expired_evidence_count: 0, schedule_state: "failed", schedule_error: "model unavailable" }] }) });
-    if (url.pathname.endsWith("/apply-preview") && request.method() === "GET") return route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ workspace_id: "workspace_fixture", local_date: "2026-09-08", destination_path: "Work Log/2026/Sep/Daily log 2026-09-08.md", revision_id: "revision_1", revision_content_hash: "a".repeat(64), block_id: "day_fixture", will_create_note: false, template_used: null, previous_block: "<!-- log-inbox:daily:day_fixture:begin -->\nOld\n<!-- log-inbox:daily:day_fixture:end -->", next_block: "<!-- log-inbox:daily:day_fixture:begin -->\nReviewed Daily\n<!-- log-inbox:daily:day_fixture:end -->", expected_old_block_hash: "b".repeat(64), intended_new_block_hash: "c".repeat(64), expected_target_exists: true, expected_original_content_hash: "e".repeat(64), updated_content_hash: "d".repeat(64) }) });
+    if (url.pathname.endsWith("/apply-preview") && request.method() === "GET") return route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ workspace_id: "workspace_fixture", local_date: "2026-09-08", destination_path: "Work Log/2026/Sep/Daily log 2026-09-08.md", revision_id: currentRevisionId, revision_content_hash: "a".repeat(64), block_id: "day_fixture", will_create_note: false, template_used: null, previous_block: "<!-- log-inbox:daily:day_fixture:begin -->\nOld\n<!-- log-inbox:daily:day_fixture:end -->", next_block: "<!-- log-inbox:daily:day_fixture:begin -->\nReviewed Daily\n<!-- log-inbox:daily:day_fixture:end -->", expected_old_block_hash: "b".repeat(64), intended_new_block_hash: "c".repeat(64), expected_target_exists: true, expected_original_content_hash: "e".repeat(64), updated_content_hash: "d".repeat(64) }) });
     if (url.pathname.endsWith("/retry") && request.method() === "POST") {
       currentApplyStatus = { ...currentApplyStatus, state: "finalized", failure_reason: null, can_retry: false };
       return route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ operation: currentApplyStatus }) });
@@ -275,7 +277,7 @@ async function mockDaily(page, { dailyStatus = 200, origin = "generated", freshn
     const match = url.pathname.match(/^\/api\/v2\/daily\/(\d{4}-\d{2}-\d{2})$/);
     if (match && request.method() === "GET") {
       if (dailyStatus !== 200) return route.fulfill({ status: dailyStatus, contentType: "application/json", body: JSON.stringify({ error: "Daily fixture unavailable" }) });
-      const response = dailyResponse(match[1], { revisionId: currentRevisionId, origin: currentOrigin, freshness, applyStatus: currentApplyStatus, dismissed, lateEvidence, lateDeferred, contextSnapshot: currentContextDetails.snapshot || null, evidenceDisposition });
+      const response = dailyResponse(match[1], { revisionId: currentRevisionId, origin: currentOrigin, freshness, applyStatus: currentApplyStatus, dismissed, lateEvidence, lateDeferred, lateIncluded, contextSnapshot: currentContextDetails.snapshot || null, evidenceDisposition });
       if (manualDeleted) {
         response.manual_entries = [];
         response.candidate_freshness = "update_available";
@@ -285,6 +287,15 @@ async function mockDaily(page, { dailyStatus = 200, origin = "generated", freshn
     if (/^\/api\/v2\/daily\/\d{4}-\d{2}-\d{2}\/evidence$/.test(url.pathname) && request.method() === "PUT") {
       evidenceDisposition = request.postDataJSON().decisions[0]?.disposition || null;
       return route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify([{ event_id: "evt_1", available: true, position: 0, event_digest: "digest", disposition: evidenceDisposition }]) });
+    }
+    if (url.pathname.endsWith("/late-evidence") && ["POST", "DELETE"].includes(request.method())) {
+      lateDeferred = request.method() === "POST";
+      return route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(lateDeferred ? { skipped: 1 } : { reopened: 1 }) });
+    }
+    if (lateEvidence && url.pathname.endsWith("/generate") && request.method() === "POST") {
+      lateIncluded = !lateDeferred;
+      currentRevisionId = "revision_2";
+      return route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ revision: { id: currentRevisionId } }) });
     }
     if (url.pathname.endsWith("/late-evidence/evt_late") && ["POST", "DELETE"].includes(request.method())) {
       lateDeferred = request.method() === "POST";
@@ -563,7 +574,7 @@ test("Applied days allow reapplying through the exact managed-block review", asy
   await expect(page.locator("#apply-after")).toHaveText("Reviewed Daily");
   expect(requests.some(request => request.path.endsWith("/apply-preview") && request.method === "GET")).toBe(true);
   expect(requests.some(request => request.path.endsWith("/apply") && request.method === "POST")).toBe(false);
-  await page.getByRole("button", { name: "Save to note", exact: true }).click();
+  await page.getByRole("button", { name: "Confirm Apply", exact: true }).click();
   await expect.poll(() => requests.find(request => request.path.endsWith("/apply") && request.method === "POST")?.body).toMatchObject({
     expected_revision_id: "revision_1",
     expected_revision_content_hash: "a".repeat(64),
@@ -1182,12 +1193,12 @@ test("Daily explains a legacy failed preparation without an attempt record",asyn
 test("Copy draft uses the reviewed preview and disables copying unsaved edits",async({page})=>{
   const requests=await mockDaily(page);await openDaily(page);
   await page.evaluate(()=>Object.defineProperty(navigator,"clipboard",{configurable:true,value:{writeText:async text=>{window.copiedDraft=text;}}}));
-  await page.getByRole("button",{name:"Copy draft",exact:true}).click();
+  await page.getByRole("button",{name:"Copy summary",exact:true}).click();
   await expect.poll(()=>page.evaluate(()=>window.copiedDraft)).toBe(dailyResponse().preview_markdown);
-  await expect(page.locator("#notice")).toContainText("Nothing has been written");
+  await expect(page.locator("#notice")).toContainText("Review and Markdown file state are unchanged");
   await page.getByRole("button",{name:"Edit draft",exact:true}).click();
   await page.getByLabel("Workstream 1 title").fill("Unsaved title");
-  await expect(page.getByRole("button",{name:"Copy draft",exact:true})).toBeDisabled();
+  await expect(page.getByRole("button",{name:"Copy summary",exact:true})).toBeDisabled();
   expect(requests.filter(request=>request.path.endsWith("/apply")&&request.method==="POST")).toHaveLength(0);
 });
 
@@ -1224,7 +1235,7 @@ test("Readable mapped clauses align with Copy and Apply after evidence exclusion
     await expect(draft).toContainText(beta);await expect(draft).not.toContainText(alpha);
     await expect(draft).not.toContainText("Legacy mixed-source prose");await expect(draft).not.toContainText("Malformed mapped prose");
     await page.evaluate(()=>Object.defineProperty(navigator,"clipboard",{configurable:true,value:{writeText:async text=>{window.copiedDraft=text;}}}));
-    await page.getByRole("button",{name:"Copy draft",exact:true}).click();
+    await page.getByRole("button",{name:"Copy summary",exact:true}).click();
     await expect.poll(()=>page.evaluate(()=>window.copiedDraft)).toContain(beta);
     expect(await page.evaluate(()=>window.copiedDraft)).not.toContain(alpha);
     await page.getByRole("button",{name:"Review & save"}).click();
@@ -1269,7 +1280,7 @@ test("Source reports stay collapsed, historical and read-only through edits",asy
   await expect(reports).toContainText("not current actions");
   await expect(reports).not.toContainText("Excluded report.");
   await page.evaluate(()=>Object.defineProperty(navigator,"clipboard",{configurable:true,value:{writeText:async text=>{window.copiedDraft=text;}}}));
-  await page.getByRole("button",{name:"Copy draft",exact:true}).click();
+  await page.getByRole("button",{name:"Copy summary",exact:true}).click();
   await expect.poll(()=>page.evaluate(()=>window.copiedDraft)).toContain("Built a predictable Daily review.");
   expect(await page.evaluate(()=>window.copiedDraft)).not.toContain("Earlier acceptance was pending.");
   await page.getByRole("button",{name:"Edit draft",exact:true}).click();
@@ -1362,7 +1373,7 @@ test("Daily waits for an accepted background draft before showing it",async({pag
   await expect(page.locator("#readable-draft")).toBeHidden();
   finished=true;
   await expect(page.locator("#readable-draft")).toContainText("Built a predictable Daily review.",{timeout:8000});
-  await expect(page.locator("#generation-message")).toContainText("Draft ready to review");
+  await expect(page.locator("#generation-message")).toContainText("Saved summary ready to review");
   await expect(page.getByRole("button",{name:"Review & save",exact:true})).toBeEnabled();
 });
 
@@ -1463,7 +1474,12 @@ test("Failed preparation keeps activity scrollable, searchable and navigable", a
   await expect(page.locator("#activity-empty")).toBeVisible();
   await expect(page.getByRole("button", { name: "Next activity", exact: true })).toBeDisabled();
   await page.getByLabel("Search automated activity").fill("");
+  // Scrolling the activity list stays inside it; the page and the failure notice do not move.
+  // (Activity sits in its own column, so the notice's exact fold position depends on fonts.)
+  const pageScroll = await page.evaluate(() => scrollY);
   await page.locator("#evidence").evaluate(node => { node.scrollTop = node.scrollHeight; });
+  expect(await page.evaluate(() => scrollY)).toBe(pageScroll);
+  await page.locator("#generation-status").scrollIntoViewIfNeeded();
   await expect(page.locator("#generation-status")).toBeInViewport();
   await expect(page.locator("#generation-message")).toContainText("The last attempt didn't finish");
   await expect(page.getByRole("button", { name: "Try again", exact: true })).toBeVisible();
@@ -1498,15 +1514,28 @@ test("Activity record is opt-in, compact, editable and uses the existing save pr
   data.day.generation_status = "failed";
   data.generation_attempt = { id: "failed_attempt", state: "failed", stage: "complete", error: "Model unavailable", started_at: "2026-09-08T09:00:00Z" };
   await page.route("**/api/v2/daily/2026-09-08", route => route.fulfill({json:data}));
+  await page.route("**/api/v2/daily/2026-09-08/apply-preview", route => route.fulfill({ json: {
+    revision_id: data.current_revision.id,
+    revision_content_hash: data.current_revision.content_hash,
+    review_projection_hash: data.review_projection_hash,
+    destination_path: data.destination_path,
+    block_id: "day_fixture", previous_block: null,
+    next_block: `<!-- log-inbox:daily:day_fixture:begin -->\n${data.preview_markdown}\n<!-- log-inbox:daily:day_fixture:end -->`,
+  } }));
+  data.review_projection_hash = "d".repeat(64);
   let created = 0;
   await page.route("**/api/v2/daily/2026-09-08/activity-record", route => {
     created++;
-    data.current_revision={id:"activity_1",revision_number:1,origin:"structured_edit",content:{schema_version:2,manual_entry_ids:["manual_1"],open_questions:[],workstreams:[{id:"task_1",title:"Daily workflow",evidence_event_ids:["evt_1"],activity:[{text:"Validated the Daily workflow.",evidence_event_ids:["evt_1"]}]}]}};
+    data.current_revision={id:"activity_1",content_hash:"b".repeat(64),revision_number:1,origin:"structured_edit",content:{schema_version:2,manual_entry_ids:["manual_1"],open_questions:[],workstreams:[{id:"task_1",title:"Daily workflow",evidence_event_ids:["evt_1"],activity:[{text:"Validated the Daily workflow.",evidence_event_ids:["evt_1"]}]}]}};
     data.preview_markdown="Activity record · not AI-summarized\nValidated the Daily workflow.";
     return route.fulfill({status:201,json:data.current_revision});
   });
   await page.route("**/api/v2/daily/2026-09-08/candidate", route => {
     data.current_revision.content=route.request().postDataJSON().content;
+    data.current_revision.id = "activity_2";
+    data.current_revision.revision_number = 2;
+    data.current_revision.content_hash = "c".repeat(64);
+    data.review_projection_hash = "e".repeat(64);
     return route.fulfill({json:data.current_revision});
   });
   await openDaily(page);
@@ -1607,7 +1636,7 @@ test("refocused Daily reviews the exact managed block before Apply", async ({ pa
   await expect(page.locator("#apply-target")).toContainText("Work Log/2026/Sep");
   await expect(page.locator("#apply-before")).toContainText("Old");
   await expect(page.locator("#apply-after")).toContainText("Reviewed Daily");
-  await page.getByRole("button", { name: "Save to note" }).click();
+  await page.getByRole("button", { name: "Confirm Apply" }).click();
 
   await expect.poll(() => requests.find(request => request.path.endsWith("/apply") && request.method === "POST")?.body).toMatchObject({
     expected_revision_id: "revision_1",
@@ -1650,6 +1679,8 @@ test("refocused Daily restores in-memory CSRF authority from its session after r
 test("refocused Daily previews and saves first-run destination settings on the page", async ({ page }) => {
   const requests = await mockDaily(page, { workspaceProfile: null });
   await openDaily(page);
+  await page.locator('[data-settings-link="sync"]').click();
+  await page.locator("#sync-turn-on").click();
 
   await expect(page.getByRole("heading", { name: "Settings", exact: true })).toBeVisible();
   await page.getByLabel("Daily folder").fill("Journal");
@@ -1749,23 +1780,93 @@ test("refocused Daily dismisses and reopens the exact visible candidate", async 
   expect(dismissRequests[0].body).toEqual({ expected_revision_id: "revision_1" });
 });
 
-test("refocused Daily explicitly leaves late evidence for later and reopens it", async ({ page }) => {
+test("refocused Daily skips one late update from Activity and undoes it", async ({ page }) => {
   const requests = await mockDaily(page, { lateEvidence: true });
   await openDaily(page);
 
   await expect(page.locator("#activity-details")).not.toHaveAttribute("open", "");
   await showActivity(page);
-  await expect(page.getByText("Late deployment evidence.")).toBeVisible();
-  await page.getByRole("button", { name: "Leave for later" }).click();
-  await expect(page.getByText("Left for later — not part of this revision")).toBeVisible();
-  await expect(page.locator("#evidence-count")).toContainText("1 left for later");
-  await expect(page.locator("#notice")).toContainText("preserved revision can now be reviewed and applied");
-  await page.getByRole("button", { name: "Reopen", exact: true }).click();
-  await expect(page.getByRole("button", { name: "Leave for later" })).toBeVisible();
+  await expect(page.getByText("Late deployment evidence.").first()).toBeVisible();
+  await expect(page.getByText("New since this summary")).toBeVisible();
+  await page.getByRole("button", { name: "Skip", exact: true }).click();
+  await expect(page.getByText("Skipped — not part of this summary")).toBeVisible();
+  await expect(page.locator("#evidence-count")).toContainText("1 skipped");
+  await expect(page.locator("#notice")).toContainText("Update skipped");
+  await page.getByRole("button", { name: "Undo skip" }).click();
+  await expect(page.getByRole("button", { name: "Skip", exact: true })).toBeVisible();
 
   const lateRequests = requests.filter(request => request.path.endsWith("/late-evidence/evt_late"));
   expect(lateRequests.map(request => request.method)).toEqual(["POST", "DELETE"]);
   expect(lateRequests[0].body).toEqual({ expected_revision_id: "revision_1" });
+});
+
+test("Daily new updates: Review opens the choice, Skip all clears it and Undo brings it back", async ({ page }) => {
+  const requests = await mockDaily(page, { lateEvidence: true });
+  await openDaily(page);
+
+  await expect(page.locator("#status")).toContainText("1 new update");
+  await expect(page.locator("#updates-notice")).toContainText("1 update arrived after this summary");
+  await page.locator("#updates-review").click();
+  const dialog = page.locator("#updates-dialog");
+  await expect(dialog).toBeVisible();
+  await expect(dialog.getByRole("checkbox", { name: /Late deployment evidence/ })).toBeChecked();
+  await expect(dialog.getByRole("button", { name: "Update summary with 1" })).toBeVisible();
+  await dialog.getByRole("button", { name: "Skip all" }).click();
+  await expect(dialog).toBeHidden();
+  await expect(page.locator("#notice")).toContainText("1 update skipped. Your summary is unchanged.");
+  await expect(page.locator("#updates-notice")).toBeHidden();
+  await page.locator("#notice").getByRole("button", { name: "Undo" }).click();
+  await expect(page.locator("#updates-notice")).toBeVisible();
+
+  const batch = requests.filter(request => request.path.endsWith("/late-evidence"));
+  expect(batch.map(request => request.method)).toEqual(["POST", "DELETE"]);
+  expect(batch[0].body).toEqual({ expected_revision_id: "revision_1", event_ids: ["evt_late"] });
+});
+
+test("Daily new updates: Review & save goes through the choice, rebuilds and opens step 2", async ({ page }) => {
+  const requests = await mockDaily(page, { lateEvidence: true });
+  await openDaily(page);
+
+  await expect(page.locator("#review-apply")).toHaveText("Review 1 new update");
+  await page.locator("#review-apply").click();
+  const dialog = page.locator("#updates-dialog");
+  await dialog.getByRole("button", { name: "Update summary with 1" }).click();
+  await expect(page.locator("#rebuild-dialog")).toBeVisible();
+  await expect(page.locator("#apply-dialog")).toBeHidden();
+  await page.getByRole("button", { name: "Inspect later" }).click();
+  await expect(page.locator("#rebuild-dialog")).toBeHidden();
+  await page.locator("#review-apply").click();
+  await expect(page.locator("#rebuild-dialog")).toBeVisible();
+  await page.getByRole("button", { name: "Accept updated summary" }).click();
+  await expect(page.locator("#apply-dialog")).toBeVisible();
+  await expect(page.locator("#apply-step")).toHaveText("Step 2 of 2");
+  await expect(dialog).toBeHidden();
+  expect(requests.filter(request => request.path.endsWith("/generate") && request.method === "POST")).toHaveLength(1);
+  expect(requests.some(request => request.path.endsWith("/late-evidence"))).toBe(false);
+});
+
+test("Needs attention opens the update choice even for the day already shown", async ({ page }) => {
+  await mockDaily(page, { lateEvidence: true });
+  await page.route("**/api/v2/daily/overview", route => route.fulfill({ json: { today: "2026-09-09", timezone: "Europe/Stockholm", days: [{ local_date: "2026-09-08", status: "update_available", new_evidence_count: 1, manual_entries_changed: false }] } }));
+  await openDaily(page);
+
+  const item = page.locator("#attention-list").getByRole("button", { name: /1 new update · Review/ });
+  await page.locator("#attention-summary").click();
+  await item.click();
+  await expect(page.locator("#updates-dialog")).toBeVisible();
+});
+
+test("Daily new updates: unticking every update skips them without rebuilding", async ({ page }) => {
+  const requests = await mockDaily(page, { lateEvidence: true });
+  await openDaily(page);
+
+  await page.locator("#updates-review").click();
+  const dialog = page.locator("#updates-dialog");
+  await dialog.getByRole("checkbox", { name: /Late deployment evidence/ }).uncheck();
+  await dialog.getByRole("button", { name: "Skip this update" }).click();
+  await expect(dialog).toBeHidden();
+  await expect(page.locator("#notice")).toContainText("1 update skipped");
+  expect(requests.some(request => request.path.endsWith("/generate"))).toBe(false);
 });
 
 test("Daily shows frozen Knowledge links and discloses when setup changed", async ({ page }) => {
@@ -2594,7 +2695,7 @@ test("Editorial recap is short, editable and keeps supporting reports", async ({
   await support.locator(":scope > summary").click();
   await expect(page.locator("#readable-draft")).toContainText("Check live provider acceptance.");
   await page.evaluate(() => Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText: async text => { window.copiedDraft = text; } } }));
-  await page.getByRole("button", { name: "Copy draft", exact: true }).click();
+  await page.getByRole("button", { name: "Copy summary", exact: true }).click();
   await expect.poll(() => page.evaluate(() => window.copiedDraft)).toBe(data.preview_markdown);
   await page.getByRole("button", { name: "Edit draft", exact: true }).click();
   await expect(page.getByLabel("Workstream 1 title")).toBeDisabled();
@@ -2916,7 +3017,7 @@ test("Daily draft starts calm: one action, options and activity collapsed, signa
   await page.route("**/api/v2/daily/2026-09-08", route => route.fulfill({ json: data }));
   await openDaily(page);
   await expect(page.locator("#generate")).toBeVisible();
-  await expect(page.locator(".draft-safety")).toContainText("Nothing is written to your daily note until you review and confirm.");
+  await expect(page.locator(".draft-safety")).toContainText("Markdown changes only after you confirm Apply for this day.");
   await expect(page.locator("#draft-options")).not.toHaveAttribute("open", "");
   await expect(page.locator("#activity-details")).not.toHaveAttribute("open", "");
   await expect(page.locator("#evidence-count")).toHaveText("1 work update · 2 session signals");
@@ -3138,4 +3239,349 @@ test("Daily activity is grouped by Space page, collapsible, with Other last", as
   await page.getByLabel("Search automated activity").fill("Unplaced");
   await expect(other.locator(".evidence-item")).toBeVisible();
   await expect(page.locator("#evidence .evidence-group:visible")).toHaveCount(1);
+});
+
+
+test("Settings section history preserves dirty forms and cancelled Back restores the route", async ({ page }) => {
+  await mockDaily(page);
+  await openDaily(page);
+  await settingsLink(page).click();
+  await settingsSection(page, "sync");
+  await page.getByLabel("Daily folder").fill("Keep this journal");
+  await settingsSection(page, "draft");
+  await page.getByLabel("Preparation time").fill("06:45");
+  await page.goBack();
+  await expect(page).toHaveURL(/settings\?section=sync$/);
+  await expect(page.getByLabel("Daily folder")).toHaveValue("Keep this journal");
+  await page.goForward();
+  await expect(page).toHaveURL(/settings\?section=draft$/);
+  await expect(page.getByLabel("Preparation time")).toHaveValue("06:45");
+  await page.goBack();
+  await page.goBack();
+  await expect(page).toHaveURL(/settings\?section=agents$/);
+  const dismissed = new Promise(resolve => page.once("dialog", async dialog => { await dialog.dismiss(); resolve(); }));
+  await page.evaluate(() => history.back());
+  await dismissed;
+  await expect(page).toHaveURL(/settings\?section=agents$/);
+  await settingsSection(page, "sync");
+  await expect(page.getByLabel("Daily folder")).toHaveValue("Keep this journal");
+});
+
+
+test("Sign-in keeps the selected Settings destination and loads its real values", async ({ page }) => {
+  const requests = await mockDaily(page);
+  await page.goto("http://daily.log-inbox.test/settings?section=draft");
+  await expect(page.locator("#settings-context")).toHaveText("Daily draft");
+  await expect(page.locator(".settings-layout")).toBeHidden();
+  await page.locator('[data-settings-link="sync"]').click();
+  await expect(page).toHaveURL(/settings\?section=sync$/);
+  expect(requests.filter(request => request.path.startsWith("/api/") && !["/api/v2/auth/session", "/api/v2/activity/latest"].includes(request.path))).toEqual([]);
+  await page.getByLabel("Owner secret").fill("fixture owner secret");
+  await page.getByRole("button", { name: "Sign in" }).click();
+  await expect(page.locator(".settings-layout")).toBeVisible();
+  await expect(page).toHaveURL(/settings\?section=sync$/);
+  await expect(page.getByLabel("Daily folder")).toHaveValue("Work Log");
+  await expect(page.locator('[data-settings-link="sync"]')).not.toContainText("Unsaved");
+});
+
+
+for (const path of ["/", "/?focus=note", "/?date=2026-09-07"]) {
+  test(`Signed-out Daily preserves ${path} and resumes its destination on sign-in`, async ({ page }) => {
+    await mockDaily(page);
+    await page.goto(`http://daily.log-inbox.test${path}`);
+    await expect(page.getByLabel("Owner secret")).toBeVisible();
+    await expect(page).toHaveURL(`http://daily.log-inbox.test${path}`);
+    await page.getByLabel("Owner secret").fill("fixture owner secret");
+    await page.getByRole("button", { name: "Sign in" }).click();
+    await expect(page.locator("#day")).toHaveValue(path.includes("2026-09-07") ? "2026-09-07" : "2026-09-08");
+    if (path.includes("focus")) await expect(page.locator("#note-quick-add input")).toBeFocused();
+  });
+}
+
+
+test("Expired Daily session hides protected Settings and stops reads while signed out", async ({ page }) => {
+  const requests = await mockDaily(page);
+  await openDaily(page);
+  await settingsLink(page).click();
+  await settingsSection(page, "sync");
+  await page.route("**/api/v2/daily/2026-09-08", route => route.fulfill({ status: 401, json: { error: "Sign in required" } }));
+  await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+  await expect(page.getByLabel("Owner secret")).toBeVisible();
+  await expect(page.locator(".settings-layout")).toBeHidden();
+  await expect(page.locator("#settings-page-notice")).toBeHidden();
+  await expect(page.locator("#daily-app")).toBeHidden();
+  const count = requests.length;
+  await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+  await page.waitForTimeout(100);
+  expect(requests.length).toBe(count);
+});
+
+ test("extended exact source projection retains Unicode and exclusion bounds", () => {
+  const text = "界".repeat(429) + " but acceptance remains pending";
+  const fact = {text, evidence_event_ids:["source"], source_clauses:[{text,evidence_event_id:"source"}]};
+  expect(reviewedFactText(fact,new Set())).toBe(text);
+  expect(reviewedFactText(fact,new Set(["source"]))).toBeNull();
+  const oversized = "界".repeat(2049);
+  expect(reviewedFactText({...fact,text:oversized,source_clauses:[{text:oversized,evidence_event_id:"source"}]},new Set())).toBeNull();
+});
+
+for (const width of [1440, 390]) {
+  test(`Daily explicit review and exports use the saved server projection at ${width}px`, async ({ page }) => {
+    await page.setViewportSize({ width, height: 844 });
+    const requests = await mockDaily(page);
+    const data = dailyResponse();
+    data.current_revision.content_hash = "content_fixture";
+    data.review_projection_hash = "projection_fixture";
+    data.current_revision_reviewed = false;
+    await page.route("**/api/v2/daily/2026-09-08", route => route.fulfill({ json: data }));
+    let reviewBody;
+    await page.route("**/api/v2/daily/2026-09-08/review", async route => {
+      reviewBody = route.request().postDataJSON();
+      data.current_revision_reviewed = true;
+      await route.fulfill({ json: { reviewed: true } });
+    });
+    await page.addInitScript(() => Object.defineProperty(navigator, "clipboard", { value: { writeText: async text => { window.copiedSummary = text; } } }));
+    await openDaily(page);
+    await page.getByRole("button", { name: "Copy summary", exact: true }).click();
+    await expect.poll(() => page.evaluate(() => window.copiedSummary)).toBe(data.preview_markdown);
+    const downloadPromise = page.waitForEvent("download");
+    await page.getByRole("button", { name: "Download Markdown", exact: true }).click();
+    const download = await downloadPromise;
+    expect(download.suggestedFilename()).toBe("daily-2026-09-08.md");
+    expect(reviewBody).toBeUndefined();
+    const review = page.getByRole("button", { name: "Mark as reviewed", exact: true });
+    await review.focus();
+    await page.keyboard.press("Enter");
+    await expect(page.locator("#mark-reviewed")).toHaveText("Reviewed");
+    expect(reviewBody).toEqual({ expected_revision_id: "revision_1", expected_revision_content_hash: "content_fixture", expected_review_projection_hash: "projection_fixture" });
+    expect(requests.some(r => r.path.endsWith("/apply"))).toBe(false);
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+  });
+}
+
+test("Daily stale review refreshes without approving a newer revision", async ({ page }) => {
+  await mockDaily(page);
+  let data = dailyResponse();
+  data.current_revision.content_hash = "first_hash";
+  data.review_projection_hash = "first_projection";
+  await page.route("**/api/v2/daily/2026-09-08", route => route.fulfill({ json: data }));
+  await page.route("**/api/v2/daily/2026-09-08/review", async route => {
+    data = dailyResponse("2026-09-08", { revisionId: "revision_2" });
+    data.current_revision.revision_number = 2;
+    data.reviewed_revision = { revision_id: "revision_1", revision_number: 1, reviewed_at: "2026-09-08T10:00:00Z" };
+    data.reviewed_preview_markdown = "Previously reviewed summary";
+    await route.fulfill({ status: 409, json: { error: "Projection changed" } });
+  });
+  await openDaily(page);
+  await page.getByRole("button", { name: "Mark as reviewed", exact: true }).click();
+  await expect(page.locator("#notice")).toContainText("Inspect the refreshed summary");
+  await expect(page.locator("#status")).toContainText("Not reviewed");
+  await page.locator("#previous-review summary").click();
+  await expect(page.locator("#previous-review-markdown")).toHaveText("Previously reviewed summary");
+  await expect(page.locator("#mark-reviewed")).toBeEnabled();
+});
+
+for (const staleField of ["revision", "projection"]) {
+  test(`Apply refuses a server-side ${staleField} change before showing confirmation`, async ({ page }) => {
+    await mockDaily(page);
+    const data = dailyResponse();
+    data.current_revision.content_hash = "a".repeat(64);
+    data.review_projection_hash = "b".repeat(64);
+    let changed = false;
+    await page.route("**/api/v2/daily/2026-09-08", route => {
+      const fresh = structuredClone(data);
+      if (changed) {
+        if (staleField === "revision") fresh.current_revision.id = "revision_2";
+        else fresh.review_projection_hash = "c".repeat(64);
+      }
+      return route.fulfill({ json: fresh });
+    });
+    await page.route("**/api/v2/daily/2026-09-08/apply-preview", route => {
+      changed = true;
+      return route.fulfill({ json: { revision_id: "revision_1", revision_content_hash: "a".repeat(64), review_projection_hash: "b".repeat(64) } });
+    });
+    await openDaily(page);
+    await page.locator("#review-apply").click();
+    await expect(page.locator("#notice")).toContainText("Inspect it again before Apply");
+    await expect(page.locator("#apply-dialog")).toBeHidden();
+  });
+}
+
+test("A review in flight holds the selected day until its response completes", async ({ page }) => {
+  await mockDaily(page);
+  const data = dailyResponse();
+  data.current_revision.content_hash = "a".repeat(64);
+  data.review_projection_hash = "b".repeat(64);
+  await page.route("**/api/v2/daily/2026-09-08", route => route.fulfill({ json: data }));
+  let finish;
+  const response = new Promise(resolve => { finish = resolve; });
+  await page.route("**/api/v2/daily/2026-09-08/review", async route => { await response; await route.fulfill({ json: { reviewed: true } }); });
+  await openDaily(page);
+  await page.locator("#mark-reviewed").click();
+  await page.locator("#next-day").click();
+  await expect(page.locator("#day")).toHaveValue("2026-09-08");
+  await expect(page.locator("#notice")).toContainText("Please wait");
+  finish();
+  await expect(page.locator("#notice")).toContainText("marked as reviewed");
+});
+
+
+test("A stale review keeps edits typed while its response was pending and guards reload", async ({ page }) => {
+  await mockDaily(page);
+  let data = dailyResponse();
+  data.current_revision.content_hash = "a".repeat(64);
+  data.review_projection_hash = "b".repeat(64);
+  let reads = 0;
+  await page.route("**/api/v2/daily/2026-09-08", route => { reads++; return route.fulfill({ json: data }); });
+  let finish;
+  const pending = new Promise(resolve => { finish = resolve; });
+  await page.route("**/api/v2/daily/2026-09-08/review", async route => {
+    await pending;
+    await route.fulfill({ status: 409, json: { error: "Projection changed" } });
+  });
+  await openDaily(page);
+  await page.locator("#mark-reviewed").click();
+  await page.getByRole("button", { name: "Edit draft", exact: true }).click();
+  await page.getByLabel("Workstream 1 title").fill("Keep this owner correction");
+  data = dailyResponse("2026-09-08", { revisionId: "revision_2" });
+  const readsBeforeResponse = reads;
+  finish();
+  await expect(page.locator("#notice")).toContainText("Your pending edits are retained");
+  expect(reads).toBe(readsBeforeResponse);
+  await expect(page.getByLabel("Workstream 1 title")).toHaveValue("Keep this owner correction");
+  await expect(page.locator("#status")).toContainText("Revision 1");
+  expect(await page.evaluate(() => {
+    const event = new Event("beforeunload", { cancelable: true });
+    dispatchEvent(event);
+    return event.defaultPrevented;
+  })).toBe(true);
+  await expect(page.locator("#copy-draft")).toBeDisabled();
+  expect(await page.evaluate(() => Object.keys(sessionStorage).filter(key => key.includes("reviewConflict")))).toEqual([]);
+});
+
+test("Mixed late updates retain individual Undo in rebuilt comparison and Activity", async ({ page }) => {
+  await mockDaily(page);
+  let data = dailyResponse("2026-09-08", { lateEvidence: true });
+  data.automated_evidence.events.push({ id: "evt_other", source: "codex/fixture", timestamp: "2026-09-08T11:00:00Z", message: "Optional deployment follow-up." });
+  data.new_event_ids = ["evt_late", "evt_other"];
+  data.new_evidence_count = 2;
+  await page.route("**/api/v2/daily/2026-09-08", route => route.fulfill({ json: data }));
+  await page.route("**/api/v2/daily/2026-09-08/late-evidence", route => {
+    expect(route.request().postDataJSON().event_ids).toEqual(["evt_other"]);
+    data.active_late_evidence_deferrals = [{ event_id: "evt_other", revision_id: "revision_1", available: true }];
+    data.new_event_ids = ["evt_late"];
+    return route.fulfill({ json: {} });
+  });
+  await page.route("**/api/v2/daily/2026-09-08/generate", route => {
+    data.current_revision.id = "revision_2";
+    data.current_revision.revision_number = 2;
+    data.preview_markdown = "Updated summary includes selected late deployment evidence.";
+    data.new_event_ids = [];
+    data.new_evidence_count = 0;
+    data.candidate_freshness = "current";
+    return route.fulfill({ json: {} });
+  });
+  let undone;
+  await page.route("**/api/v2/daily/2026-09-08/late-evidence/evt_other", route => {
+    undone = { method: route.request().method(), body: route.request().postDataJSON() };
+    data.active_late_evidence_deferrals = [];
+    data.new_event_ids = ["evt_other"];
+    data.candidate_freshness = "update_available";
+    return route.fulfill({ json: {} });
+  });
+  await openDaily(page);
+  await page.locator("#updates-review").click();
+  await page.getByRole("checkbox", { name: /Optional deployment follow-up/ }).uncheck();
+  await page.getByRole("button", { name: "Update summary with 1", exact: true }).click();
+  const comparison = page.locator("#rebuild-dialog");
+  await expect(comparison).toBeVisible();
+  await expect(comparison.locator("#rebuild-skipped-list")).toContainText("Optional deployment follow-up");
+  await page.getByRole("button", { name: "Inspect later", exact: true }).click();
+  await showActivity(page);
+  await expect(page.locator("#evidence").getByRole("button", { name: "Undo skip", exact: true })).toBeVisible();
+  await page.locator("#mark-reviewed").click();
+  await expect(comparison).toBeVisible();
+  await comparison.getByRole("button", { name: "Undo skip", exact: true }).click();
+  await expect(comparison).toBeHidden();
+  expect(undone).toEqual({ method: "DELETE", body: { expected_revision_id: "revision_2" } });
+  await expect(page.locator("#updates-notice")).toContainText("1 update arrived");
+  await expect(page.locator("#status")).toContainText("Not reviewed");
+});
+
+
+test("A saved evidence omission refreshes rebuilt comparison identity before acceptance", async ({ page }) => {
+  await mockDaily(page);
+  const data = dailyResponse("2026-09-08", { lateEvidence: true });
+  data.review_projection_hash = "a".repeat(64);
+  await page.route("**/api/v2/daily/2026-09-08", route => route.fulfill({ json: data }));
+  await page.route("**/api/v2/daily/2026-09-08/generate", route => {
+    data.current_revision.id = "revision_2";
+    data.current_revision.revision_number = 2;
+    data.new_event_ids = [];
+    data.new_evidence_count = 0;
+    data.candidate_freshness = "current";
+    data.preview_markdown = "Rebuilt summary before omission";
+    return route.fulfill({ json: {} });
+  });
+  await page.route("**/api/v2/daily/2026-09-08/evidence", route => {
+    data.review_projection_hash = "b".repeat(64);
+    data.preview_markdown = "Rebuilt summary with saved omission";
+    data.current_snapshot_evidence[0].disposition = "omit";
+    return route.fulfill({ json: {} });
+  });
+  await page.route("**/api/v2/daily/2026-09-08/apply-preview", route => route.fulfill({ json: {
+    revision_id: "revision_2", review_projection_hash: data.review_projection_hash,
+    destination_path: data.destination_path, block_id: "fixture", previous_block: null, next_block: data.preview_markdown,
+  } }));
+  await openDaily(page);
+  await page.locator("#updates-review").click();
+  await page.getByRole("button", { name: "Update summary with 1", exact: true }).click();
+  await expect(page.locator("#rebuild-dialog")).toBeVisible();
+  await page.getByRole("button", { name: "Inspect later", exact: true }).click();
+  await showActivity(page);
+  await page.getByLabel(/Evidence decision:/).first().selectOption("omit");
+  await page.getByRole("button", { name: "Apply all", exact: true }).click();
+  await expect(page.locator("#notice")).toContainText("Applied 1 evidence decision");
+  await page.locator("#review-apply").click();
+  await expect(page.locator("#rebuild-dialog")).toBeVisible();
+  await expect(page.locator("#rebuild-after")).toHaveText("Rebuilt summary with saved omission");
+  await expect(page.locator("#apply-dialog")).toBeHidden();
+  await page.getByRole("button", { name: "Accept updated summary", exact: true }).click();
+  await expect(page.locator("#apply-dialog")).toBeVisible();
+});
+
+test("Only verified file conflicts allow a fresh Apply preview and confirmation", async ({ page }) => {
+  const requests = await mockDaily(page);
+  const operation = { id: "apply_fixture", state: "reconciliation_required", can_retry: true, can_preview_again: false };
+  const data = dailyResponse("2026-09-08", { applyStatus: operation });
+  await page.route("**/api/v2/daily/2026-09-08", route => route.fulfill({ json: data }));
+  let verifications = 0;
+  await page.route("**/api/v2/daily/2026-09-08/apply/apply_fixture/retry", route => {
+    operation.can_preview_again = ++verifications === 1;
+    return route.fulfill({ json: { operation } });
+  });
+  let confirmed = 0;
+  await page.route("**/api/v2/daily/2026-09-08/apply", route => {
+    confirmed++;
+    operation.can_preview_again = false;
+    return route.fulfill({ status: 409, json: { error: "File changed again; verify before a fresh preview." } });
+  });
+  await openDaily(page);
+  await expect(page.locator("#review-apply")).toBeDisabled();
+  expect(requests.some(r => r.path.endsWith("/apply-preview"))).toBe(false);
+  await page.locator("#retry-apply").click();
+  await expect(page.locator("#review-apply")).toBeEnabled();
+  await expect(page.locator("#apply-attention-detail")).toContainText("file conflict was verified");
+  await page.locator("#review-apply").click();
+  await expect(page.locator("#apply-dialog")).toBeVisible();
+  expect(confirmed).toBe(0);
+  await page.locator("#confirm-apply").click();
+  await expect(page.locator("#notice")).toContainText("File changed again");
+  expect(confirmed).toBe(1);
+  await expect(page.locator("#apply-dialog")).toBeHidden();
+  await expect(page.locator("#review-apply")).toBeDisabled();
+  // The next day read reflects the newly unknown file state.
+  await page.locator("#retry-apply").click();
+  await expect(page.locator("#retry-apply")).toBeVisible();
+  await expect(page.locator("#review-apply")).toBeDisabled();
 });

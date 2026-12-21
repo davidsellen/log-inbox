@@ -202,6 +202,11 @@ impl Store {
     /// freshly received activity. Sources and latest receipt cover retained logs.
     /// Every source's newest receipt time, newest first, so setup screens can
     /// say whether an agent has reported yet.
+    pub fn latest_original_report(&self) -> Result<Option<Value>> {
+        let conn = self.connect()?;
+        conn.query_row("SELECT id,source,timestamp,received_at,message FROM log_events WHERE source NOT LIKE 'manual/%' AND source <> 'owner/manual' ORDER BY received_at DESC,id DESC LIMIT 1", [], |row| Ok(json!({"id":row.get::<_,String>(0)?,"source":row.get::<_,String>(1)?,"timestamp":row.get::<_,String>(2)?,"received_at":row.get::<_,String>(3)?,"message":row.get::<_,String>(4)?}))).optional().map_err(Into::into)
+    }
+
     pub fn source_last_seen(&self) -> Result<Vec<(String, String)>> {
         let conn = self.connect()?;
         let mut statement = conn.prepare(
@@ -269,6 +274,47 @@ fn attempt_from_row(row: &Row<'_>) -> rusqlite::Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn onboarding_report_excludes_owner_notes_and_uses_event_timestamp() {
+        let store = Store::open(
+            std::env::temp_dir().join(format!("onboarding-reports-{}.sqlite3", Uuid::new_v4())),
+        )
+        .unwrap();
+        for source in ["owner/manual", "manual/dashboard"] {
+            store
+                .insert_event(crate::models::LogEventInput {
+                    source: source.into(),
+                    level: Some("info".into()),
+                    timestamp: None,
+                    message: "Owner note".into(),
+                    metadata: None,
+                    fingerprint: None,
+                })
+                .unwrap();
+        }
+        assert!(store.latest_original_report().unwrap().is_none());
+        let timestamp = "2026-12-13T10:00:00Z".parse().unwrap();
+        let report = store
+            .insert_event(crate::models::LogEventInput {
+                source: "codex/fixture".into(),
+                level: Some("info".into()),
+                timestamp: Some(timestamp),
+                message: "Real report".into(),
+                metadata: None,
+                fingerprint: None,
+            })
+            .unwrap();
+        let latest = store.latest_original_report().unwrap().unwrap();
+        assert_eq!(latest["id"], report.id);
+        assert_eq!(
+            DateTime::parse_from_rfc3339(latest["timestamp"].as_str().unwrap())
+                .unwrap()
+                .with_timezone(&Utc),
+            report.timestamp
+        );
+        assert_ne!(latest["received_at"], latest["timestamp"]);
+    }
 
     #[test]
     fn source_preparation_progress_and_history_do_not_claim_model_inference() {

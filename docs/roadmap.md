@@ -1,5 +1,34 @@
 # Daily Engineering Knowledge Roadmap
 
+## Current delivery — 2026-12-16
+
+- **Delivered in [PR #6](https://github.com/davidsellen/log-inbox/pull/6).** Daily is the entry point. The [shared navigation](navigation.md) connects Daily, Space and Time report, with Settings on its own page. Space organizes work by product and feature. Time report supports editable estimates and CSV export. Daily lets the owner select new agent updates, compare a rebuilt summary, or skip updates with Undo.
+- **Navigation polish.** Signed-out Settings identifies the selected section and keeps protected controls hidden. Back and Forward revisit distinct sections while retaining unsaved values. A closed mobile drawer leaves the keyboard tab order and restores access at desktop width.
+- **Daily evidence.** Both preparation modes can retain an indivisible report longer than 280 characters with its citation and qualifications. If the evidence exceeds the [safe preparation limits](specs/llm-consolidation.md), Daily explains the source problem and preserves the existing draft. Changing models cannot resolve a source limit. This change has synthetic regression coverage. Live regeneration and model quality still require separate validation.
+- **Validated.** The [personal pilot](#personal-pilot-result--2026-12-03) passed M3 over 23 active days. Review time and factual editing effort were not measured. The pilot did not establish the benefit of reference context.
+- **First-run onboarding.** New owners confirm local setup in Settings → Agents. The guide covers the first agent report, an isolated Daily and Space example, and a first draft with or without a model. Existing installations retain their profile and destination. The local profile leaves Markdown sync off until the owner previews and saves a destination.
+- **Daily review and export.** [Mark as reviewed](specs/daily-domain.md#summary-review) confirms a saved revision without writing a note. Copy and Markdown download use the same summary preview. A successful Confirm Apply also records review of the exact revision written. Time report prefers the reviewed summary and keeps owner overrides. Connecting Markdown never backfills earlier days.
+- **Local model evaluation.** [The frozen-day run](#local-model-readiness--2026-12-16) reached 14 valid drafts in 22 attempts. The 90% usability target is out of reach for this configuration. Settings now distinguishes the synthetic compatibility test from real-day performance and gives recovery steps for connection and output errors.
+- **Next.** Investigate rejected recaps and verify claim accuracy and review time with the owner. Preserve coverage and citation checks. External model use requires separate approval.
+- **Before an external pilot.** Evaluate model setup, summary quality, speed and review effort on representative days. Separately test approved Space excerpts against a no-context baseline. Agent read access remains gated. The collector stays ingestion-only.
+
+Dated entries below preserve prior decisions, experiments and validation evidence. The December navigation standard supersedes the earlier single-column layout. Space supersedes the proposed Projects and Knowledge administration flows. Historical proposals do not authorize new integrations.
+
+### Workspace decision — 2026-12-15
+
+**Keep the default Compose mount and the existing profile.** A personal Markdown folder can be optional without making the service mount optional. A mount-free backend would require changes across startup, scheduling, recovery and workspace-scoped records. Revisit only if provisioning the default directory proves a blocker. No migration is part of this decision.
+
+With no personal folder configured, a clean Compose rehearsal at `1628267` created `./data/vault` and mounted it at `/workspace`. Only the collector and dashboard ran, on isolated volumes and loopback ports. The rehearsal skipped Ollama and its model pull, which normal Compose startup still waits for. Daily overview returned 409 until a profile was previewed and saved. Synthetic notes, a Space page, a time entry, source-based preparation and Apply preview then worked. The same revision, Space page and report were available after restart. The folder stayed empty. No Apply or AI quality test was performed.
+
+**Constraints at the time of the decision**
+
+- Ask for timezone and confirm local setup without requiring a personal folder. At the baseline, a matching active profile was required and Settings treated that profile as sync enabled. Separate readiness from the owner's Markdown choice. Preserve existing profiles and destinations. Missing or replaced mounts must still require recovery or explicit binding review.
+- On the test host Docker created a root-owned directory with mode 0755. The service could read it but could not write to it. Check destination access before offering Markdown writes. Explain how to select a writable folder without silently changing permissions, rebinding or backfilling past days.
+- Copy already exists. Daily Markdown download and **Mark as reviewed** remain planned. Keep review tied to the exact revision and hash, reject stale approvals and retain the approved revision through edits, late updates and cleanup. Keep Apply journals and file confirmation separate. Time report currently reads the current revision. Prefer the reviewed summary when available while preserving row attribution and manual overrides.
+- Space edits and history live in SQLite. Protect app data with a consistent database backup that includes committed WAL changes, back up Markdown files separately and protect any provider master key. On restore, verify the workspace binding and pending operations before allowing writes.
+
+## Historical status — 2026-10-28
+
 Status: latest-report human recap generation deployed locally, with owner-approved Azure default and two source-reviewed example drafts. Raw output still needs review; broader usefulness and agent recall remain unproven. Updated 2026-10-28. Initial baseline inspected: `ae46de99fd0e80fa4d70ef92a953d076bcf04057`.
 
 This roadmap defines the target direction, delivered foundation, and remaining delivery order. The [README](../README.md) and runtime specs describe the active Daily release; milestone checkboxes record implemented and pending work.
@@ -273,6 +302,23 @@ Current local delivery: [accepted-work KB capture](#accepted-work-kb-capture--20
 
 ### Current delivery: make Daily understandable
 
+#### Local model readiness — 2026-12-16
+
+**External pilot blocked.** The [local evaluation](generation-performance.md#frozen-local-evaluation) used the semantic pipeline from `76248d8`, CPU inference, Granite 3.3 2B (`07bd1f170855`), a 32,768-token context and a 1,200-second deadline. Installed weights ran on an isolated network with cloud disabled. No external model, personal vault, live revision writes or saved connection changes were involved.
+
+The sample included all 22 eligible saved days, ordered by report count. The 940 reports matched their snapshot digests. Days ranged from 1 to 124 reports, nine covered multiple repositories and three had selected owner notes. Notes were held separately from inference. The run excluded expired snapshots and one day with an unavailable selected note. The sample does not establish performance on lifecycle-only days, skipped updates or every ambiguity and conflict scenario. Synthetic recovery tests remain separate.
+
+| Measure | Observed |
+|---|---|
+| Settings synthetic test | Passed in 29.8 s. The first valid draft then took 13.6 s. Setup to first useful summary remains unmeasured. |
+| Valid drafts | 14/22 (63.6%) on first response. At least 20/22 usable drafts would be needed for 90%. |
+| Failed days | 8/22 (36.4%) returned `model_content_invalid` after a corrective request. None of eight retries recovered the day. All 30 generation requests returned HTTP 200 with a normal stop. No timeouts or reported input truncation. |
+| Per-day generation with retries | Median 81.4 s, nearest-rank p95 306.5 s across all attempts. Successful days alone had a median of 53.0 s and p95 of 115.3 s. |
+| Evidence and recovery | Successful drafts retained all 452 corresponding report IDs. A separate offline activity-list check preserved all 940 messages verbatim and the three selected note IDs across 22 days. This check covered construction and validation only. |
+| Factual review | A second local model, Qwen3 4B Instruct (`0edcdef34593`), screened each claim against its cited reports. Of 107 claims it rated 68 supported, 16 unclear, 18 overstated and 5 contradicted. Nine drafts had possible overstatement or contradiction. These are screening signals. Human factual correction rate, zero invented accomplishments and median active review under three minutes remain unverified. |
+
+The earlier personal pilot measured about three seconds per manual preparation in a different setup. It did not time factual review. The local timings here include model work and omit interaction and persistence. They cannot establish a like-for-like regression. The failed responses were not retained, so the exact violated content rule on each day remains unknown. Review claim support before changing prompts or trying another local model. Keep the activity list available independently of model readiness.
+
 #### Personal pilot result — 2026-12-03
 
 - 23 active days (2026-11-02 to 2026-12-02), 1,013 events, 23 applied daily notes. All 66 Apply operations finalized; no database repair, proposal-folder cleanup, data loss or authorization blocker. The M3 exit gate passes.
@@ -287,7 +333,7 @@ Prioritize reliable generation and direct actions on Daily before expanding Know
 
 Make the current revision readable before editing, offer Copy summary, and preserve exact reviewed Markdown writes. Move optional Reference notes into Settings while retaining existing configuration and Knowledge deep links. Context setup must demonstrate a benefit to the daily draft rather than become another inbox to maintain.
 
-Use bounded intake receipt aggregates and content-free timing diagnostics. The opt-in [generation benchmark](generation-performance.md) separates real-model measurement from deterministic workflow tests. Real-day speed/quality comparisons and the ten-day pilot remain validation work; implementation alone does not satisfy those gates.
+Use bounded intake receipt aggregates and content-free timing diagnostics. The opt-in [generation benchmark](generation-performance.md) separates real-model measurement from deterministic workflow tests. The personal pilot passed M3. The local comparison above establishes a baseline. Review effort and factual correction rates still need measurement.
 
 The service operates on a workspace available to its Docker host. Signing in from another device does not make that device's local folder available. Synchronization, if needed, remains an explicitly configured external responsibility.
 
@@ -300,7 +346,8 @@ The service operates on a workspace available to its Docker host. Signing in fro
 - Space Start over (rebuild from events, 24 h restore that keeps text written since) and Delete for good (page plus its agent reports; owner notes and text kept).
 - Glossary at `docs/glossary.md` and `/glossary`.
 - Navigation standard (docs/navigation.md): one shared header, full-height left rail and footer on every page; Daily calendar rail and two columns; Space Edit page with a more menu and a From agents list; Time report weeks rail with linkable week/view/space; Settings as its own page (Agents, Daily draft, Markdown sync, Overview, Account).
-- Next: onboarding (first-run setup with real agent keys, separate plan), then Markdown sync and export.
+- Needs attention: update or skip new activity (2026-12-14). The phantom "New activity available" is fixed: owner notes (and deleted notes) no longer count as new activity, and the overview reads the same 500-event window as the day. Review now opens a step 1 that lists the new updates (ticked = add to the summary, unticked = skip), rebuilds, then shows the before/after (step 2). Skip all clears the day in one click with Undo. Skips survive a rebuild; a batch skip endpoint is all-or-nothing. "Leave for later" is now **Skip**. Chosen by three designs and a UX/UI/domain vote; mockup in the session artifact.
+- The current delivery sequence is maintained at the top of this roadmap.
 
 ## Recall and navigation delivery
 
@@ -1546,7 +1593,9 @@ now: local implementation, independent review and fresh quality report for units
 Future ingestion, canonical promotion, recall, publication and deployment require
 their own authorized delivery stages.
 
-Keep Daily quiet: one date toolbar and Search history, without a recent-day list or permanent sidebar.
+### Earlier Daily layout and retained-history search
+
+The original layout used one date toolbar and Search history without a permanent sidebar. The [navigation standard](navigation.md) now defines the calendar rail and responsive columns. The search validation items below remain open.
 
 - [x] Calendar previous/next, Today, date picker and browser history without a page refresh. Removed the recent-day strip after owner feedback; retained-history search remains the path for finding past work.
 - [x] Full-page Settings with General, Markdown destination and Preparation & retention sections; independent saves, retained edits across sections, and return to the same Daily context. Optional diagnostics stay collapsed instead of expanding a configuration popup.
@@ -1744,7 +1793,10 @@ Exit gate: representative cases show improved factual usefulness or reduced edit
 
 ### M5 — Broader Integration, Only When Justified
 
-- [ ] Add a read-only, authenticated period activity JSON API for time-report
+- [x] Deliver the owner-facing Time report with Days and Week views, Space grouping, editable hours and descriptions, and CSV export.
+- [ ] Review destination mappings and obtain separate authorization before adding a read-only agent interface. The original request below was partly superseded by the interactive report.
+
+  Original request for a read-only, authenticated period activity JSON API for time-report
   preparation (requested 2026-10-23). Accept inclusive dates, workspace timezone,
   optional weekdays-only selection and exclusions by repository, product/module
   or source; for example, exclude `log-inbox` before grouping and summarizing.
