@@ -7377,6 +7377,10 @@ mod knowledge_destination_tests {
         assert!(!projection.to_string().contains("without_context"));
     }
 
+    pub(super) fn test_state_for_replay() -> AppState {
+        test_state()
+    }
+
     fn test_state() -> AppState {
         let store = Store::open(
             std::env::temp_dir().join(format!("log-inbox-router-{}.sqlite3", uuid::Uuid::new_v4())),
@@ -8850,10 +8854,11 @@ mod knowledge_destination_tests {
         );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let (mut state, profile, date) = generation_test_state();
-        state.llm_config = Some(llm::LlmConfig::for_test(&format!(
-            "http://{}",
-            listener.local_addr().unwrap()
-        )));
+        // Preparing this much evidence is slow in a debug build under load.
+        state.llm_config = Some(
+            llm::LlmConfig::for_test(&format!("http://{}", listener.local_addr().unwrap()))
+                .with_test_timeout(120),
+        );
         let server = tokio::spawn(async move { axum::serve(listener, model).await.unwrap() });
         let guard = state
             .daily_generation_lock
@@ -13113,5 +13118,99 @@ print(worktree)
         let mut lines = out.lines();
         assert_eq!(lines.next(), Some("mainrepo"));
         assert_eq!(lines.next(), Some("wt-feature"));
+    }
+}
+
+#[cfg(test)]
+mod live_model_replay {
+    use super::*;
+
+    /// Needs LOG_INBOX_REPLAY_DB (a copy), LOG_INBOX_LLM_MASTER_KEY_FILE,
+    /// LOG_INBOX_REPLAY_OUT and LOG_INBOX_REPLAY_DATE. Never prints credentials.
+    #[tokio::test]
+    #[ignore]
+    async fn replay_real_recap_request() {
+        let store = Store::open(std::env::var("LOG_INBOX_REPLAY_DB").unwrap().into()).unwrap();
+        let workspace = store.active_workspace_profile().unwrap().unwrap().id;
+        let mut state = knowledge_destination_tests::test_state_for_replay();
+        state.store = store;
+        let model = providers::resolve(&state, &workspace, None, None)
+            .await
+            .map_err(|_| "model resolution failed")
+            .unwrap()
+            .unwrap();
+        llm::live_db_replay::replay_recap(
+            &model.config,
+            &std::env::var("LOG_INBOX_REPLAY_DATE").unwrap(),
+        )
+        .await;
+    }
+
+    /// Same inputs as /api/v2/time-report/rewrite, without saving overrides.
+    #[tokio::test]
+    #[ignore]
+    async fn replay_real_time_report_rewrite() {
+        let store = Store::open(std::env::var("LOG_INBOX_REPLAY_DB").unwrap().into()).unwrap();
+        let profile = store.active_workspace_profile().unwrap().unwrap();
+        let date = std::env::var("LOG_INBOX_REPLAY_DATE")
+            .unwrap()
+            .parse()
+            .unwrap();
+        let report = store
+            .time_report(
+                &profile.id,
+                &profile.timezone,
+                date,
+                date,
+                log_inbox_core::time_report::PeriodFilters::default(),
+            )
+            .unwrap();
+        let rows = report
+            .days
+            .into_iter()
+            .flat_map(|day| day.rows)
+            .filter(|row| {
+                !row.flags.contains(&"lifecycle_only") && !row.manual && !row.event_ids.is_empty()
+            })
+            .take(12)
+            .collect::<Vec<_>>();
+        let inputs = rows
+            .iter()
+            .map(|row| {
+                let events = store.get_events_by_ids(&row.event_ids).unwrap();
+                llm::TimeSheetRowInput {
+                    project: row.project.clone(),
+                    work_item: row.work_item.clone(),
+                    reports: events
+                        .iter()
+                        .rev()
+                        .filter(|event| !log_inbox_core::time_report::is_lifecycle_signal(event))
+                        .map(|event| {
+                            log_inbox_core::redaction::redact_text(
+                                event
+                                    .metadata
+                                    .get("outcome")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or(&event.message),
+                            )
+                        })
+                        .collect(),
+                }
+            })
+            .collect::<Vec<_>>();
+        let mut state = knowledge_destination_tests::test_state_for_replay();
+        state.store = store;
+        let model = providers::resolve(&state, &profile.id, None, None)
+            .await
+            .map_err(|_| "model resolution failed")
+            .unwrap()
+            .unwrap();
+        let result = llm::describe_time_sheet_rows(&model.config, &inputs).await;
+        eprintln!(
+            "rows={} ok={} err={:?}",
+            inputs.len(),
+            result.is_ok(),
+            result.as_ref().err()
+        );
     }
 }

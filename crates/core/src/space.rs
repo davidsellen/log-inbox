@@ -248,6 +248,14 @@ pub fn resolve(event_meta: &Value, snapshot: &Snapshot) -> Resolved {
         if let (Some(f), None) = (feature_id, product_id) {
             product_id = snapshot.product_of(f);
         }
+        // Only a feature was reported, and it names a top-level product.
+        if feature_id.is_none()
+            && id_product.is_none()
+            && let Some(n) = snapshot.by_name("product", Some(None), &raw)
+        {
+            product_id = Some(n.id);
+            bump(Via::Exact, &mut via);
+        }
     }
 
     if (product_id.is_none() || feature_id.is_none())
@@ -417,6 +425,14 @@ pub fn ensure_nodes(store: &Store, workspace: &str, event_meta: &Value) -> Resul
     Ok(created)
 }
 
+/// Whether a live page of any kind already has this name under `parent`. Names
+/// are unique there, so creating another one would fail.
+fn name_taken(snap: &Snapshot, parent: Option<i64>, norm: &str) -> bool {
+    snap.nodes
+        .iter()
+        .any(|n| n.parent_id == parent && n.name_norm == norm)
+}
+
 /// `ensure_nodes` inside a transaction the caller owns.
 fn ensure_nodes_in(tx: &Connection, workspace: &str, event_meta: &Value) -> Result<Vec<i64>> {
     let mut created = Vec::new();
@@ -435,6 +451,10 @@ fn ensure_nodes_in(tx: &Connection, workspace: &str, event_meta: &Value) -> Resu
             Some(id) => Some(id),
             // A removed product stays removed, and so does what is under it.
             None if ignored.contains(&(None, raw.clone())) => {
+                return Ok(created);
+            }
+            // A live top-level page of another kind already has this name.
+            None if name_taken(&snap, None, &raw) => {
                 return Ok(created);
             }
             None => {
@@ -472,7 +492,7 @@ fn ensure_nodes_in(tx: &Connection, workspace: &str, event_meta: &Value) -> Resu
                     _ => false,
                 }
         });
-        if existing.is_none() && !removed {
+        if existing.is_none() && !removed && !name_taken(&snap, product_id, &raw) {
             created.push(insert_node(tx, workspace, product_id, "feature", &name)?);
         }
     }
@@ -3158,6 +3178,43 @@ mod tests {
         assert_eq!(snapshot(&store, &ws).unwrap().path_rules.len(), 1);
         undo(&store, t).unwrap();
         assert!(snapshot(&store, &ws).unwrap().path_rules.is_empty());
+    }
+
+    /// A report can name an existing top-level page as its feature and leave the
+    /// product out. That is the page it means; a second page cannot be created.
+    #[test]
+    fn a_feature_named_like_a_top_level_page_does_not_stop_the_backfill() {
+        let (store, ws) = setup();
+        ensure_nodes(&store, &ws, &json!({"product":"SweetNext"})).unwrap();
+        let conn = store.connect().unwrap();
+        insert_node(&conn, &ws, None, "group", "Engineering").unwrap();
+        drop(conn);
+        let named = json!({"feature":"sweetnext"});
+        assert!(ensure_nodes(&store, &ws, &named).unwrap().is_empty());
+        for meta in [
+            json!({"feature":"Engineering"}),
+            json!({"product":"Engineering","feature":"Lost"}),
+        ] {
+            assert!(ensure_nodes(&store, &ws, &meta).unwrap().is_empty());
+        }
+
+        ev(&store, named.clone());
+        ev(&store, json!({"product":"Later","feature":"Report"}));
+        backfill_if_needed(&store, &ws, 90).unwrap();
+        let snap = snapshot(&store, &ws).unwrap();
+        assert_eq!(
+            resolve(&named, &snap).product_id,
+            Some(find(&snap, "SweetNext"))
+        );
+        find(&snap, "Later");
+        let done: i64 = store
+            .connect()
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM space_backfill_state", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(done, 1);
     }
 
     #[test]
