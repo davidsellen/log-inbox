@@ -4170,6 +4170,13 @@ async fn request_model(
     .await
 }
 
+/// Extra completion tokens for models that count hidden reasoning against
+/// `max_completion_tokens`. Without it a reasoning model can spend the whole
+/// visible-output budget thinking and return an empty, truncated answer. Only
+/// tokens actually generated are billed; schemas and validators still bound
+/// the visible answer.
+pub(crate) const REASONING_TOKEN_HEADROOM: usize = 16_384;
+
 fn model_request_body(
     config: &LlmConfig,
     prompt: String,
@@ -4196,9 +4203,12 @@ fn model_request_body(
     });
     if config.profile == RequestProfile::MaxCompletionTokens {
         let object = body.as_object_mut().expect("request object");
-        let limit = object.remove("max_tokens").expect("token limit");
+        object.remove("max_tokens");
         object.remove("temperature");
-        object.insert("max_completion_tokens".to_owned(), limit);
+        object.insert(
+            "max_completion_tokens".to_owned(),
+            json!(token_limit + REASONING_TOKEN_HEADROOM),
+        );
     }
     body
 }
@@ -4282,6 +4292,11 @@ async fn request_model_with_format(
         finish_reason,
         prompt_tokens = ?chat.usage.get("prompt_tokens").and_then(|value| value.as_u64()),
         completion_tokens = ?chat.usage.get("completion_tokens").and_then(|value| value.as_u64()),
+        reasoning_tokens = ?chat
+            .usage
+            .get("completion_tokens_details")
+            .and_then(|details| details.get("reasoning_tokens"))
+            .and_then(|value| value.as_u64()),
         "LLM response received"
     );
     timing.completed = true;
@@ -8898,12 +8913,12 @@ mod tests {
                     topic_token_limit(count),
                     true,
                 );
-                let key = if profile == RequestProfile::MaxTokens {
-                    "max_tokens"
+                let (key, limit) = if profile == RequestProfile::MaxTokens {
+                    ("max_tokens", 2048)
                 } else {
-                    "max_completion_tokens"
+                    ("max_completion_tokens", 2048 + REASONING_TOKEN_HEADROOM)
                 };
-                assert_eq!(body[key], 2048);
+                assert_eq!(body[key], limit);
             }
         }
         assert!(
@@ -9722,7 +9737,10 @@ mod tests {
                 assert_eq!(request["temperature"], 0.0);
                 assert!(request.get("max_completion_tokens").is_none());
             } else {
-                assert_eq!(request["max_completion_tokens"], 2048);
+                assert_eq!(
+                    request["max_completion_tokens"],
+                    2048 + REASONING_TOKEN_HEADROOM
+                );
                 assert!(request.get("max_tokens").is_none());
                 assert!(request.get("temperature").is_none());
             }
@@ -13718,6 +13736,30 @@ mod time_sheet_tests {
             "a".repeat(400)
         );
         assert_eq!(parse_time_sheet_rows(&long, 1).unwrap()[0].len(), 220);
+    }
+}
+
+#[cfg(test)]
+mod reasoning_budget_tests {
+    use super::*;
+
+    /// Reasoning models count hidden reasoning against `max_completion_tokens`.
+    /// A 2048 visible-output budget was spent entirely on reasoning, leaving an
+    /// empty, truncated answer.
+    #[test]
+    fn max_completion_tokens_reserves_room_for_reasoning() {
+        let mut config = LlmConfig::for_test("http://127.0.0.1:1");
+        config.profile = RequestProfile::MaxCompletionTokens;
+        let body = model_request_body(&config, "p".into(), json!({}), 2048, true);
+        assert_eq!(
+            body["max_completion_tokens"],
+            2048 + REASONING_TOKEN_HEADROOM
+        );
+        assert!(body.get("max_tokens").is_none());
+
+        config.profile = RequestProfile::MaxTokens;
+        let body = model_request_body(&config, "p".into(), json!({}), 2048, true);
+        assert_eq!(body["max_tokens"], 2048);
     }
 }
 

@@ -1298,7 +1298,10 @@ mod tests {
                             Json(json!({"error":"use completion tokens"})),
                         );
                     }
-                    assert_eq!(body["max_completion_tokens"], 2048);
+                    assert_eq!(
+                        body["max_completion_tokens"],
+                        2048 + crate::llm::REASONING_TOKEN_HEADROOM
+                    );
                     assert!(body.get("temperature").is_none());
                     (
                         StatusCode::OK,
