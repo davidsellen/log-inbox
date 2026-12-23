@@ -217,6 +217,12 @@ Manual-only days create a reviewable revision without an LLM. Failures after acc
 
 Requires `draft:generate`, the session cookie, an allowed Host/Origin and CSRF. Cancellation is bound to an exact attempt and date. It stops waiting for the model and prevents the cancelled attempt from publishing a revision; it cannot guarantee a remote provider stops computing. Once final persistence has begun, completion wins instead of falsely reporting cancellation. Cancelled scheduled work stays stopped until explicit retry.
 
+## Daily recap coverage
+
+The authenticated Daily read exposes `recap_coverage` for the current revision and `reviewed_recap_coverage` for the reviewed revision. Check that a recap exists before displaying its status. The reviewed field is null when there is no reviewed recap. The status is `complete` when every required report is cited and `partial` when citations are missing. Known results include `required_report_ids`, `cited_required_report_ids`, `missed_report_ids` and `retained_workstream_report_ids` with corresponding singular `_count` fields. These IDs refer to reports in the day’s snapshot. The required set covers at most ten material workstreams. Retention alone says nothing about which reports the short recap cites.
+
+A status of `unknown` omits counts. This includes unavailable evidence, exclusions, altered metadata and a historical review whose original projection cannot be verified. Clients must not substitute coverage from a newer revision. Coverage conveys neither owner approval nor factual accuracy. Review and Apply continue to use the exact saved revision and evidence projection.
+
 ## Review a saved summary
 
 ### `POST /api/v2/daily/{YYYY-MM-DD}/review`

@@ -1,6 +1,6 @@
 # Daily Engineering Knowledge Roadmap
 
-## Current delivery — 2026-12-16
+## Current delivery — 2026-12-23
 
 - **Delivered in [PR #6](https://github.com/davidsellen/log-inbox/pull/6).** Daily is the entry point. The [shared navigation](navigation.md) connects Daily, Space and Time report, with Settings on its own page. Space organizes work by product and feature. Time report supports editable estimates and CSV export. Daily lets the owner select new agent updates, compare a rebuilt summary, or skip updates with Undo.
 - **Navigation polish.** Signed-out Settings identifies the selected section and keeps protected controls hidden. Back and Forward revisit distinct sections while retaining unsaved values. A closed mobile drawer leaves the keyboard tab order and restores access at desktop width.
@@ -9,7 +9,9 @@
 - **First-run onboarding.** New owners confirm local setup in Settings → Agents. The guide covers the first agent report, an isolated Daily and Space example, and a first draft with or without a model. Existing installations retain their profile and destination. The local profile leaves Markdown sync off until the owner previews and saves a destination.
 - **Daily review and export.** [Mark as reviewed](specs/daily-domain.md#summary-review) confirms a saved revision without writing a note. Copy and Markdown download use the same summary preview. A successful Confirm Apply also records review of the exact revision written. Time report prefers the reviewed summary and keeps owner overrides. Connecting Markdown never backfills earlier days.
 - **Local model evaluation.** [The frozen-day run](#local-model-readiness--2026-12-16) reached 14 valid drafts in 22 attempts. The 90% usability target is out of reach for this configuration. Settings now distinguishes the synthetic compatibility test from real-day performance and gives recovery steps for connection and output errors.
-- **Next.** Investigate rejected recaps and verify claim accuracy and review time with the owner. Preserve coverage and citation checks. External model use requires separate approval.
+- **Generation and recovery.** [PR #13](https://github.com/davidsellen/log-inbox/pull/13) addressed stuck generation, partial recaps after a retry and Space backfill with duplicate names. [PR #14](https://github.com/davidsellen/log-inbox/pull/14) added reasoning headroom for models using `max_completion_tokens`.
+- **Pass 5.1.** [The paired rerun](#local-recap-coverage--2026-12-23) found full citation coverage on 14 Granite days and 16 Gemma days. Daily now identifies missing citations before review, export and Apply.
+- **Next.** Verify claims and active review time with the owner. Investigate omissions and busy-day timeouts before recommending a model. Pass 6 awaits owner approval of the product, two modules and bounded Space excerpts. External model use requires separate approval.
 - **Before an external pilot.** Evaluate model setup, summary quality, speed and review effort on representative days. Separately test approved Space excerpts against a no-context baseline. Agent read access remains gated. The collector stays ingestion-only.
 
 Dated entries below preserve prior decisions, experiments and validation evidence. The December navigation standard supersedes the earlier single-column layout. Space supersedes the proposed Projects and Knowledge administration flows. Historical proposals do not authorize new integrations.
@@ -301,6 +303,23 @@ Keep Log Inbox a single-owner, self-hosted HTTP collector, dashboard, scheduler,
 Current local delivery: [accepted-work KB capture](#accepted-work-kb-capture--2026-10-19), with explicit owner review and canonical confirmation. The earlier [bounded-selection/KB plan](#next-product-kb-ingestion-delivery) remains historical; generated-summary quality and a measured agent-recall pilot are still pending.
 
 ### Current delivery: make Daily understandable
+
+#### Local recap coverage — 2026-12-23
+
+**External pilot blocked.** Daily distinguishes retained evidence from reports cited by a recap. A partial draft can be inspected, edited, reviewed, copied, downloaded or applied. Daily shows the missing citations and indicates when coverage cannot be established for the saved revision. The v30 generation contract separates cached results from earlier versions. Review, export and Markdown write permissions remain unchanged.
+
+The [frozen evaluation](generation-performance.md#frozen-local-evaluation) replayed the [original 22 days](#local-model-readiness--2026-12-16) in ascending report count on both local models. The identical digest-verified inputs held 940 reports (1–124 per day) with three owner notes kept separate. CPU inference used isolated Ollama with cloud disabled, a 32,768-token context, `max_tokens` and a 1,200-second per-day deadline including one possible correction. Neither run exercised PR #14’s reasoning allowance. No live storage, vault or saved model settings changed.
+
+| Local model | All required reports cited | Partial | No draft | Median / p95, all days | Median / p95, complete days |
+|---|---:|---:|---:|---:|---:|
+| Granite 3.3 2B (`07bd1f170855`) | 14/22 (63.6%) | 6 | 2 invalid (9.1%) | 155.5 / 643.3 s | 116.9 / 241.6 s |
+| Gemma 3 12B (`b92b218582c5`) | 16/22 (72.7%) | 1 | 5 timeouts (22.7%) | 725.4 / 1,200.0 s | 461.9 / 1,144.8 s |
+
+Both covered the same 14 days as the original successful set. Granite issued eight corrections, yielding six partial drafts and two failures. Gemma issued seven, yielding three complete drafts, one partial and three timeouts. Two other Gemma days timed out on the first request. Gemma fully covered two days where Granite was partial.
+
+Offline validation checked all 44 saved outcomes. Granite’s 20 drafts retained all 796 corresponding reports but omitted citations for 21 of 95 required reports. One draft cited only two of ten. Gemma’s 17 drafts retained all 516 corresponding reports and missed three of 66 required citations. Retention alone cannot establish that the recap represents the work accurately.
+
+The synthetic Settings checks passed in 85.0 and 233.9 seconds respectively. Generation times include retries, with nearest-rank p95 and late responses counted as timeouts. Shared host load and interruptions limit speed comparisons. Neither configuration reached 20 fully cited days, the minimum for 90% coverage here. Citation completeness cannot establish factual usability, absence of invented accomplishments or silent omissions. Setup to first useful summary within 15 minutes and median active review under three minutes remain unverified. Keep the current model selection and activity-record recovery available.
 
 #### Local model readiness — 2026-12-16
 

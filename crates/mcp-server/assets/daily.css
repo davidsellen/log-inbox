@@ -1764,3 +1764,7 @@ kbd {
     flex: 1 1 9rem;
   }
 }
+
+.recap-coverage {
+  overflow-wrap: anywhere;
+}

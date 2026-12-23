@@ -1962,7 +1962,14 @@ async fn evaluate_local_semantic_days() -> Result<()> {
                         artifact["covered_source_count"] = json!(cited.len());
                         artifact["uncovered_source_count"] =
                             json!(case.events.len().saturating_sub(cited.len()));
-                        artifact["status"] = json!("succeeded");
+                        let coverage = llm::recap_coverage(&content, &case.events)
+                            .map_err(anyhow::Error::msg)?;
+                        artifact["status"] = json!(if coverage["status"] == "partial" {
+                            "partial"
+                        } else {
+                            "succeeded"
+                        });
+                        artifact["recap_coverage"] = coverage;
                         artifact["error"] = Value::Null;
                         artifact["proposal"] = serde_json::to_value(proposal)?;
                         content.manual_entry_ids = case
@@ -2170,7 +2177,7 @@ fn validate_local_semantic_artifact(
         "resume identity or timing mismatch"
     );
     match saved["status"].as_str() {
-        Some("succeeded") => {
+        Some("succeeded" | "partial") => {
             ensure!(saved["error"].is_null(), "successful artifact has error");
             let draft: llm::StructuredDailyDraft =
                 serde_json::from_value(saved["proposal"]["structured_draft"].clone())
@@ -2197,6 +2204,21 @@ fn validate_local_semantic_artifact(
             ensure!(
                 serde_json::to_value(&content)? == serde_json::to_value(expected)?,
                 "resume proposal/content mismatch"
+            );
+            let coverage =
+                llm::recap_coverage(&content, &case.events).map_err(anyhow::Error::msg)?;
+            ensure!(
+                saved["recap_coverage"] == coverage,
+                "resume recap coverage mismatch"
+            );
+            ensure!(
+                saved["status"]
+                    == if coverage["status"] == "partial" {
+                        "partial"
+                    } else {
+                        "succeeded"
+                    },
+                "resume coverage status mismatch"
             );
             let cited = content
                 .workstreams
@@ -2281,6 +2303,7 @@ fn validate_local_semantic_artifact(
             ensure!(
                 saved["proposal"].is_null()
                     && saved["daily_revision_content"].is_null()
+                    && saved.get("recap_coverage").is_none()
                     && saved.get("covered_source_count").is_none()
                     && saved.get("uncovered_source_count").is_none(),
                 "failed artifact contains successful output"
@@ -2338,6 +2361,8 @@ fn local_semantic_resume_rejects_incomplete_or_corrupt_results() -> Result<()> {
     success["error"] = Value::Null;
     success["covered_source_count"] = json!(1);
     success["uncovered_source_count"] = json!(0);
+    success["recap_coverage"] =
+        llm::recap_coverage(&content, &case.events).map_err(anyhow::Error::msg)?;
     success["daily_revision_content"] = serde_json::to_value(content)?;
     success["proposal"] = json!({"structured_draft":draft,"target_note":"","markdown":"","confidence":"low","provider":"model",
         "link_context_revision":"","canonical_links":[],"link_candidates":[],"evidence_event_ids":[],"open_questions":[],
@@ -2366,6 +2391,10 @@ fn local_semantic_resume_rejects_incomplete_or_corrupt_results() -> Result<()> {
 
     for (pointer, value) in [
         ("/covered_source_count", json!(2)),
+        ("/recap_coverage/required_report_count", json!(2)),
+        ("/recap_coverage/missed_report_ids", json!(["synthetic"])),
+        ("/recap_coverage/status", json!("partial")),
+        ("/status", json!("partial")),
         ("/daily_revision_content/manual_entry_ids", json!(["other"])),
         (
             "/proposal/structured_draft/open_questions",
@@ -2377,6 +2406,47 @@ fn local_semantic_resume_rejects_incomplete_or_corrupt_results() -> Result<()> {
         *corrupt.pointer_mut(pointer).unwrap() = value;
         assert!(validate_local_semantic_artifact(&corrupt, &case, "manifest", 5).is_err());
     }
+    Ok(())
+}
+
+#[test]
+fn recap_coverage_distinguishes_retained_reports_from_citations() -> Result<()> {
+    let events = ["one", "two"].into_iter().map(|id| serde_json::from_value(json!({
+        "id":id,"received_at":"2026-10-01T12:00:00Z","timestamp":"2026-10-01T12:00:00Z",
+        "source":"synthetic/test","level":"info","message":"Implemented synthetic behavior.",
+        "metadata":{"task_id":id,"outcome":"Implemented synthetic behavior."},
+        "fingerprint":null,"truncated":false,"reviewed":false
+    }))).collect::<std::result::Result<Vec<StoredLogEvent>, _>>()?;
+    let fact = json!({"text":"Implemented synthetic behavior.","evidence_event_ids":["one"]});
+    let workstreams = ["one", "two"]
+        .into_iter()
+        .map(|id| {
+            json!({
+                "id":id,"title":id,"evidence_event_ids":[id],"canonical_links":[],
+                "outcome":[{"text":"Implemented synthetic behavior.","evidence_event_ids":[id]}]
+            })
+        })
+        .collect::<Vec<_>>();
+    let mut content = serde_json::from_value(json!({"schema_version":1,"workstreams":workstreams,
+        "recap":{"summary":fact,"topics":[{"title":"Synthetic","done":fact,"pending":null}]}
+    }))?;
+    let partial = llm::recap_coverage(&content, &events).map_err(anyhow::Error::msg)?;
+    assert_eq!(partial["status"], "partial");
+    assert_eq!(partial["required_report_ids"], json!(["one", "two"]));
+    assert_eq!(partial["cited_required_report_ids"], json!(["one"]));
+    assert_eq!(partial["missed_report_ids"], json!(["two"]));
+    assert_eq!(partial["retained_workstream_report_count"], 2);
+    content
+        .recap
+        .as_mut()
+        .unwrap()
+        .summary
+        .evidence_event_ids
+        .push("two".into());
+    let complete = llm::recap_coverage(&content, &events).map_err(anyhow::Error::msg)?;
+    assert_eq!(complete["status"], "complete");
+    assert_eq!(complete["missed_report_ids"], json!([]));
+    assert_eq!(complete["cited_required_report_count"], 2);
     Ok(())
 }
 

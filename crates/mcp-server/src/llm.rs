@@ -36,7 +36,7 @@ impl Drop for ModelRequestTiming {
         );
     }
 }
-pub const DAILY_GENERATION_CONTRACT: &str = "daily-structured-v29-complete-source-evidence";
+pub const DAILY_GENERATION_CONTRACT: &str = "daily-structured-v30-explicit-recap-coverage";
 const CONTEXT_METADATA_KEYS: &[&str] = &[
     "repo",
     "branch",
@@ -255,6 +255,7 @@ pub fn generation_configuration_matches_legacy_contract(
         "daily-structured-v26-focused-recap",
         "daily-structured-v27-latest-report-recap",
         "daily-structured-v28-all-workstream-recap",
+        "daily-structured-v29-complete-source-evidence",
     ]
     .into_iter()
     .any(|contract| {
@@ -3339,6 +3340,72 @@ fn parse_daily_recap(
         return Err(daily_content_error("dc3284"));
     }
     Ok(recap)
+}
+
+/// Exact recap citation coverage, independent of retained workstream evidence.
+pub(crate) fn recap_coverage(
+    content: &log_inbox_core::models::DailyRevisionContent,
+    events: &[StoredLogEvent],
+) -> Result<Value, String> {
+    let recap = content.recap.as_ref().ok_or(DAILY_CONTENT_ERROR)?;
+    parse_daily_recap(
+        &serde_json::to_string(recap).map_err(|_| DAILY_SCHEMA_ERROR)?,
+        events,
+    )?;
+    let workstreams = content
+        .workstreams
+        .iter()
+        .map(|work| StructuredWorkstream {
+            id: work.id.clone(),
+            title: work.title.clone(),
+            evidence_event_ids: work.evidence_event_ids.clone(),
+            outcome: vec![],
+            decision: vec![],
+            trade_off: vec![],
+            validation: vec![],
+            blocker: vec![],
+            follow_up: vec![],
+            reported_history: vec![],
+        })
+        .collect::<Vec<_>>();
+    let ledger = prepare_source_based_ledger(events)?;
+    let focus = daily_recap_focus(&ledger, events, &workstreams)?;
+    let cited = std::iter::once(&recap.summary)
+        .chain(
+            recap
+                .topics
+                .iter()
+                .flat_map(|topic| [&topic.done, &topic.pending].into_iter().flatten()),
+        )
+        .flat_map(|fact| fact.evidence_event_ids.iter())
+        .collect::<BTreeSet<_>>();
+    let required = focus
+        .required_refs
+        .iter()
+        .map(|r| events[*r].id.clone())
+        .collect::<BTreeSet<_>>();
+    let cited_required = required
+        .iter()
+        .filter(|id| cited.contains(id))
+        .cloned()
+        .collect::<Vec<_>>();
+    let missed = required
+        .iter()
+        .filter(|id| !cited.contains(id))
+        .cloned()
+        .collect::<Vec<_>>();
+    let retained = content
+        .workstreams
+        .iter()
+        .flat_map(|work| work.evidence_event_ids.iter())
+        .collect::<BTreeSet<_>>();
+    Ok(
+        json!({"status":if missed.is_empty(){"complete"}else{"partial"},
+        "required_report_count":required.len(),"cited_required_report_count":cited_required.len(),
+        "missed_report_count":missed.len(),"retained_workstream_report_count":retained.len(),
+        "required_report_ids":required,"cited_required_report_ids":cited_required,
+        "missed_report_ids":missed,"retained_workstream_report_ids":retained}),
+    )
 }
 
 struct RecapFocus {
@@ -6667,6 +6734,7 @@ mod tests {
             "daily-structured-v26-focused-recap",
             "daily-structured-v27-latest-report-recap",
             "daily-structured-v28-all-workstream-recap",
+            "daily-structured-v29-complete-source-evidence",
         ] {
             let previous = generation_configuration_digest_with_contract(&config, contract, true);
             assert_ne!(generation_configuration_digest(&config), previous);
@@ -11663,7 +11731,7 @@ mod tests {
         }
         assert_eq!(
             DAILY_GENERATION_CONTRACT,
-            "daily-structured-v29-complete-source-evidence"
+            "daily-structured-v30-explicit-recap-coverage"
         );
     }
 

@@ -17,7 +17,7 @@ use log_inbox_core::{
     models::{
         ApplyOperation, ContextComparison, ContextMapping, DailyDay, DailyRevisionContent,
         IgnoredContextIdentity, LinkSelector, LogQuery, PrepareApplyOperation, ProposalRevision,
-        WorkspaceProfile,
+        StoredLogEvent, WorkspaceProfile,
     },
     settings::Settings,
     store::Store,
@@ -3015,6 +3015,80 @@ fn inspect_refocus_workspace(state: &AppState) -> Result<InspectedWorkspace, Api
     })
 }
 
+fn revision_recap_coverage(
+    revision: Option<&log_inbox_core::models::ProposalRevision>,
+    evidence: &[log_inbox_core::models::SnapshotEvidence],
+    received: &[StoredLogEvent],
+    effective: &[StoredLogEvent],
+) -> Value {
+    let unknown = || json!({"status":"unknown"});
+    let Some(revision) = revision else {
+        return unknown();
+    };
+    let compute = || -> anyhow::Result<Value> {
+        let content: log_inbox_core::models::DailyRevisionContent =
+            serde_json::from_value(revision.content.clone())?;
+        anyhow::ensure!(
+            content.recap.is_some() && revision.snapshot_id.is_some(),
+            "recap or snapshot unavailable"
+        );
+        anyhow::ensure!(!evidence.is_empty() && evidence.iter().all(|e| e.available && e.disposition.as_deref().is_none_or(|d| d == "include")), "evidence unavailable or omitted");
+        let received_by_id = received
+            .iter()
+            .map(|e| (e.id.as_str(), e))
+            .collect::<HashMap<_, _>>();
+        let effective_by_id = effective
+            .iter()
+            .map(|e| (e.id.as_str(), e))
+            .collect::<HashMap<_, _>>();
+        let mut ordered = evidence.iter().collect::<Vec<_>>();
+        ordered.sort_by_key(|e| e.position);
+        let mut events = Vec::with_capacity(ordered.len());
+        for frozen in ordered {
+            let original = received_by_id
+                .get(frozen.event_id.as_str())
+                .ok_or_else(|| anyhow::anyhow!("evidence unavailable"))?;
+            let effective = effective_by_id
+                .get(frozen.event_id.as_str())
+                .ok_or_else(|| anyhow::anyhow!("effective evidence unavailable"))?;
+            anyhow::ensure!(
+                log_inbox_core::evidence_event_digest(original)? == frozen.event_digest,
+                "evidence changed"
+            );
+            anyhow::ensure!(original.metadata == effective.metadata, "evidence edited");
+            events.push((*original).clone());
+        }
+        llm::recap_coverage(&content, &events).map_err(anyhow::Error::msg)
+    };
+    compute().unwrap_or_else(|_| unknown())
+}
+
+fn reviewed_recap_coverage_value(
+    reviewed: Option<&Value>,
+    reviewed_content: Option<&ProposalRevision>,
+    current: Option<&ProposalRevision>,
+    projection_hash: &str,
+    current_coverage: &Value,
+) -> Value {
+    let Some(content) = reviewed_content else {
+        return Value::Null;
+    };
+    if content.content.get("recap").is_none_or(Value::is_null) {
+        return Value::Null;
+    }
+    if reviewed.is_some_and(|review| {
+        review["projection_hash"].as_str() == Some(projection_hash)
+            && current.is_some_and(|revision| {
+                review["revision_id"].as_str() == Some(revision.id.as_str())
+                    && content.id == revision.id
+            })
+    }) {
+        current_coverage.clone()
+    } else {
+        json!({"status":"unknown"})
+    }
+}
+
 async fn refocus_daily_day(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -3053,7 +3127,7 @@ async fn refocus_daily_day(
     evidence.events = effective_events;
     let event_count = evidence.events.len();
     let event_json = received_events
-        .into_iter()
+        .iter()
         .zip(evidence.events.iter())
         .map(|(received, effective)| {
             let mut value = serde_json::to_value(received).unwrap_or(Value::Null);
@@ -3194,6 +3268,26 @@ async fn refocus_daily_day(
         .map_err(|error| ApiError::internal(error.to_string()))?
         .as_ref()
         .map(public_apply_operation);
+    let recap_coverage = revision_recap_coverage(
+        current_revision.as_ref(),
+        &current_snapshot_evidence,
+        &received_events,
+        &evidence.events,
+    );
+    let reviewed_content = reviewed_revision
+        .as_ref()
+        .and_then(|r| r["revision_id"].as_str())
+        .map(|id| state.store.proposal_revision(id))
+        .transpose()
+        .map_err(generation::database_error)?
+        .flatten();
+    let reviewed_recap_coverage = reviewed_recap_coverage_value(
+        reviewed_revision.as_ref(),
+        reviewed_content.as_ref(),
+        current_revision.as_ref(),
+        &review_projection_hash,
+        &recap_coverage,
+    );
     Ok(Json(json!({
         "workspace_id": profile.id,
         "local_date": local_date,
@@ -3215,6 +3309,8 @@ async fn refocus_daily_day(
         "review_projection_hash": review_projection_hash,
         "current_revision_reviewed": reviewed_revision.as_ref().is_some_and(|r| r["projection_hash"].as_str()==Some(review_projection_hash.as_str()) && current_revision.as_ref().is_some_and(|c|r["revision_id"].as_str()==Some(c.id.as_str()))),
         "reviewed_preview_markdown": reviewed_revision.as_ref().and_then(|r|r.get("preview_markdown")),
+        "recap_coverage": recap_coverage,
+        "reviewed_recap_coverage": reviewed_recap_coverage,
         "reviewed_revision": reviewed_revision,
         "current_revision": current_revision,
         "revision_preparation_mode": current_revision.as_ref().map(|revision| revision_preparation_mode(&state, &revision.id)).transpose()?,
@@ -7563,6 +7659,191 @@ mod knowledge_destination_tests {
             })
             .unwrap();
         (state, profile, date)
+    }
+
+    #[test]
+    fn recap_api_coverage_is_unknown_for_omitted_edited_or_missing_evidence() {
+        let (state, profile, date) = generation_test_state();
+        let events = state
+            .store
+            .get_events_between(
+                "2026-09-09T00:00:00Z".parse().unwrap(),
+                "2026-09-10T00:00:00Z".parse().unwrap(),
+                10,
+            )
+            .unwrap()
+            .events;
+        let id = events[0].id.clone();
+        let snapshot = state
+            .store
+            .create_evidence_snapshot(&profile.id, date, std::slice::from_ref(&id))
+            .unwrap();
+        let fact = json!({"text":"Validated the generation lifecycle.","evidence_event_ids":[id]});
+        let revision = log_inbox_core::models::ProposalRevision {
+            id: "synthetic".into(),
+            workspace_id: profile.id.clone(),
+            local_date: date,
+            snapshot_id: Some(snapshot.id.clone()),
+            revision_number: 1,
+            origin: "generated".into(),
+            content: json!({"schema_version":1,"workstreams":[{"id":"one","title":"Synthetic","evidence_event_ids":[id],"outcome":[fact]}],"recap":{"summary":fact,"topics":[{"title":"Synthetic","done":fact,"pending":null}]}}),
+            content_hash: "synthetic".into(),
+            created_at: Utc::now(),
+        };
+        let coverage = |revision| {
+            let evidence = state.store.snapshot_evidence(&snapshot.id).unwrap();
+            let mut effective = events.clone();
+            state
+                .store
+                .apply_event_metadata_overrides(&profile.id, &mut effective)
+                .unwrap();
+            revision_recap_coverage(revision, &evidence, &events, &effective)
+        };
+        assert_eq!(coverage(Some(&revision))["status"], "complete");
+        let frozen = state.store.snapshot_evidence(&snapshot.id).unwrap();
+        assert_eq!(
+            revision_recap_coverage(Some(&revision), &frozen, &[], &events)["status"],
+            "unknown"
+        );
+        assert_eq!(
+            revision_recap_coverage(Some(&revision), &frozen, &events, &[])["status"],
+            "unknown"
+        );
+        // Recompute from the actual edited revision citations, not retained IDs.
+        let mut two_events = events.clone();
+        let mut second = events[0].clone();
+        second.id = "second-report".into();
+        second.message = "Implemented separate synthetic behavior.".into();
+        second.metadata.insert(
+            "outcome".into(),
+            json!("Implemented separate synthetic behavior."),
+        );
+        second.metadata.insert("task_id".into(), json!("second"));
+        let mut second_frozen = frozen[0].clone();
+        second_frozen.event_id = second.id.clone();
+        second_frozen.position = 1;
+        second_frozen.event_digest = log_inbox_core::evidence_event_digest(&second).unwrap();
+        two_events.push(second);
+        let mut two_frozen = vec![second_frozen, frozen[0].clone()];
+        let mut edited_revision = revision.clone();
+        edited_revision.content["workstreams"].as_array_mut().unwrap().push(json!({
+            "id":"second","title":"Separate behavior","evidence_event_ids":["second-report"],
+            "outcome":[{"text":"Implemented separate synthetic behavior.","evidence_event_ids":["second-report"]}]
+        }));
+        assert_eq!(
+            revision_recap_coverage(
+                Some(&edited_revision),
+                &two_frozen,
+                &two_events,
+                &two_events
+            )["status"],
+            "partial"
+        );
+        edited_revision.content["recap"]["summary"]["evidence_event_ids"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!("second-report"));
+        assert_eq!(
+            revision_recap_coverage(
+                Some(&edited_revision),
+                &two_frozen,
+                &two_events,
+                &two_events
+            )["status"],
+            "complete"
+        );
+        two_frozen.reverse();
+        two_events.reverse();
+        assert_eq!(
+            revision_recap_coverage(
+                Some(&edited_revision),
+                &two_frozen,
+                &two_events,
+                &two_events
+            )["status"],
+            "complete"
+        );
+        let mut expired = frozen.clone();
+        expired[0].available = false;
+        assert_eq!(
+            revision_recap_coverage(Some(&revision), &expired, &events, &events)["status"],
+            "unknown"
+        );
+        let mut changed = events.clone();
+        changed[0].message = "Changed source report.".into();
+        assert_eq!(
+            revision_recap_coverage(Some(&revision), &frozen, &changed, &changed)["status"],
+            "unknown"
+        );
+        state
+            .store
+            .decide_snapshot_evidence(&snapshot.id, &id, "omit", None, "owner", None)
+            .unwrap();
+        assert_eq!(coverage(Some(&revision)), json!({"status":"unknown"}));
+        state
+            .store
+            .reopen_snapshot_evidence(&snapshot.id, &id)
+            .unwrap();
+        state
+            .store
+            .save_event_metadata_override(&profile.id, &id, "repo", json!("edited"))
+            .unwrap();
+        assert_eq!(coverage(Some(&revision))["status"], "unknown");
+        let mut missing_snapshot = revision.clone();
+        missing_snapshot.snapshot_id = None;
+        assert_eq!(coverage(Some(&missing_snapshot))["status"], "unknown");
+        assert_eq!(coverage(None)["status"], "unknown");
+    }
+
+    #[test]
+    fn reviewed_recap_coverage_distinguishes_absent_unknown_and_matching_review() {
+        let revision = log_inbox_core::models::ProposalRevision {
+            id: "reviewed".into(),
+            workspace_id: "synthetic".into(),
+            local_date: NaiveDate::from_ymd_opt(2026, 9, 9).unwrap(),
+            snapshot_id: None,
+            revision_number: 1,
+            origin: "generated".into(),
+            content: json!({"recap":{}}),
+            content_hash: "synthetic".into(),
+            created_at: Utc::now(),
+        };
+        let review = json!({"revision_id":"reviewed","projection_hash":"projection"});
+        let exact = json!({"status":"partial","missed_report_ids":["two"]});
+        let evaluate = |content, current, hash| {
+            reviewed_recap_coverage_value(Some(&review), content, current, hash, &exact)
+        };
+        assert_eq!(evaluate(None, Some(&revision), "projection"), Value::Null);
+        let mut no_recap = revision.clone();
+        no_recap.content = json!({});
+        assert_eq!(
+            evaluate(Some(&no_recap), Some(&revision), "projection"),
+            Value::Null
+        );
+        let mut null_recap = revision.clone();
+        null_recap.content = json!({"recap":null});
+        assert_eq!(
+            evaluate(Some(&null_recap), Some(&revision), "projection"),
+            Value::Null
+        );
+        assert_eq!(
+            evaluate(Some(&revision), Some(&revision), "projection"),
+            exact
+        );
+        assert_eq!(
+            evaluate(Some(&revision), Some(&revision), "changed"),
+            json!({"status":"unknown"})
+        );
+        let mut newer = revision.clone();
+        newer.id = "newer".into();
+        assert_eq!(
+            evaluate(Some(&revision), Some(&newer), "projection"),
+            json!({"status":"unknown"})
+        );
+        assert_eq!(
+            evaluate(Some(&revision), None, "projection"),
+            json!({"status":"unknown"})
+        );
     }
 
     #[tokio::test]

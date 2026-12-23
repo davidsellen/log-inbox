@@ -5,7 +5,8 @@ pub use context_store::validate_context_snapshot_payload;
 pub mod daily;
 mod daily_store;
 pub use daily_store::{
-    DAILY_EVIDENCE_LIMIT, validate_daily_evidence_content, validate_daily_workstream_content_bound,
+    DAILY_EVIDENCE_LIMIT, evidence_event_digest, validate_daily_evidence_content,
+    validate_daily_workstream_content_bound,
 };
 pub mod generation_settings;
 mod generation_store;

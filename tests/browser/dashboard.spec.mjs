@@ -3585,3 +3585,65 @@ test("Only verified file conflicts allow a fresh Apply preview and confirmation"
   await expect(page.locator("#retry-apply")).toBeVisible();
   await expect(page.locator("#review-apply")).toBeDisabled();
 });
+
+for (const mobile of [false, true]) {
+  for (const status of ["partial", "complete", "unknown", "empty", "non-recap"]) {
+    test(`Recap citation coverage ${status} ${mobile ? "mobile" : "desktop"}`, async ({ page }) => {
+      if (mobile) await page.setViewportSize({ width: 390, height: 844 });
+      await mockDaily(page);
+      const data = dailyResponse();
+      const fact = { text: "Synthetic recap", evidence_event_ids: ["evt_1"] };
+      if (status !== "non-recap") data.current_revision.content.recap = { summary: fact, topics: [] };
+      if (status === "partial" || status === "complete" || status === "empty") data.recap_coverage = {
+        status: status === "empty" ? "complete" : status, required_report_count: status === "empty" ? 0 : 10, cited_required_report_count: status === "empty" ? 0 : status === "partial" ? 1 : 10,
+        missed_report_count: status === "partial" ? 9 : 0,
+        missed_report_ids: status === "partial" ? ["evt_2"] : []
+      };
+      data.automated_evidence.events.push({ id: "evt_2", source: "synthetic", message: "Missed synthetic report " + "x".repeat(500), timestamp: "2026-09-08T10:00:00Z" });
+      data.reviewed_revision = { revision_number: 0, reviewed_at: "2026-09-08T08:00:00Z" };
+      data.reviewed_recap_coverage = status === "non-recap" ? null : { status: "unknown" };
+      data.reviewed_preview_markdown = "Earlier reviewed Markdown";
+      await page.route("**/api/v2/daily/2026-09-08", route => route.fulfill({ json: data }));
+      await openDaily(page);
+      const warning = page.locator("#recap-coverage");
+      if (status === "non-recap") {
+        await expect(warning).toBeHidden();
+        await expect(page.locator("#export-recap-coverage")).toBeHidden();
+      } else {
+        await expect(warning).toContainText((status === "unknown" || status === "empty") ? "Citation coverage unknown" : `${status === "partial" ? "Partial" : "Complete"} citation coverage`);
+        await expect(page.locator("#export-recap-coverage")).toBeVisible();
+      }
+      await page.locator("#previous-review > summary").click();
+      if (status === "non-recap") await expect(page.locator("#reviewed-recap-coverage")).toBeHidden();
+      else await expect(page.locator("#reviewed-recap-coverage")).toContainText("Citation coverage unknown");
+      if (status === "complete") await expect(warning).not.toContainText("0 not cited");
+      if (status === "empty") await expect(warning).not.toContainText("0 of 0");
+      await expect(page.locator("#previous-review-markdown")).toHaveText("Earlier reviewed Markdown");
+      await expect(page.locator("#status")).toContainText("Not reviewed");
+      if (status === "partial") {
+        await expect(warning).toContainText("1 of 10 required reports cited · 9 not cited");
+        await page.locator("#edit-draft").click();
+        await page.getByLabel("Day summary", { exact: true }).fill("Unsaved synthetic edit");
+        await warning.getByText("Inspect reports not cited", { exact: true }).click();
+        await expect(warning).toContainText("Missed synthetic report");
+        await expect(page.getByLabel("Day summary", { exact: true })).toHaveValue("Unsaved synthetic edit");
+        page.once("dialog", dialog => dialog.accept());
+        await page.locator("#edit-draft").click();
+        await page.route("**/api/v2/daily/2026-09-08/apply-preview", route => route.fulfill({ json: {
+          revision_id: data.current_revision.id, revision_content_hash: data.current_revision.content_hash,
+          destination_path: data.destination_path, block_id: "synthetic", previous_block: "Old", next_block: data.preview_markdown
+        } }));
+        await page.getByRole("button", { name: "Review & save", exact: true }).click();
+        await expect(page.locator("#apply-recap-coverage")).toContainText("Partial citation coverage");
+        await page.locator("#apply-recap-coverage summary").click();
+        await expect(page.locator("#apply-recap-coverage")).toContainText("Missed synthetic report");
+        await expect(page.locator("#apply-after-raw")).toHaveText(data.preview_markdown);
+        await page.locator("#cancel-apply").click();
+        await page.evaluate(() => Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText: async text => { window.coverageCopy = text; } } }));
+        await page.locator("#copy-draft").click();
+        expect(await page.evaluate(() => window.coverageCopy)).toBe(data.preview_markdown);
+      }
+      expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+    });
+  }
+}
