@@ -105,6 +105,10 @@ Where you see it: Daily > Today's activity.
 A review copy of the day, made with Create draft (AI summary or Activity list). Nothing is written to your daily note until you review and confirm.
 Where you see it: Daily > Daily draft; options under Draft options.
 
+**Citation coverage**
+Daily checks whether the saved recap cites the required reports from up to ten recent workstreams. Complete citation coverage means all required reports are cited. Partial citation coverage means some are missing. Choose Inspect reports not cited to read them. Citation coverage unknown means Daily cannot verify the saved evidence. Always check the claims before using the recap.
+Where you see it: Daily > Daily draft and the Apply preview.
+
 **Revision**
 One saved version of a draft. Editing or regenerating makes a new revision; old ones are never changed.
 Where you see it: Daily > Daily draft (for example "Generated without reference notes").

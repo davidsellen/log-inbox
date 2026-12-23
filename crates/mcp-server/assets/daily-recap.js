@@ -251,3 +251,79 @@ export function renderRecapView(root, recap, excluded, events, workstreams) {
       ),
     );
 }
+
+// Coverage is a saved server projection, never a claim about prose accuracy.
+export function renderRecapCoverage(
+  root,
+  coverage,
+  events,
+  { active = true, historical = false, compact = false } = {},
+) {
+  root.replaceChildren();
+  root.hidden = !active;
+  if (!active) return;
+  const status =
+    coverage?.status === "complete" && !coverage.required_report_count
+      ? "unknown"
+      : coverage?.status || "unknown";
+  root.className = `recap-coverage ${status === "partial" && compact !== true ? "notice" : "subtle"}`;
+  const title =
+    status === "partial"
+      ? "Partial citation coverage"
+      : status === "complete"
+        ? "Complete citation coverage"
+        : "Citation coverage unknown";
+  root.append(el("strong", "", title));
+  if (compact && compact !== "apply") {
+    root.append(
+      document.createTextNode(
+        status === "partial"
+          ? " · Saved recap has reports not cited. Inspect them above before review or export."
+          : " · Saved recap. Citations do not establish factual accuracy.",
+      ),
+    );
+    return;
+  }
+  const known = status === "partial" || status === "complete";
+  root.append(
+    el(
+      "p",
+      "",
+      compact === "apply" && status === "partial"
+        ? "Saved recap. Inspect reports not cited before confirming Apply. Citations do not establish factual accuracy."
+        : known
+          ? `Saved recap: ${coverage.cited_required_report_count} of ${coverage.required_report_count} required reports cited${status === "partial" ? ` · ${coverage.missed_report_count} not cited` : ""}. Citations do not establish factual accuracy.`
+          : "Coverage could not be established for this saved recap. Review its supporting reports. No completeness or factual accuracy is implied.",
+    ),
+  );
+  if (status === "partial") {
+    if (!compact)
+      root.append(
+        el(
+          "p",
+          "",
+          historical
+            ? "This is the previously reviewed recap’s coverage. Its review status is unchanged."
+            : "Inspect the reports not cited and edit the recap if needed. Save edits to update these counts before review or export. Copy and download do not mark it reviewed.",
+        ),
+      );
+    const details = el("details");
+    details.append(el("summary", "", "Inspect reports not cited"));
+    const byId = new Map(events.map((event) => [event.id, event]));
+    const list = el("ul");
+    for (const id of coverage.missed_report_ids || []) {
+      const event = byId.get(id);
+      list.append(
+        el(
+          "li",
+          "",
+          event
+            ? `${event.message} · ${event.source || "Report"} · ${event.timestamp || ""}`
+            : `Source report unavailable: ${id}`,
+        ),
+      );
+    }
+    details.append(list);
+    root.append(details);
+  }
+}

@@ -248,12 +248,14 @@
                       >Applied to Markdown</span
                     >
                   </div>
+                  <div id="recap-coverage" hidden></div>
                   <div id="readable-draft"></div>
                   <div id="candidate"></div>
                   <details id="previous-review" hidden>
                     <summary id="previous-review-label">
                       Previously reviewed summary
                     </summary>
+                    <div id="reviewed-recap-coverage" hidden></div>
                     <pre id="previous-review-markdown"></pre>
                   </details>
                   <details id="file-details" hidden>
@@ -267,6 +269,7 @@
                       Copy and download export the saved summary without marking
                       it reviewed. Apply changes only this day; no backfill.
                     </p>
+                    <div id="export-recap-coverage" hidden></div>
                     <div class="actions">
                       <button id="dismiss" hidden>Dismiss</button>
                       <button id="mark-reviewed" hidden>
@@ -1070,6 +1073,7 @@
           <h3>Approved Markdown</h3>
           <pre id="apply-after-raw"></pre>
         </details>
+        <div id="apply-recap-coverage" hidden></div>
         <p id="apply-review-consequence"></p>
         <div class="dialog-actions">
           <button type="button" id="cancel-apply">Cancel</button

@@ -2918,7 +2918,7 @@ impl Store {
         )
     }
 
-    fn proposal_revision(&self, id: &str) -> Result<Option<ProposalRevision>> {
+    pub fn proposal_revision(&self, id: &str) -> Result<Option<ProposalRevision>> {
         self.connect()?.query_row(
             "SELECT id, workspace_id, local_date, snapshot_id, revision_number, origin, content_json, content_hash, created_at FROM proposal_revisions WHERE id = ?1",
             params![id],
@@ -3188,7 +3188,7 @@ fn apply_operation_from_row(row: &Row<'_>) -> rusqlite::Result<ApplyOperation> {
     })
 }
 
-fn evidence_event_digest(event: &crate::models::StoredLogEvent) -> Result<String> {
+pub fn evidence_event_digest(event: &crate::models::StoredLogEvent) -> Result<String> {
     let immutable_envelope = serde_json::json!({
         "id": event.id,
         "received_at": event.received_at,

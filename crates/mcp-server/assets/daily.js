@@ -29,6 +29,7 @@ import {
   renderRecapEditor,
   readRecapEditor,
   renderRecapView,
+  renderRecapCoverage,
 } from "./daily-recap.js";
 // Daily owns the selected day, draft edits, generation, and polling.
 const state = {
@@ -342,6 +343,22 @@ function renderDaily() {
   document.querySelector(".draft-safety").textContent = settings.syncOn
     ? "Markdown changes only after you confirm Apply for this day."
     : "Markdown sync is off. Review and export this saved summary here.";
+  const coverageEvents = data.automated_evidence?.events || [];
+  const hasRecap = Boolean(data.current_revision?.content?.recap);
+  for (const id of ["recap-coverage", "export-recap-coverage"])
+    renderRecapCoverage($(id), data.recap_coverage, coverageEvents, {
+      active: hasRecap,
+      compact: id === "export-recap-coverage",
+    });
+  renderRecapCoverage(
+    $("reviewed-recap-coverage"),
+    data.reviewed_recap_coverage,
+    coverageEvents,
+    {
+      active: Boolean(data.reviewed_recap_coverage),
+      historical: true,
+    },
+  );
   const reviewed = data.reviewed_revision;
   $("previous-review").hidden = !reviewed || data.current_revision_reviewed;
   if (reviewed) {
@@ -2102,6 +2119,15 @@ async function reviewApply(options = {}) {
     $("apply-after-raw").textContent = next_block;
     $("apply-technical-details").open = false;
     $("apply-step").hidden = !options.afterUpdate;
+    renderRecapCoverage(
+      $("apply-recap-coverage"),
+      state.data.recap_coverage,
+      state.data.automated_evidence?.events || [],
+      {
+        active: Boolean(state.data.current_revision?.content?.recap),
+        compact: "apply",
+      },
+    );
     openDialog($("apply-dialog"));
   } catch (error) {
     notice(error.message, true);
